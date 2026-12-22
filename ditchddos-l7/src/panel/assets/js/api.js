@@ -186,6 +186,13 @@ export const api = {
   updateFirewall: (firewall, confirmNoListener = false) =>
     request("PUT", "xdp/firewall", { json: { firewall, confirm_no_listener: confirmNoListener } }),
   confirmFirewall: () => request("POST", "xdp/firewall/confirm"),
+  streams: () => request("GET", "streams"),
+  updateStreams: (streams) => request("PUT", "streams", { json: { streams } }),
+  shield: () => request("GET", "xdp/shield"),
+  updateShield: (change) => request("PUT", "xdp/shield", { json: change }),
+  dropPacketSignature: (id) => request("POST", `xdp/signatures/${encodeURIComponent(id)}/drop`),
+  observePacketSignature: (id) => request("POST", `xdp/signatures/${encodeURIComponent(id)}/observe`),
+  removePacketSignature: (id) => request("DELETE", `xdp/signatures/${encodeURIComponent(id)}`),
   updateProtocols: (protocols) => request("PUT", "xdp/protocols", { json: { protocols } }),
 
   upstreams: () => request("GET", "upstreams"),

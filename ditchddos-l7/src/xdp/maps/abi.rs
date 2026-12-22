@@ -22,6 +22,9 @@ pub const PRESET_ASN: u8 = 21;
 pub const PRESET_SYNPROXY: u8 = 22;
 pub const PRESET_FIREWALL: u8 = 23;
 pub const PRESET_PROTOCOL: u8 = 24;
+pub const PRESET_TCP_STATE: u8 = 25;
+pub const PRESET_TARGET: u8 = 26;
+pub const PRESET_SIGNATURE: u8 = 27;
 pub const PRESET_SLOTS: u32 = 32;
 
 pub const BAN_FLAG_STORED: u8 = 0x1;
@@ -46,7 +49,7 @@ pub const PASSED_SLOTS: [(u32, &str); 3] = [
     (STAT_WHITELISTED, "whitelisted"),
     (STAT_NON_IP, "non_ip"),
 ];
-pub const DROP_SLOTS: [(u8, &str); 19] = [
+pub const DROP_SLOTS: [(u8, &str); 22] = [
     (STAT_MALFORMED as u8, "malformed"),
     (PRESET_DITCHDDOS, "ditchddos"),
     (PRESET_RATELIMIT, "ratelimit"),
@@ -66,17 +69,20 @@ pub const DROP_SLOTS: [(u8, &str); 19] = [
     (PRESET_SYNPROXY, "synproxy"),
     (PRESET_FIREWALL, "firewall"),
     (PRESET_PROTOCOL, "protocol"),
+    (PRESET_TCP_STATE, "tcp_state"),
+    (PRESET_TARGET, "target"),
+    (PRESET_SIGNATURE, "signature"),
 ];
 
 pub(super) const BAN_ENTRY_SIZE: usize = 24;
-pub(super) const XDP_LIMITS_SIZE: usize = 128;
+pub(in crate::xdp) const XDP_LIMITS_SIZE: usize = 128;
 /// `xdp_limits.v6_prefix_bans_only`, after the fields of [`XdpLimitValues`].
 pub(super) const PREFIX_BANS_ONLY_OFFSET: usize = 14 * 8;
 /// `xdp_limits.icmp_echo_total_pps`, after the flag.
 pub(super) const ICMP_ECHO_TOTAL_OFFSET: usize = 15 * 8;
 
 pub(super) const LIMIT_FIELDS: usize = 14;
-pub(super) const GUARD_SIZE: usize = 64;
+pub(in crate::xdp) const GUARD_SIZE: usize = 64;
 pub(super) const GUARD_FIELDS: usize = 5;
 /// Gained after 7.12. Without it the filter neither meters packets per source nor bans by itself.
 pub const GUARD_MAP: &str = "xdp_source_guard";
@@ -89,7 +95,7 @@ pub(super) const CIDR_KEY_V6_SIZE: usize = 20;
 pub(super) const SYNPROXY_CONFIG_SIZE: usize = 128;
 pub(super) const QUIC_CONFIG_SIZE: usize = 128;
 pub(super) const SIPHASH_KEY_SIZE: usize = 16;
-pub(super) const BUCKET_KEY_SIZE: usize = 16;
+pub(in crate::xdp) const BUCKET_KEY_SIZE: usize = 16;
 pub(super) const PORT_SLOTS: u32 = 65_536;
 
 /// What the filter's 64-bit refill arithmetic holds; see `LIMIT_MAX_*` in the header.
@@ -375,7 +381,7 @@ impl XdpLimitValues {
     }
 
     /// Leaves `v6_prefix_bans_only` as it was.
-    pub(super) fn write_into(&self, bytes: &mut [u8; XDP_LIMITS_SIZE]) {
+    pub(in crate::xdp) fn write_into(&self, bytes: &mut [u8; XDP_LIMITS_SIZE]) {
         for (cell, value) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.fields()) {
             *cell = value.to_ne_bytes();
         }
@@ -494,7 +500,7 @@ impl XdpGuardValues {
     }
 
     /// Leaves the spare fields after the known ones as they were.
-    pub(super) fn write_into(&self, bytes: &mut [u8; GUARD_SIZE]) {
+    pub(in crate::xdp) fn write_into(&self, bytes: &mut [u8; GUARD_SIZE]) {
         for (cell, value) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.fields()) {
             *cell = value.to_ne_bytes();
         }

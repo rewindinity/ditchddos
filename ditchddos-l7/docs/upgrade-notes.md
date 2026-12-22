@@ -6,6 +6,18 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.6: protected targets, service filters, the TCP state filter, packet signatures and observe
+  mode need the ditchddos-l3 object of this release: reload `ditchddos-xdp@*`, which the installer does.
+  Everything is off until configured. The TCP state filter has to see both directions of forwarded
+  connections; run it as `observe` first ([services.md](../../ditchddos-l3/docs/services.md)).
+- To v0.0.6: update every worker before you use the new settings of a domain. An older worker refuses
+  a domain whose rules use the new expression fields (`method`, `host`, `http_version`, `header`,
+  `cookie`, `query`, `ja4`, `http2_fingerprint`) or `observe`, and one that knows no rate limit `key`
+  or `login` either refuses it or applies the limit per address, bans included. A domain with an
+  access gate is never sent to a worker without the gate: the panel leaves it out and warns.
+- To v0.0.6: nodes that read their configuration from a shared PostgreSQL row do not go through that
+  check. Update all of them before switching on an access gate, or an older one serves the domain
+  to everyone.
 - To v0.0.5: a telemetry database URL that reaches only the sending machine (`localhost`, a
   loopback address or a Unix socket) is no longer pushed to nodes, which could not reach it: a node
   that takes `telemetry` gets no `telemetry.postgres_url` from such a source. A node with a

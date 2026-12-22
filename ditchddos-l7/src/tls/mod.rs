@@ -23,6 +23,7 @@ pub use ja4::{
     QuicHandshakeMetadata, RecordingStream, is_grease_u16, parse_client_hello_handshake,
     parse_client_hello_records,
 };
+pub(crate) use policy::client_authorities;
 pub use policy::{
     AlpnPolicy, DynamicSniResolver, NegotiatedAlpn, ResolverScope, TlsPolicyMatrix,
     TlsPolicyRejection, TlsProtocolVersion, TlsVersionPolicy,

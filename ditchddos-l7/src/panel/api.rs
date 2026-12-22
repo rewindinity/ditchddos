@@ -49,8 +49,11 @@ pub(super) struct DomainView {
     domain: DomainConfig,
     revision: String,
     turnstile_secret_set: bool,
+    oidc_secret_set: bool,
     cache_stats: Vec<crate::metrics::CacheRuleStats>,
     lfi_counts: serde_json::Value,
+    /// What each rule in observe mode would have stopped, by rule ID.
+    observed: std::collections::BTreeMap<String, u64>,
 }
 
 pub(super) const fn default_true() -> bool {
@@ -155,13 +158,16 @@ pub(super) fn domain_view(
     if let Some(crate::config::ApiAuth::Jwt { hs256_secret, .. }) = &mut redacted.waf.api.auth {
         *hs256_secret = None;
     }
+    redacted.access.oidc.client_secret = None;
     let counters = counters.unwrap_or_else(|| crate::notify::DomainCounters::local(&domain.domain));
     Ok(DomainView {
         revision: domain_revision(domain)?,
         turnstile_secret_set: domain.challenge.turnstile_secret_key.is_some(),
+        oidc_secret_set: domain.access.oidc.client_secret.is_some(),
         domain: redacted,
         cache_stats: counters.cache,
         lfi_counts: json!(counters.lfi),
+        observed: counters.observed,
     })
 }
 
@@ -562,6 +568,7 @@ impl Panel {
             (_, ["under-attack", ..]) => {
                 Box::pin(self.under_attack_route(method, parts, req, peer, grant)).await
             }
+            (_, ["streams", ..]) => Box::pin(self.streams_route(method, parts, req)).await,
             (_, ["xdp", ..]) => Box::pin(self.xdp_route(method, parts, req, peer, grant)).await,
             (_, ["feeds" | "countries" | "asns", ..]) => {
                 Box::pin(self.feeds_route(method, parts, req, peer, grant)).await

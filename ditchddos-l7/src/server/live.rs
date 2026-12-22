@@ -46,6 +46,7 @@ pub(crate) struct LiveConnection {
     tls_version: Option<&'static str>,
     sni: Option<String>,
     ja4: Option<String>,
+    http2_fingerprint: Option<Arc<super::h2_fingerprint::Http2Fingerprint>>,
     post_quantum: bool,
     /// The configured domain the TLS handshake chose, before any request named one.
     handshake_domain: Option<String>,
@@ -190,6 +191,7 @@ impl LiveConnection {
             tls_version,
             sni,
             ja4: ja4.map(ToString::to_string),
+            http2_fingerprint: meta.http2_fingerprint.clone(),
             post_quantum: meta.is_post_quantum(),
             handshake_domain,
             opened: Instant::now(),
@@ -302,6 +304,10 @@ impl LiveConnection {
             tls_version: self.tls_version.map(str::to_owned),
             sni: self.sni.clone(),
             ja4: self.ja4.clone(),
+            http2_fingerprint: self
+                .http2_fingerprint
+                .as_ref()
+                .and_then(|slot| slot.get().cloned()),
             post_quantum: self.post_quantum,
             age_ms,
             idle_ms: if last == 0 {
@@ -360,6 +366,8 @@ pub struct ConnectionInfo {
     pub tls_version: Option<String>,
     pub sni: Option<String>,
     pub ja4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_fingerprint: Option<String>,
     pub post_quantum: bool,
     pub age_ms: u64,
     /// Since the last request began, or since the connection opened.

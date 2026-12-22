@@ -94,11 +94,15 @@ pub fn listener_ports(config: &DitchConfig, mode: OperatingMode) -> Vec<u16> {
     if config.metrics.enabled {
         binds.push(&config.metrics.bind);
     }
+    let streams = mode
+        .runs_waf()
+        .then(|| crate::config::stream_ports(config, crate::config::StreamProtocol::Tcp));
     let ports: BTreeSet<u16> = binds
         .into_iter()
         .filter_map(|bind| bind.parse::<SocketAddr>().ok())
         .filter(|address| !address.ip().is_loopback() && address.port() != 0)
         .map(|address| address.port())
+        .chain(streams.into_iter().flatten())
         .collect();
     ports.into_iter().collect()
 }

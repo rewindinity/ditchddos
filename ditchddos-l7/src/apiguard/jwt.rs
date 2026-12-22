@@ -191,6 +191,32 @@ fn claim_secs(claims: &Value, name: &str) -> Option<u64> {
 /// A malformed token, an algorithm or key this setup does not allow, a bad signature, or a claim
 /// that does not hold.
 pub fn verify(token: &str, expect: &Expect<'_>, now: u64) -> Result<String, String> {
+    let claims = verify_claims(token, expect, now)?;
+    Ok(claims
+        .get("sub")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned())
+}
+
+/// [`verify_claims`], fetching the key set first if it lacks the token's key.
+pub(crate) async fn verify_fetching(
+    token: &str,
+    expect: &Expect<'_>,
+    now: u64,
+) -> Result<Value, String> {
+    match (verify_claims(token, expect, now), expect.jwks_url) {
+        (Err(why), Some(url)) if why == UNKNOWN_KEY => {
+            refresh(url).await?;
+            verify_claims(token, expect, now)
+        }
+        (checked, _) => checked,
+    }
+}
+
+const UNKNOWN_KEY: &str = "unknown key";
+
+fn verify_claims(token: &str, expect: &Expect<'_>, now: u64) -> Result<Value, String> {
     if token.len() > MAX_TOKEN_BYTES {
         return Err("token too long".to_string());
     }
@@ -214,7 +240,7 @@ pub fn verify(token: &str, expect: &Expect<'_>, now: u64) -> Result<String, Stri
         }
         "RS256" | "ES256" => {
             let url = expect.jwks_url.ok_or("no key set for this algorithm")?;
-            let key = find_key(url, header.kid.as_deref()).ok_or("unknown key")?;
+            let key = find_key(url, header.kid.as_deref()).ok_or(UNKNOWN_KEY)?;
             let valid = match (header.alg.as_str(), &key) {
                 ("RS256", PublicKey::Rsa { n, e }) => signature::RsaPublicKeyComponents { n, e }
                     .verify(
@@ -265,11 +291,7 @@ pub fn verify(token: &str, expect: &Expect<'_>, now: u64) -> Result<String, Stri
             return Err("wrong audience".to_string());
         }
     }
-    Ok(claims
-        .get("sub")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned())
+    Ok(claims)
 }
 
 /// The length of `header.payload`, what the signature covers.

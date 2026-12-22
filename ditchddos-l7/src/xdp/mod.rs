@@ -1,10 +1,12 @@
 pub mod capture;
 mod firewall;
+pub mod l3_signatures;
 mod manager;
 mod maps;
 mod offload;
 pub mod quic;
 pub mod selftest;
+mod stages;
 mod synproxy;
 mod sys;
 
@@ -29,12 +31,14 @@ pub use maps::{
     DROP_SLOTS, GUARD_MAP, PASSED_SLOTS, PRESET_ANTI_AMP, PRESET_ASN, PRESET_BYTE_RATE,
     PRESET_DITCHDDOS, PRESET_FIREWALL, PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP,
     PRESET_L4_ANOMALY, PRESET_MALICIOUS, PRESET_MANUAL, PRESET_MANUAL_BLOCK, PRESET_NONE,
-    PRESET_PROTOCOL, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SLOTS, PRESET_SYNFLOOD,
-    PRESET_SYNPROXY, PRESET_TLS_ANOMALY, PROXY_MAPS, QuicCell, STAT_MALFORMED, STAT_NON_IP,
-    STAT_PASSED, STAT_WHITELISTED, SynProxyCell, XdpError, XdpMaps,
+    PRESET_PROTOCOL, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SIGNATURE, PRESET_SLOTS,
+    PRESET_SYNFLOOD, PRESET_SYNPROXY, PRESET_TARGET, PRESET_TCP_STATE, PRESET_TLS_ANOMALY,
+    PROXY_MAPS, QuicCell, STAT_MALFORMED, STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED, SynProxyCell,
+    XdpError, XdpMaps,
 };
 use maps::{LIMIT_MAX_BURST, LIMIT_MAX_PPS, LIMIT_MAX_RATE_BYTES};
 pub use offload::{spawn_offload, xdp_only_sets};
+pub use stages::{STAGE_MAP, ShieldStatus, StageController, TargetStatus, target_that_refuses};
 pub use synproxy::{AutoSwitch, SynProxyController, listener_ports};
 
 /// Cells of `xdp_synproxy_stats`.
@@ -317,6 +321,9 @@ pub struct XdpStatus {
     pub missing_maps: Vec<String>,
     #[serde(default)]
     pub firewall: Option<FirewallStatus>,
+    /// `None` when the loaded `ditchddos-l3` predates targets, service filters and signatures.
+    #[serde(default)]
+    pub shield: Option<ShieldStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

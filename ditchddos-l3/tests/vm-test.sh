@@ -12,10 +12,11 @@ kernel=${KERNEL:-/boot/vmlinuz-linux}
 modules=${MODULES:-/usr/lib/modules/$(uname -r)}
 
 make -s -C "$l3" all build/datapath_test build/synproxy_peer build/xdp_pass.o
+target=${CARGO_TARGET_DIR:-$l7/target}
 cargo build --quiet --manifest-path "$l7/Cargo.toml" --bin ditchddos
 test_binary() {
 	cargo test --manifest-path "$l7/Cargo.toml" --test "$1" --no-run 2>&1 |
-		grep -o "target/debug/[^ )]*/$1-[0-9a-f]*" | head -n 1
+		grep -o "debug/[^ )]*/$1-[0-9a-f]*" | head -n 1
 }
 pinned_test=$(test_binary xdp_pinned)
 quic_test=$(test_binary quic_xdp)
@@ -38,13 +39,14 @@ install_with_libraries() {
 
 for tool in bash ip mount ping curl sleep cat grep rm seq insmod mkdir sed env sysctl tc ls cp head tail stat chmod \
 	setpriv ln sh awk sort basename date id mv timeout tr readlink; do
-	install_with_libraries "$(command -v "$tool")" "$root/usr/bin/$tool"
+	# From the system directories: a wrapper earlier in PATH is a script that the guest cannot run.
+	install_with_libraries "$(PATH=/usr/bin:/usr/sbin:/bin:/sbin type -P "$tool")" "$root/usr/bin/$tool"
 done
 install_with_libraries "$l3/build/ditchddos-xdp" "$root/ditchddos/ditchddos-xdp"
 install_with_libraries "$l3/build/datapath_test" "$root/ditchddos/datapath_test"
-install_with_libraries "$l7/target/debug/ditchddos" "$root/ditchddos/ditchddos"
-install_with_libraries "$l7/$pinned_test" "$root/ditchddos/xdp_pinned"
-install_with_libraries "$l7/$quic_test" "$root/ditchddos/quic_xdp"
+install_with_libraries "$target/debug/ditchddos" "$root/ditchddos/ditchddos"
+install_with_libraries "$target/$pinned_test" "$root/ditchddos/xdp_pinned"
+install_with_libraries "$target/$quic_test" "$root/ditchddos/quic_xdp"
 install_with_libraries "$l3/build/synproxy_peer" "$root/ditchddos/synproxy_peer"
 cp "$l3/build/xdp_pass.o" "$root/ditchddos/"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 7 -subj /CN=e2e.test \

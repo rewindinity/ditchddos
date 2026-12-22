@@ -53,3 +53,41 @@ and `ssh` (`port`, `new_per_min`, `burst`, `ban_after`, `ban_window_secs`, `ban_
 rates `wireguard_handshake_pps`, `dns_query_pps` and `dns_drop_any`. With either section set, L7
 owns the firewall maps; without both, `ditchddos-xdp firewall` keeps them. The L3 [firewall docs](../../ditchddos-l3/docs/firewall.md) explain
 the datapath, the lock-out guard and how replies to the host's own connections pass.
+
+## Targets, services, TCP state and signatures
+
+These sections drive what [services.md](../../ditchddos-l3/docs/services.md) of ditchddos-l3 describes.
+As with the firewall, a section that is absent stays with `ditchddos-xdp`. They need a ditchddos-l3
+object of the same release; without one L7 keeps the settings and the panel says they are not in force.
+
+- `xdp.observe` lists presets that count what they would drop and let it pass: `geoblock`,
+  `malicious`, `asn`, `anti_amp`, `tls_anomaly`, `quic_anomaly`, `synflood`, `icmp`, `fragment`,
+  `l4_anomaly`, `byte_rate`, `firewall`, `protocol`, `target` or `signature`. A preset switched off
+  stays off.
+- `xdp.targets` holds up to 63 protected targets: `name`, `matches` (`network`, optional `proto` and
+  `ports`), `limits` (departures from `xdp.limits`), `presets`, `deny` and `allow` (`networks`,
+  `countries`, `asns`; the most specific entry decides and `allow` wins a tie), `allow_only`,
+  `ignore_host_lists`, `observe`, `syn_reset` and `skip_tcp_state`.
+- `xdp.services` holds `entries` of `service` and `ports`, and `rates` (`fivem_tcp` for FiveM's TCP
+  side) to replace the published ones. It opens the ports in the firewall. Presets:
+  `source`, `fivem`, `minecraft` (Java), `raknet` (Bedrock before 26.60), `webrtc` (Bedrock from
+  26.60), `teamspeak`, `openvpn`, `mumble` and `sip`. Each comes from a published filter or protocol:
+  [sources of the presets](../../ditchddos-l3/docs/services.md#sources-of-the-presets).
+- `xdp.tcp_state` has `mode` (`off`, `observe`, `on`), `unknown_pps` (100), `unknown_burst` (200),
+  `flow_idle_secs` (7200) and `learn_secs` (300).
+- `xdp.signatures` has `mode` (`off`, `suggest`, `enforce`) and `linger_secs` (600). `suggest` finds
+  signatures and only counts their matches until someone switches one to drop.
+
+```json
+"xdp": {
+  "observe": ["protocol"],
+  "targets": [ { "name": "game", "matches": [ { "network": "203.0.113.20", "proto": "udp", "ports": ["27015-27020"] } ],
+                 "limits": { "pps": 2000, "pps_burst": 4000 }, "deny": { "countries": ["XX"] } } ],
+  "services": { "entries": [ { "service": "source", "ports": ["27015-27020"] } ] },
+  "tcp_state": { "mode": "observe" },
+  "signatures": { "mode": "suggest" }
+}
+```
+
+Observe first, look at the counters in the panel (**Network firewall**) or in
+`ditchddos_xdp_observed_packets_total`, and only then let a filter drop.

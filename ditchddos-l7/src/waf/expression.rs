@@ -1,14 +1,15 @@
 use super::antibot::SOURCE_CATEGORIES;
 use super::inject::{self, InjectionKind};
 use super::lfi::{self, LfiTargets};
+use super::login::form_decoded;
 use super::path::{builtin_rule, inspect_request_line};
 use super::policy::{IpList, WafConfigError};
 use super::{WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::{Condition, DomainConfig, ExprAction, ExprField, ExprOp, Predicate, WafMode};
 use crate::ipset::{asn_set_name, parse_cidr_entry, strip_cidr_suffix};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
-use http::StatusCode;
 use http::header::{HeaderName, ORIGIN, REFERER, USER_AGENT};
+use http::{StatusCode, Version};
 use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 
@@ -25,6 +26,14 @@ enum Text {
     Path,
     Referer,
     RefererHost,
+    Method,
+    Host,
+    HttpVersion,
+    Header(HeaderName),
+    Cookie(String),
+    Query(Option<String>),
+    Ja4,
+    Http2Fingerprint,
 }
 
 enum Check {
@@ -77,6 +86,7 @@ enum Node {
 
 struct Rule {
     id: super::RuleId,
+    observe: bool,
     when: Node,
     then: ExprAction,
     otherwise: Option<ExprAction>,
@@ -99,6 +109,7 @@ impl ExpressionPolicy {
                 match compile_node(&rule.when) {
                     Ok(when) => rules.push(Rule {
                         id: format!("expr:{}", rule.name.trim()).into(),
+                        observe: rule.observe,
                         when,
                         then: rule.then,
                         otherwise: rule.otherwise,
@@ -127,12 +138,18 @@ impl ExpressionPolicy {
 }
 
 fn list(predicate: &Predicate) -> Vec<String> {
+    // Its values hold commas.
+    let separators: &[char] = if predicate.field == ExprField::Http2Fingerprint {
+        &[' ', '\n']
+    } else {
+        &[',', '\n']
+    };
     match predicate.op {
         ExprOp::In | ExprOp::NotIn => predicate
             .values
             .iter()
             .chain(std::iter::once(&predicate.value))
-            .flat_map(|raw| raw.split([',', '\n']))
+            .flat_map(|raw| raw.split(separators))
             .map(|item| item.trim().to_owned())
             .filter(|item| !item.is_empty())
             .collect(),
@@ -146,13 +163,13 @@ fn list(predicate: &Predicate) -> Vec<String> {
 fn merge_negations(of: &[Condition]) -> Vec<Condition> {
     let negated = |condition: &Condition| match condition {
         Condition::Match(predicate) if matches!(predicate.op, ExprOp::Ne | ExprOp::NotIn) => {
-            Some(predicate.field)
+            Some((predicate.field, predicate.name.to_ascii_lowercase()))
         }
         _ => None,
     };
     let mut merged: Vec<Condition> = Vec::with_capacity(of.len());
     for condition in of {
-        let Some(field) = negated(condition) else {
+        let Some(tested) = negated(condition) else {
             merged.push(condition.clone());
             continue;
         };
@@ -161,13 +178,14 @@ fn merge_negations(of: &[Condition]) -> Vec<Condition> {
         };
         match merged
             .iter_mut()
-            .find(|earlier| negated(earlier) == Some(field))
+            .find(|earlier| negated(earlier).as_ref() == Some(&tested))
         {
             Some(Condition::Match(first)) => {
                 let mut values = list(first);
                 values.extend(list(predicate));
                 *first = Predicate {
-                    field,
+                    field: first.field,
+                    name: first.name.clone(),
                     op: ExprOp::NotIn,
                     value: String::new(),
                     values,
@@ -197,6 +215,16 @@ fn compile_predicate(predicate: &Predicate) -> Result<Node, String> {
     let items = list(predicate);
     if items.is_empty() {
         return Err("a condition has no value".into());
+    }
+    let name = predicate.name.trim();
+    match predicate.field.takes_name() {
+        Some(true) if name.is_empty() => {
+            return Err(format!("{:?} needs a name", predicate.field));
+        }
+        None if !name.is_empty() => {
+            return Err(format!("{:?} takes no name", predicate.field));
+        }
+        _ => {}
     }
     let negate = matches!(predicate.op, ExprOp::Ne | ExprOp::NotIn);
     let membership = matches!(
@@ -300,12 +328,43 @@ fn compile_predicate(predicate: &Predicate) -> Result<Node, String> {
                 .flatten()
                 .collect(),
         ),
-        ExprField::UserAgent | ExprField::UriPath | ExprField::Referer | ExprField::RefererHost => {
-            let text = || match predicate.field {
+        ExprField::UserAgent
+        | ExprField::UriPath
+        | ExprField::Referer
+        | ExprField::RefererHost
+        | ExprField::Method
+        | ExprField::Host
+        | ExprField::HttpVersion
+        | ExprField::Header
+        | ExprField::Cookie
+        | ExprField::Query
+        | ExprField::Ja4
+        | ExprField::Http2Fingerprint => {
+            let compiled = match predicate.field {
                 ExprField::UserAgent => Text::Agent,
                 ExprField::Referer => Text::Referer,
                 ExprField::RefererHost => Text::RefererHost,
+                ExprField::Method => Text::Method,
+                ExprField::Host => Text::Host,
+                ExprField::HttpVersion => Text::HttpVersion,
+                ExprField::Header => Text::Header(
+                    HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes())
+                        .map_err(|_| format!("`{name}` is not a header name"))?,
+                ),
+                ExprField::Cookie => Text::Cookie(name.to_owned()),
+                ExprField::Query => Text::Query((!name.is_empty()).then(|| name.to_owned())),
+                ExprField::Ja4 => Text::Ja4,
+                ExprField::Http2Fingerprint => Text::Http2Fingerprint,
                 _ => Text::Path,
+            };
+            let text = move || compiled;
+            let items: Vec<String> = if predicate.field == ExprField::HttpVersion && membership {
+                items
+                    .iter()
+                    .map(|item| http_version(item))
+                    .collect::<Result<_, _>>()?
+            } else {
+                items
             };
             let first = items[0].clone();
             match predicate.op {
@@ -369,32 +428,71 @@ impl Check {
                 Source::Agent(bit) => request.agent_match().has(bit),
             }),
             Self::Suspects(kinds) => kinds.iter().any(|kind| suspect(*kind, request, lfi)),
-            Self::Equals(text, items) => {
-                let value = text_of(text, request);
+            Self::Equals(text, items) => any_text(text, request, |value| {
                 let trimmed = value.trim_end_matches('/');
                 items.iter().any(|item| {
-                    item.eq_ignore_ascii_case(&value)
+                    item.eq_ignore_ascii_case(value)
                         || (matches!(text, Text::Path)
                             && item.trim_end_matches('/').eq_ignore_ascii_case(trimmed))
                 })
+            }),
+            Self::Contains(text, needle) => {
+                any_text(text, request, |value| needle.is_match(value.as_bytes()))
             }
-            Self::Contains(text, needle) => needle.is_match(text_of(text, request).as_bytes()),
-            Self::Prefix(text, needle) => {
-                let value = text_of(text, request);
+            Self::Prefix(text, needle) => any_text(text, request, |value| {
                 value
                     .as_bytes()
                     .get(..needle.len())
                     .is_some_and(|start| start.eq_ignore_ascii_case(needle.as_bytes()))
-            }
-            Self::Suffix(text, needle) => {
-                let value = text_of(text, request);
+            }),
+            Self::Suffix(text, needle) => any_text(text, request, |value| {
                 value.len().checked_sub(needle.len()).is_some_and(|from| {
                     value.as_bytes()[from..].eq_ignore_ascii_case(needle.as_bytes())
                 })
+            }),
+            Self::Pattern(text, pattern) => {
+                any_text(text, request, |value| pattern.is_match(value))
             }
-            Self::Pattern(text, pattern) => pattern.is_match(&text_of(text, request)),
         }
     }
+}
+
+/// `1.1` for `HTTP/1.1`, and `2` for `2.0`.
+fn http_version(raw: &str) -> Result<String, String> {
+    let lower = raw.to_ascii_lowercase();
+    let number = lower.strip_prefix("http/").unwrap_or(&lower);
+    match number {
+        "1.0" | "1.1" | "2" | "3" => Ok(number.to_owned()),
+        "2.0" | "3.0" => Ok(number[..1].to_owned()),
+        _ => Err(format!("`{raw}` is not 1.0, 1.1, 2 or 3")),
+    }
+}
+
+/// Tests every value of a cookie or parameter sent more than once, since which one a backend reads
+/// differs. One that was not sent is tested as an empty text.
+fn any_text(text: &Text, request: &WafRequest<'_>, mut test: impl FnMut(&str) -> bool) -> bool {
+    let mut found = false;
+    let mut hit = false;
+    match text {
+        Text::Cookie(name) => {
+            for (_, value) in super::cookies(request.req.headers()).filter(|(n, _)| n == name) {
+                found = true;
+                hit |= test(&value);
+            }
+        }
+        Text::Query(Some(name)) => {
+            let query = request.req.uri().query().unwrap_or("");
+            for pair in query.split('&') {
+                let (field, value) = pair.split_once('=').unwrap_or((pair, ""));
+                if form_decoded(field) == *name {
+                    found = true;
+                    hit |= test(&form_decoded(value));
+                }
+            }
+        }
+        _ => return test(&text_of(text, request)),
+    }
+    if found { hit } else { test("") }
 }
 
 fn text_of<'r>(text: &Text, request: &'r WafRequest<'_>) -> Cow<'r, str> {
@@ -417,6 +515,41 @@ fn text_of<'r>(text: &Text, request: &'r WafRequest<'_>) -> Cow<'r, str> {
             };
             Cow::Owned(url_host(&source))
         }
+        Text::Method => Cow::Borrowed(request.req.method().as_str()),
+        Text::Host => Cow::Borrowed(request.ctx.host()),
+        Text::HttpVersion => Cow::Borrowed(match request.req.version() {
+            Version::HTTP_09 | Version::HTTP_10 => "1.0",
+            Version::HTTP_2 => "2",
+            Version::HTTP_3 => "3",
+            _ => "1.1",
+        }),
+        Text::Header(name) => {
+            let mut values = request.req.headers().get_all(name).iter();
+            let first = values.next().map_or(&[][..], http::HeaderValue::as_bytes);
+            let mut joined = String::from_utf8_lossy(first);
+            for value in values {
+                let joined = joined.to_mut();
+                joined.push_str(", ");
+                joined.push_str(&String::from_utf8_lossy(value.as_bytes()));
+            }
+            joined
+        }
+        Text::Query(_) => Cow::Borrowed(request.req.uri().query().unwrap_or("")),
+        Text::Cookie(_) => Cow::Borrowed(""),
+        Text::Ja4 => Cow::Borrowed(
+            request
+                .ctx
+                .connection()
+                .ja4()
+                .map_or("", crate::tls::Ja4Fingerprint::as_str),
+        ),
+        Text::Http2Fingerprint => Cow::Borrowed(
+            request
+                .ctx
+                .connection()
+                .http2_fingerprint()
+                .unwrap_or_default(),
+        ),
     }
 }
 
@@ -496,6 +629,16 @@ fn verdict(action: ExprAction) -> Option<WafVerdict> {
     }
 }
 
+/// Only a verdict that would have stopped the request is counted.
+fn observe(rule: &Rule, action: ExprAction, request: &WafRequest<'_>) {
+    let stops = verdict(action).is_some_and(|verdict| {
+        verdict != WafVerdict::Bypass && request.settle(verdict).stops_pipeline()
+    });
+    if stops && let Some(metrics) = request.ctx.domain_metrics() {
+        metrics.observed(&rule.id);
+    }
+}
+
 /// Runs first, so a `pass` rule skips every later stage and a `block` is the first thing to answer.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExpressionFilter;
@@ -510,6 +653,10 @@ impl WafRule for ExpressionFilter {
                 rule.otherwise
             };
             let Some(action) = action else { continue };
+            if rule.observe {
+                observe(rule, action, request);
+                continue;
+            }
             let verdict = verdict(action)?;
             if request.settle(verdict).stops_pipeline() {
                 return Some(WafDecision::new(rule.id.clone(), verdict));
@@ -587,6 +734,138 @@ mod tests {
             "value"
         };
         json!({ "type": "match", "field": field, "op": op, key: value })
+    }
+
+    fn named(field: &str, name: &str, op: &str, value: serde_json::Value) -> serde_json::Value {
+        let mut test = m(field, op, value);
+        test["name"] = json!(name);
+        test
+    }
+
+    #[test]
+    fn request_parts_are_matched_by_name() {
+        let blocks = |when: serde_json::Value, uri: &str, headers: &[(&str, &str)]| {
+            let rules = json!([{ "name": "r", "when": when, "then": "block" }]);
+            run_with(rules, uri, "x", "203.0.113.5:1", headers).is_some()
+        };
+        let yes = [
+            (m("method", "eq", json!("get")), "/", vec![]),
+            (m("host", "eq", json!("example.com")), "/", vec![]),
+            (
+                m("http_version", "in", json!(["HTTP/2", "HTTP/1.1"])),
+                "/",
+                vec![],
+            ),
+            (
+                named("header", "X-Api", "eq", json!("one, two")),
+                "/",
+                vec![("x-api", "one"), ("X-Api", "two")],
+            ),
+            (named("header", "x-api", "eq", json!("")), "/", vec![]),
+            (
+                named("cookie", "sid", "starts_with", json!("ab")),
+                "/",
+                vec![("cookie", "a=1; sid=abc")],
+            ),
+            (
+                named("cookie", "sid", "eq", json!("two")),
+                "/",
+                vec![("cookie", "sid=one"), ("cookie", "sid=two")],
+            ),
+            (
+                named("query", "q", "eq", json!("a b/c")),
+                "/?x=1&%71=a+b%2Fc",
+                vec![],
+            ),
+            (named("query", "q", "eq", json!("2")), "/?q=1&q=2", vec![]),
+            (
+                m("query", "contains", json!("debug=1")),
+                "/?debug=1",
+                vec![],
+            ),
+            (m("ja4", "eq", json!("")), "/", vec![]),
+            (m("http2_fingerprint", "eq", json!("")), "/", vec![]),
+        ];
+        for (when, uri, headers) in yes {
+            assert!(blocks(when.clone(), uri, &headers), "{when}");
+        }
+        let no = [
+            (
+                named("cookie", "sid", "ne", json!("two")),
+                "/",
+                vec![("cookie", "sid=one; sid=two")],
+            ),
+            (
+                named("cookie", "sid", "eq", json!("1")),
+                "/",
+                vec![("cookie", "xsid=1")],
+            ),
+            (
+                named("query", "q", "matches", json!("^1$")),
+                "/?qq=1",
+                vec![],
+            ),
+            (m("http_version", "eq", json!("3")), "/", vec![]),
+        ];
+        for (when, uri, headers) in no {
+            assert!(!blocks(when.clone(), uri, &headers), "{when}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_asked_for_where_it_means_something() {
+        for (when, valid) in [
+            (m("header", "eq", json!("x")), false),
+            (named("header", "bad name", "eq", json!("x")), false),
+            (named("cookie", "sid", "eq", json!("x")), true),
+            (named("method", "x", "eq", json!("GET")), false),
+            (m("query", "contains", json!("x")), true),
+            (m("http_version", "eq", json!("4")), false),
+            (
+                json!({ "type": "any", "of": [
+                    named("cookie", "a", "ne", json!("1")),
+                    named("cookie", "b", "ne", json!("1")),
+                ] }),
+                true,
+            ),
+        ] {
+            let parsed: Condition = serde_json::from_value(when.clone()).expect("condition");
+            let compiled = compile_node(&parsed);
+            assert_eq!(compiled.is_ok(), valid, "{when}");
+            if let Ok(Node::Any(nodes)) = compiled {
+                assert_eq!(nodes.len(), 2, "different cookies are not one negated list");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fingerprint_list_keeps_the_commas_of_its_values() {
+        let one = "1:65536|00|0|m,a,s,p";
+        let predicate = Predicate {
+            field: ExprField::Http2Fingerprint,
+            name: String::new(),
+            op: ExprOp::In,
+            value: String::new(),
+            values: vec![format!("{one} 4:1|00|0|m")],
+        };
+        assert_eq!(list(&predicate), [one, "4:1|00|0|m"]);
+    }
+
+    #[test]
+    fn an_observed_rule_is_counted_and_stops_nothing() {
+        let rules = json!([
+            { "name": "watched", "observe": true, "when": m("uri_path", "eq", json!("/x")), "then": "block" },
+            { "name": "real", "when": m("uri_path", "eq", json!("/x")), "then": "challenge" },
+        ]);
+        let before = crate::metrics::metrics()
+            .observed_requests("example.com")
+            .get("expr:watched")
+            .copied()
+            .unwrap_or(0);
+        let decision = run(rules, "/x", "x", "203.0.113.5:1").expect("the next rule decides");
+        assert_eq!(decision.rule_id, "expr:real");
+        let after = crate::metrics::metrics().observed_requests("example.com")["expr:watched"];
+        assert_eq!(after, before + 1);
     }
 
     fn plan_rules() -> serde_json::Value {

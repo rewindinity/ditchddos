@@ -337,6 +337,24 @@ pub struct TlsPolicyMatrix {
     tcp_configs: [[Arc<rustls::ServerConfig>; 3]; 3],
     rejecting_tcp_config: Arc<rustls::ServerConfig>,
     quic_server_config: quinn::ServerConfig,
+    gated: Arc<dashmap::DashMap<(String, usize, usize), GatedConfig>>,
+}
+
+/// A configuration that asks for client certificates, and the authorities it was built for.
+type GatedConfig = (String, Arc<rustls::ServerConfig>);
+
+/// The authorities that sign the client certificates of `domain`, where it asks for them.
+pub(crate) fn client_authorities<'c>(
+    config: &'c crate::config::DitchConfig,
+    domain: &str,
+) -> Option<&'c str> {
+    let access = &config
+        .domains
+        .iter()
+        .find(|found| found.domain == domain)?
+        .access;
+    (access.mode == crate::config::AccessMode::ClientCertificate)
+        .then_some(access.client_certificate.ca_pem.as_str())
 }
 
 impl fmt::Debug for TlsPolicyMatrix {
@@ -432,6 +450,7 @@ impl TlsPolicyMatrix {
             tcp_configs,
             rejecting_tcp_config,
             quic_server_config,
+            gated: Arc::default(),
         })
     }
 
@@ -485,8 +504,64 @@ impl TlsPolicyMatrix {
             );
         }
 
-        let selected = Arc::clone(&self.tcp_configs[enabled_ver.index()][enabled_alpn.index()]);
+        let selected = &self.tcp_configs[enabled_ver.index()][enabled_alpn.index()];
+        let selected = if domain_cfg.access.mode == crate::config::AccessMode::ClientCertificate {
+            self.asking_for_certificate(
+                selected,
+                enabled_ver,
+                enabled_alpn,
+                &domain_cfg.domain,
+                &domain_cfg.access.client_certificate.ca_pem,
+            )
+        } else {
+            Arc::clone(selected)
+        };
         Ok((selected, domain_cfg.domain.clone()))
+    }
+
+    /// `base` with the domain's client authorities. Without usable ones it stays as it is, and the
+    /// access gate refuses every visitor for want of a certificate.
+    fn asking_for_certificate(
+        &self,
+        base: &Arc<rustls::ServerConfig>,
+        ver: EnabledTlsVersions,
+        alpn: EnabledAlpn,
+        domain: &str,
+        ca_pem: &str,
+    ) -> Arc<rustls::ServerConfig> {
+        let key = (domain.to_owned(), ver.index(), alpn.index());
+        if let Some(built) = self.gated.get(&key)
+            && built.0 == ca_pem
+        {
+            return Arc::clone(&built.1);
+        }
+        let verifier = match crate::access::certificate::verifier(ca_pem) {
+            Ok(verifier) => verifier,
+            Err(err) => {
+                tracing::error!(domain, %err, "The client certificate authorities are unusable");
+                return Arc::clone(base);
+            }
+        };
+        let builder = match rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(ver.rustls_versions())
+        {
+            Ok(builder) => builder,
+            Err(err) => {
+                tracing::error!(domain, %err, "Could not ask for client certificates");
+                return Arc::clone(base);
+            }
+        };
+        let mut config = builder
+            .with_client_cert_verifier(verifier)
+            .with_cert_resolver(Arc::clone(&base.cert_resolver));
+        config.alpn_protocols = alpn.alpn_bytes();
+        // A resumed session would carry a certificate checked against older authorities.
+        config.send_tls13_tickets = 0;
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        let config = Arc::new(config);
+        self.gated
+            .insert(key, (ca_pem.to_owned(), Arc::clone(&config)));
+        config
     }
 
     #[must_use]

@@ -792,6 +792,14 @@ async fn run(mut args: CliArgs) -> Result<()> {
             runtime.config_engine.clone(),
             server.detector().clone(),
         );
+        let l3_signature_task = match &runtime.bans {
+            BanBackend::Xdp(maps) => ditchddos_l7::xdp::l3_signatures::spawn_signature_miner(
+                maps,
+                runtime.config_engine.clone(),
+                server.detector().clone(),
+            ),
+            BanBackend::Memory(_) => None,
+        };
         let ban_log_task = ditchddos_l7::waf::spawn_ban_log_flush();
         let takes_pushes = runtime.mode == OperatingMode::WafOnly
             || runtime.config_engine.load().cluster.accept.is_some();
@@ -854,6 +862,9 @@ async fn run(mut args: CliArgs) -> Result<()> {
         }
         captures.stop_for_shutdown();
         signature_task.abort();
+        if let Some(task) = l3_signature_task {
+            task.abort();
+        }
         ban_log_task.abort();
         ditchddos_l7::waf::flush_ban_log();
         jwks_task.abort();

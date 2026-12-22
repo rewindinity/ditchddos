@@ -4,7 +4,7 @@ use super::sys::{self, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_LPM_TRIE, BPF_MAP_TYPE_P
 use crate::cli::OperatingMode;
 use crate::config::{
     AlwaysOpen, ConfigEngine, ConnectionMeter, DitchConfig, DnsRole, FirewallConfig, FirewallMode,
-    IcmpPolicy, Listed, ProtocolsConfig, SourcePrefix,
+    IcmpPolicy, Listed, ProtocolsConfig, ServicesConfig, SourcePrefix,
 };
 use crate::ipset::parse_cidr_entry;
 use ip_network::IpNetwork;
@@ -376,6 +376,10 @@ pub fn always_open(config: &DitchConfig, mode: OperatingMode) -> AlwaysOpen {
     let mut udp = Vec::new();
     if mode.runs_waf() {
         udp.push(https_port(config));
+        udp.extend(crate::config::stream_ports(
+            config,
+            crate::config::StreamProtocol::Udp,
+        ));
     }
     if mode.runs_panel()
         && config.panel.http3
@@ -384,8 +388,17 @@ pub fn always_open(config: &DitchConfig, mode: OperatingMode) -> AlwaysOpen {
     {
         udp.push(panel.port());
     }
-    if let Some(protocols) = &config.xdp.protocols {
-        let (service_tcp, service_udp) = protocols.open_ports();
+    for (service_tcp, service_udp) in [
+        config
+            .xdp
+            .protocols
+            .as_ref()
+            .map(ProtocolsConfig::open_ports),
+        config.xdp.services.as_ref().map(ServicesConfig::open_ports),
+    ]
+    .into_iter()
+    .flatten()
+    {
         tcp.extend(service_tcp);
         udp.extend(service_udp);
     }
@@ -545,6 +558,20 @@ pub fn plan(config: &DitchConfig, mode: OperatingMode) -> FirewallPlan {
         .as_ref()
         .map(|protocols| plan_protocols(protocols, &mut ports, &mut sources))
         .unwrap_or_default();
+    for entry in config.xdp.services.iter().flat_map(|all| &all.entries) {
+        for port in entry.ports.iter().flat_map(|range| range.ports()) {
+            for (used, tcp, shift) in [
+                (entry.service.tcp(), true, FW_PORT_TCP_KIND_SHIFT),
+                (entry.service.udp(), false, FW_PORT_UDP_KIND_SHIFT),
+            ] {
+                if used {
+                    let cell = &mut ports[usize::from(port)];
+                    let kind = u32::from(super::stages::service_cell(entry.service, tcp));
+                    *cell = (*cell & !(0xff << shift)) | (kind << shift);
+                }
+            }
+        }
+    }
     let (ephemeral_low, ephemeral_high) = read_ephemeral_range();
     FirewallPlan {
         cell: FirewallCell {
@@ -698,7 +725,24 @@ impl XdpMaps {
             return Ok(0);
         };
         let current = maps.port_cells()?;
-        let mut changed = maps.write_ports(&current, &plan.ports)?;
+        let mut changed = if self.stage_maps().is_some() {
+            maps.write_ports(&current, &plan.ports)?
+        } else {
+            // An older filter reads a service kind modulo PROTO_KINDS, as some other service.
+            let known = |cell: u32, shift: u32| {
+                if (cell >> shift) & 0xff < PROTO_KINDS as u32 {
+                    cell
+                } else {
+                    cell & !(0xff << shift)
+                }
+            };
+            let ports: Vec<u32> = plan
+                .ports
+                .iter()
+                .map(|cell| known(known(*cell, FW_PORT_TCP_KIND_SHIFT), FW_PORT_UDP_KIND_SHIFT))
+                .collect();
+            maps.write_ports(&current, &ports)?
+        };
         changed += maps.write_sources(&plan.sources)?;
         changed += usize::from(maps.write_protocols(&plan.protocols)?);
         // The cell goes last, so that a stricter mode never applies before its open ports do.
@@ -707,7 +751,12 @@ impl XdpMaps {
     }
 }
 
-/// Owns the firewall and protocol maps while `xdp.firewall` or `xdp.protocols` is set.
+/// `xdp.services` marks its ports in the firewall's own map.
+fn is_managed(config: &DitchConfig) -> bool {
+    config.xdp.firewall.is_some() || config.xdp.protocols.is_some() || config.xdp.services.is_some()
+}
+
+/// Owns the firewall and protocol maps while any of the sections that fill them is set.
 #[derive(Debug)]
 pub struct FirewallController {
     maps: Arc<XdpMaps>,
@@ -724,7 +773,7 @@ impl FirewallController {
     pub fn start(self) -> Option<tokio::task::JoinHandle<()>> {
         if self.maps.firewall_maps().is_none() {
             let config = self.engine.snapshot();
-            if config.xdp.firewall.is_some() || config.xdp.protocols.is_some() {
+            if is_managed(&config) {
                 warn!(
                     "The loaded ditchddos-l3 predates the XDP firewall and protocol filters; attach a current ditchddos-l3 to use them"
                 );
@@ -765,7 +814,7 @@ impl FirewallController {
         was_managed: bool,
     ) -> Result<(Option<(Instant, FirewallPlan)>, bool), XdpError> {
         let config = self.engine.snapshot();
-        let managed = config.xdp.firewall.is_some() || config.xdp.protocols.is_some();
+        let managed = is_managed(&config);
         if !managed && !was_managed {
             return Ok((None, false));
         }

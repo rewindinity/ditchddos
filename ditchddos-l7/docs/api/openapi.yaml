@@ -111,6 +111,10 @@ tags:
     description: "Traffic figures come from the telemetry database (PostgreSQL, see `telemetry` in [settings.md](settings.md)). Without one, the routes still answer: the database part is empty and `store.state` says why. XDP figures come from the nodes themselves and need no database."
     externalDocs:
       url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/statistics.md"
+  - name: "TCP and UDP streams"
+    description: "Services other than websites, passed on to a backend. The fields of a stream are in [configuration.md](../../configuration.md#tcp-and-udp-streams)."
+    externalDocs:
+      url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/streams.md"
   - name: "Panel users"
     description: "Besides its one administrator, the panel can hold up to 50 other users. Each one signs in on the normal sign-in page with their own name and password and gets the same kind of grant as an [API token](authentication.md): a set of [permission areas](permissions.md), optionally limited to some domains and to some client networks. The panel shows a user only the pages their areas reach."
     externalDocs:
@@ -3177,6 +3181,45 @@ paths:
           "$ref": "#/components/responses/Error"
         "5XX":
           "$ref": "#/components/responses/Error"
+  "/api/streams":
+    get:
+      tags:
+        - "TCP and UDP streams"
+      operationId: "streams_view"
+      summary: "`streams` as configured, `defaults` of a new one, `idle_timeout_secs` per protocol, and in `status` the counters of t..."
+      x-token-permission:
+        area: "settings"
+        access: "read"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/streams.md#get-apistreams"
+      description: "`streams` as configured, `defaults` of a new one, `idle_timeout_secs` per protocol, and in `status` the counters of this node (`node_id`) alone since it started. Other nodes report theirs in Prometheus (`ditchddos_stream_connections_total` and others).\n\nToken permission: `settings: read`."
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+    put:
+      tags:
+        - "TCP and UDP streams"
+      operationId: "update_streams"
+      summary: "Replaces the list:"
+      x-token-permission:
+        area: "settings"
+        access: "write"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/streams.md#put-apistreams"
+      description: "Token permission: `settings: write`."
+      requestBody:
+        "$ref": "#/components/requestBodies/Json"
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
   "/api/templates/{name}":
     get:
       tags:
@@ -3683,6 +3726,124 @@ paths:
       externalDocs:
         url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/xdp.md#put-apixdpquic"
       description: "The body is the whole object. Reply: the body of `GET /api/xdp`.\n\nToken permission: `xdp: write`."
+      requestBody:
+        "$ref": "#/components/requestBodies/Json"
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+  "/api/xdp/shield":
+    get:
+      tags:
+        - "XDP firewall"
+      operationId: "shield_view"
+      summary: "Protected targets, service filters, the TCP state filter, packet signatures and observe mode, whose fields are in [xd..."
+      x-token-permission:
+        area: "xdp"
+        access: "read"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/xdp.md#get-apixdpshield"
+      description: "Protected targets, service filters, the TCP state filter, packet signatures and observe mode, whose fields are in [xdp.md](../../xdp.md#targets-services-tcp-state-and-signatures). `observe`, `targets`, `tcp_state`, `services` and `signatures` are the configured sections, `null` for one that `ditchddos-xdp` keeps. `defaults`, `observable_presets` and `target_presets` help to fill in a form. `status` has this node's counters and the signatures found, or `null` without XDP or with an older ditchddos-l3.\n\nToken permission: `xdp: read`."
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+    put:
+      tags:
+        - "XDP firewall"
+      operationId: "update_shield"
+      summary: "{ \"observe\": [\"protocol\"], \"tcp_state\": { \"mode\": \"observe\" }, \"services\": null }"
+      x-token-permission:
+        area: "xdp"
+        access: "write"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/xdp.md#put-apixdpshield"
+      description: "Token permission: `xdp: write`."
+      requestBody:
+        "$ref": "#/components/requestBodies/Json"
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+  "/api/xdp/signatures/{id}":
+    delete:
+      tags:
+        - "XDP firewall"
+      operationId: "change_l3_signature_3"
+      summary: "Removes it; while the attack lasts it can be found again."
+      x-token-permission:
+        area: "xdp"
+        access: "write"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/xdp.md#delete-apixdpsignaturesid"
+      description: "Removes it; while the attack lasts it can be found again. All three reply with the body of `GET /api/xdp/shield` and answer `404` for an unknown ID or a node without XDP.\n\nToken permission: `xdp: write`."
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+  "/api/xdp/signatures/{id}/drop":
+    post:
+      tags:
+        - "XDP firewall"
+      operationId: "change_l3_signature"
+      summary: "Lets a signature this node found drop packets."
+      x-token-permission:
+        area: "xdp"
+        access: "write"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/xdp.md#post-apixdpsignaturesiddrop"
+      description: "Token permission: `xdp: write`."
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+      requestBody:
+        "$ref": "#/components/requestBodies/Json"
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+  "/api/xdp/signatures/{id}/observe":
+    post:
+      tags:
+        - "XDP firewall"
+      operationId: "change_l3_signature_2"
+      summary: "Makes it only count again."
+      x-token-permission:
+        area: "xdp"
+        access: "write"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/xdp.md#post-apixdpsignaturesidobserve"
+      description: "Token permission: `xdp: write`."
+      parameters:
+        - name: "id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
       requestBody:
         "$ref": "#/components/requestBodies/Json"
       responses:

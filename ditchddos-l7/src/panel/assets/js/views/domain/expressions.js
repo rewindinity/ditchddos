@@ -1,7 +1,8 @@
 import { clear, el, icon } from "../../dom.js";
 import { button, empty, field, formDialog, input, notice, section, segmented, select, textarea, toast, toggle } from "../../ui.js";
+import { count } from "../../format.js";
 import { t, tn } from "../../i18n.js";
-import { parseRules, ruleText, rulesText, uniqueNames } from "./ruletext.js";
+import { NAMED_FIELDS, parseRules, ruleText, rulesText, uniqueNames } from "./ruletext.js";
 
 const FIELDS = [
   ["client_ip", t("Client IP")],
@@ -15,6 +16,14 @@ const FIELDS = [
   ["referer_host", t("Referring host")],
   ["referer", t("Referer header")],
   ["suspect", t("Suspect request")],
+  ["method", t("Method")],
+  ["host", t("Host")],
+  ["http_version", t("HTTP version")],
+  ["header", t("Header")],
+  ["cookie", "Cookie"],
+  ["query", t("Query")],
+  ["ja4", "JA4"],
+  ["http2_fingerprint", t("HTTP/2 fingerprint")],
 ];
 const MEMBERSHIP = [["eq", t("is")], ["ne", t("is not")], ["in", t("is one of")], ["not_in", t("is not one of")]];
 const TEXT_OPS = [...MEMBERSHIP, ["contains", t("contains")], ["starts_with", t("starts with")], ["ends_with", t("ends with")], ["matches", t("matches regex")]];
@@ -55,6 +64,11 @@ const placeholders = {
   uri_path: "/admin",
   referer_host: "panel.example.com",
   referer: "https://panel.example.com/",
+  method: "POST",
+  host: "panel.example.com",
+  http_version: "1.1",
+  ja4: "t13d1516h2_8daaf6152771_02713d6af862",
+  http2_fingerprint: "1:65536;4:131072;5:16384|12517377|0|m,p,a,s",
 };
 
 // The User-Agent categories loaded on this cluster, offered as choices for `agent_set`.
@@ -63,7 +77,9 @@ export function useAgentCategories(names) {
   agentSets = names.map((name) => [name, name]);
 }
 
-const TEXT_FIELDS = new Set(["user_agent", "uri_path", "referer", "referer_host"]);
+const TEXT_FIELDS = new Set(["user_agent", "uri_path", "referer", "referer_host", "host", "header", "cookie", "query", "ja4", "http2_fingerprint"]);
+// An HTTP/2 fingerprint has commas of its own.
+const listOf = (fieldName, text) => text.split(fieldName === "http2_fingerprint" ? /\s+/ : ",").map((part) => part.trim()).filter(Boolean);
 const opsFor = (fieldName) => (TEXT_FIELDS.has(fieldName) ? TEXT_OPS : MEMBERSHIP);
 const isList = (op) => op === "in" || op === "not_in";
 
@@ -97,7 +113,7 @@ async function copyText(text) {
 }
 
 function valueText(item) {
-  return isList(item.op) ? (item.values ?? []).join(", ") : item.value;
+  return isList(item.op) ? (item.values ?? []).join(item.field === "http2_fingerprint" ? " " : ", ") : item.value;
 }
 
 function conditionRow(item, onChange, onRemove, removable) {
@@ -116,7 +132,7 @@ function conditionRow(item, onChange, onRemove, removable) {
     }
     const hint = item.field === "source" ? SOURCES.map(([value]) => value).join(", ") : item.field === "suspect" ? SUSPECTS.map(([value]) => value).join(", ") : placeholders[item.field];
     holder.append(input(valueText(item), (value) => {
-      if (isList(item.op)) item.values = value.split(",").map((part) => part.trim()).filter(Boolean);
+      if (isList(item.op)) item.values = listOf(item.field, value);
       else item.value = value.trim();
       onChange();
     }, { class: "input mono", placeholder: isList(item.op) ? `a, b${hint ? ` (${hint})` : ""}` : hint, "aria-label": t("Value") }));
@@ -139,17 +155,35 @@ function conditionRow(item, onChange, onRemove, removable) {
   };
   drawValue();
   drawOps();
+  const nameWrap = el("div.expression-name");
+  const drawName = () => {
+    const named = NAMED_FIELDS.has(item.field);
+    nameWrap.hidden = !named;
+    if (!named) delete item.name;
+    clear(nameWrap).append(named ? input(item.name ?? "", (value) => {
+      if (value.trim()) item.name = value.trim();
+      else delete item.name;
+      onChange();
+    }, {
+      class: "input mono",
+      placeholder: item.field === "header" ? "x-api-key" : item.field === "cookie" ? "session" : t("Whole query"),
+      "aria-label": t("Name"),
+    }) : "");
+  };
+  drawName();
   return el(
     "div.expression-row",
-    select(item.field, FIELDS, (value) => {
+    el("div.field-stack", select(item.field, FIELDS, (value) => {
       item.field = value;
       if (!opsFor(value).some(([op]) => op === item.op)) item.op = "eq";
       item.value = "";
       delete item.values;
+      delete item.name;
+      drawName();
       drawOps();
       drawValue();
       onChange();
-    }, { "aria-label": t("Field") }),
+    }, { "aria-label": t("Field") }), nameWrap),
     opWrap,
     holder,
     removable ? button("", onRemove, { name: "bx-x", title: t("Remove condition"), kind: "quiet" }) : "",
@@ -157,7 +191,7 @@ function conditionRow(item, onChange, onRemove, removable) {
 
 }
 
-function ruleCard(rules, index, touch, redraw) {
+function ruleCard(rules, index, touch, redraw, observed) {
   const rule = rules[index];
   const preview = el("code.expression-preview");
   const showPreview = () => { preview.textContent = ruleText(rule); };
@@ -219,6 +253,12 @@ function ruleCard(rules, index, touch, redraw) {
       el("span.expression-order", `${index + 1}`),
       input(rule.name, (value) => { rule.name = value; touch(); }, { "aria-label": t("Rule name"), placeholder: t("Rule name") }),
       toggle(rule.enabled, (value) => { rule.enabled = value; touch(); }, t("On"), null, { hideLabel: false }),
+      toggle(rule.observe ?? false, (value) => {
+        if (value) rule.observe = true;
+        else delete rule.observe;
+        changed();
+        redraw();
+      }, t("Only observe"), null, { hideLabel: false }),
       button("", () => copyText(rulesText([rule])), { name: "bx-copy", title: t("Copy rule"), kind: "quiet" }),
       button("", move(-1), { name: "bx-chevron-up", title: t("Move up"), kind: "quiet" }),
       button("", move(1), { name: "bx-chevron-down", title: t("Move down"), kind: "quiet" }),
@@ -229,6 +269,9 @@ function ruleCard(rules, index, touch, redraw) {
       }, { name: "bx-trash", title: t("Delete rule"), kind: "quiet" }),
     ),
     conditions,
+    rule.observe
+      ? el("p.hint", t("Would have stopped {n} requests since the start. The request goes on to the next rule.", { n: count(observed[`expr:${rule.name}`] ?? 0) }))
+      : "",
     broadPass
       ? notice(
         "warn",
@@ -281,7 +324,7 @@ export function modeSwitch(waf, touch, redraw) {
   );
 }
 
-export function expressionSection(waf, touch) {
+export function expressionSection(waf, touch, observed = {}) {
   waf.expression_rules ??= [];
   const rules = waf.expression_rules;
   const list = el("div.expression-list");
@@ -290,7 +333,7 @@ export function expressionSection(waf, touch) {
     if (rules.length === 0) {
       list.append(empty(t("No rules yet"), t("Add a rule, such as one that lets your office IP and uptime monitors through before anything else.")));
     }
-    rules.forEach((_, index) => list.append(ruleCard(rules, index, touch, draw)));
+    rules.forEach((_, index) => list.append(ruleCard(rules, index, touch, draw, observed)));
   };
   draw();
   return section(

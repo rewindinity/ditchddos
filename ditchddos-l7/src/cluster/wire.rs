@@ -63,6 +63,9 @@ pub const FEATURE_TLS_RENEW: &str = "tls_renew";
 /// The node fetches feeds itself when a push carries `fetch_feeds=1`.
 pub const FEATURE_FETCH_FEEDS: &str = "fetch_feeds";
 
+/// The node enforces `access` of a domain. One without it would serve such a domain to everyone.
+pub const FEATURE_ACCESS_GATE: &str = "access_gate";
+
 impl NodeState {
     #[must_use]
     pub fn has(&self, feature: &str) -> bool {

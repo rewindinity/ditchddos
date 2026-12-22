@@ -10,6 +10,7 @@ import * as analytics from "./views/analytics.js";
 import * as backup from "./views/backup.js";
 import * as certificates from "./views/certificates.js";
 import * as clusters from "./views/clusters.js";
+import * as domainAccess from "./views/domain/access.js";
 import * as domainCache from "./views/domain/cache.js";
 import * as domainChallenge from "./views/domain/challenge.js";
 import * as domainConnections from "./views/domain/connections.js";
@@ -29,6 +30,7 @@ import * as notifications from "./views/notifications.js";
 import * as overview from "./views/overview.js";
 import * as reports from "./views/reports.js";
 import * as settings from "./views/settings.js";
+import * as streams from "./views/streams.js";
 import * as threats from "./views/threats.js";
 import { isActive } from "./views/underattack.js";
 import * as simulation from "./views/simulation.js";
@@ -44,6 +46,7 @@ const GLOBAL_NAV = [
   ]],
   [t("Security"), [
     ["xdp", t("Network firewall"), "bx-chip", firewall],
+    ["streams", t("TCP and UDP streams"), "bx-transfer", streams],
     ["ipsets", t("IP sets"), "bx-network-chart", ipsets],
     ["threats", t("Threat database"), "bx-shield-x", threats],
     ["check", t("Check protection"), "bx-test-tube", simulation],
@@ -73,6 +76,7 @@ const DOMAIN_NAV = [
     ["waf", t("WAF rules"), "bx-shield-quarter", domainWaf],
     ["challenge", t("Challenges"), "bx-key", domainChallenge],
     ["api", t("API protection"), "bx-code-curly", domainApi],
+    ["access", t("Access gate"), "bx-id-card", domainAccess],
   ]],
   [t("Traffic"), [
     ["endpoint", t("Origin"), "bx-server", domainEndpoint],
@@ -94,7 +98,7 @@ const GLOBAL_AREAS = {
   overview: "stats", domains: "domains", ipsets: "datasets", threats: "threats", xdp: "xdp",
   certificates: "certificates", check: "simulation", analytics: "stats", reports: "reports",
   activity: "activity", notifications: "notifications", backup: "backup", settings: "settings",
-  clusters: "system",
+  clusters: "system", streams: "settings",
 };
 const DOMAIN_AREAS = { ssl: "certificates", cache: "cache", logs: "stats", connections: "stats" };
 

@@ -68,3 +68,5 @@ lookup the firewall makes anyway. Drops count as `drop_protocol`, and per filter
 
 A declared DNS port receives queries from ephemeral ports, which the anti-amplification preset
 leaves alone, so the two do not conflict.
+
+Game and voice servers, OpenVPN and SIP have filters of their own: see [Service filters](services.md#service-filters).

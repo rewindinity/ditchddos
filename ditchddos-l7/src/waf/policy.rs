@@ -104,6 +104,7 @@ pub struct DomainPolicy {
     pub(super) path: PathPolicy,
     pub(super) expression: super::expression::ExpressionPolicy,
     pub(super) rate_limit: RateLimitPolicy,
+    pub(super) login: Option<super::login::LoginPolicy>,
     pub(super) under_attack: super::under_attack::UnderAttackGate,
 }
 
@@ -129,6 +130,7 @@ impl DomainPolicy {
             path: PathPolicy::compile(domain, &mut errors),
             expression: super::expression::ExpressionPolicy::compile(domain, &mut errors),
             rate_limit: RateLimitPolicy::compile(domain, &mut errors),
+            login: super::login::LoginPolicy::compile(domain, &mut errors),
             under_attack: super::under_attack::UnderAttackGate::compile(
                 domain,
                 config,
@@ -256,6 +258,7 @@ mod tests {
         };
         for name in names {
             config.domains.push(DomainConfig {
+                access: Default::default(),
                 domain: (*name).to_string(),
                 mode: DomainMode::proxy("http://127.0.0.1:9"),
                 protocols: Default::default(),

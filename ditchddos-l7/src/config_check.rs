@@ -23,6 +23,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     check_xdp_limits(config)?;
     crate::config::validate_sync(&config.cluster)?;
     crate::config::validate_notifications(&config.notifications)?;
+    crate::config::validate_streams(config)?;
     crate::config::validate_export(&config.event_export)?;
     crate::config::validate_crs_feed(&config.crs_feed)?;
     config.ipv6.validate()?;
@@ -55,6 +56,8 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
         }
         crate::config::validate_api(&domain.waf.api, &domain.domain)?;
         crate::config::validate_crs(&domain.waf.crs, &domain.domain)?;
+        crate::config::validate_access(&domain.access, &domain.protocols, &domain.domain)?;
+        crate::config::validate_login(&domain.waf.login, &domain.domain)?;
         crate::config::validate_expressions(&domain.waf.expression_rules, &domain.domain)?;
         domain.waf.anti_bot.validate(&domain.domain)?;
         domain
@@ -142,6 +145,27 @@ fn check_xdp_limits(config: &DitchConfig) -> Result<(), String> {
     validate_quic(&config.xdp.quic)?;
     if let Some(protocols) = &config.xdp.protocols {
         crate::config::validate_protocols(protocols)?;
+    }
+    crate::config::validate_observe(&config.xdp.observe)?;
+    if let Some(targets) = &config.xdp.targets {
+        crate::config::validate_targets(targets, config.xdp.effective_limits().as_ref())?;
+    }
+    if let Some(state) = &config.xdp.tcp_state {
+        crate::config::validate_tcp_state(state)?;
+    }
+    if let Some(services) = &config.xdp.services {
+        let claimed = config
+            .xdp
+            .protocols
+            .as_ref()
+            .map(crate::config::ProtocolsConfig::filtered_ports)
+            .unwrap_or_default();
+        crate::config::validate_services(services, &claimed)?;
+    }
+    if let Some(signatures) = &config.xdp.signatures
+        && signatures.linger_secs > 86_400
+    {
+        return Err("xdp.signatures.linger_secs is at most 86400".to_string());
     }
     if let Some(firewall) = &config.xdp.firewall {
         crate::config::validate_firewall(

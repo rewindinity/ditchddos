@@ -4,6 +4,7 @@ use crate::config::{
 use crate::metrics::{KeyExchange, metrics};
 use crate::server::connection::{Activity, ConnIo, track};
 use crate::server::forwarded::ClientResolver;
+use crate::server::h2_fingerprint::Http2Fingerprint;
 use crate::server::handler::{BodyError, ReqBody, RequestHandler, RespBody, dispatch_request};
 use crate::server::limits::{ConnectionLimiter, ConnectionSlot};
 use crate::server::live::{Counters, LiveConnection, registry};
@@ -256,14 +257,18 @@ pub(crate) async fn run_http_tcp_listener(
                     let limits = HttpLimits::of(&config.listeners);
                     drop(config);
                     let mut slot = admitted.slot;
+                    let http2_fingerprint = Arc::<Http2Fingerprint>::default();
                     let conn_meta = Arc::new(
-                        ConnectionMetadata::plaintext(peer_addr, local_addr).with_proxied_client(client),
+                        ConnectionMetadata::plaintext(peer_addr, local_addr)
+                            .with_proxied_client(client)
+                            .with_http2_fingerprint(Arc::clone(&http2_fingerprint)),
                     );
                     let activity = Activity::watching(false, Some(slot.pressure()));
                     let live_guard = registry().open(&conn_meta, None, Counters::Tcp(Arc::clone(&activity)));
                     let live = live_guard.connection();
                     slot.hold(live_guard);
-                    let io = ConnIo::new(stream, peer_addr, Arc::clone(&activity), true, &limits.http2, slot);
+                    let io = ConnIo::new(stream, peer_addr, Arc::clone(&activity), true, &limits.http2, slot)
+                        .fingerprinting(http2_fingerprint);
                     let max_requests = limits.http1.max_requests_per_connection;
                     let svc_activity = Arc::clone(&activity);
                     let svc = service_fn(move |req| {
@@ -450,13 +455,23 @@ async fn serve_https_connection(
     let ja4 = parsed_hello
         .as_ref()
         .map(|hello| hello.compute_ja4(Ja4Transport::Tcp));
+    let http2_fingerprint = Arc::<Http2Fingerprint>::default();
+    let config = shared.config_engine.snapshot();
+    let client_certificate = tls_session
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .zip(crate::tls::client_authorities(&config, &domain))
+        .and_then(|(leaf, ca_pem)| {
+            crate::access::ClientIdentity::read(leaf, domain.clone(), ca_pem.into())
+        });
     let conn_meta = Arc::new(
         ConnectionMetadata::tls(peer_addr, local_addr, tls_version, sni, alpn.clone(), ja4)
             .with_proxied_client(client)
-            .with_key_exchange(key_exchange),
+            .with_key_exchange(key_exchange)
+            .with_http2_fingerprint(Arc::clone(&http2_fingerprint))
+            .with_client_certificate(client_certificate),
     );
 
-    let config = shared.config_engine.snapshot();
     let limits = HttpLimits::of(&config.listeners);
     let http2 = match alpn {
         Some(NegotiatedAlpn::Http2) => true,
@@ -474,14 +489,17 @@ async fn serve_https_connection(
     );
     let live = live_guard.connection();
     slot.hold(live_guard);
-    let io = TokioIo::new(ConnIo::new(
-        tls_stream,
-        peer_addr,
-        Arc::clone(&activity),
-        http2,
-        &limits.http2,
-        slot,
-    ));
+    let io = TokioIo::new(
+        ConnIo::new(
+            tls_stream,
+            peer_addr,
+            Arc::clone(&activity),
+            http2,
+            &limits.http2,
+            slot,
+        )
+        .fingerprinting(http2_fingerprint),
+    );
     let max_requests = limits.http1.max_requests_per_connection;
     let streams = stream_limit(&limits.http2, &shared.config_engine, &config, &domain);
     let svc_activity = Arc::clone(&activity);

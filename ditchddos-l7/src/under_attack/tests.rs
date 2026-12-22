@@ -10,6 +10,7 @@ fn config(auto: bool) -> DitchConfig {
     config.under_attack.auto_off_after_secs = 600;
     for name in ["a.example", "b.example"] {
         let mut domain = crate::config::DomainConfig {
+            access: Default::default(),
             domain: name.to_string(),
             mode: DomainMode::proxy("http://127.0.0.1:9"),
             protocols: Default::default(),

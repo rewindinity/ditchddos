@@ -1,8 +1,9 @@
 use super::{
     PREFIX_BANS_ONLY_OFFSET, PRESET_ANTI_AMP, PRESET_ASN, PRESET_BYTE_RATE, PRESET_DITCHDDOS,
-    PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS,
-    PRESET_MANUAL_BLOCK, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD,
-    PRESET_TLS_ANOMALY, XDP_LIMITS_SIZE, XdpError, XdpMaps,
+    PRESET_FIREWALL, PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY,
+    PRESET_MALICIOUS, PRESET_MANUAL_BLOCK, PRESET_PROTOCOL, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT,
+    PRESET_SIGNATURE, PRESET_SYNFLOOD, PRESET_TARGET, PRESET_TLS_ANOMALY, XDP_LIMITS_SIZE,
+    XdpError, XdpMaps,
 };
 use crate::config::XdpConfig;
 use crate::xdp::{XdpGuardValues, XdpLimitValues};
@@ -27,18 +28,47 @@ pub(super) fn preset_cells(config: &XdpConfig) -> [(u8, bool); 14] {
     ]
 }
 
+/// `PRESET_OBSERVE` in `ditchddos_maps.h`. An object from before it drops on any value but `0`.
+const PRESET_OBSERVE: u32 = 2;
+
+fn observes(config: &XdpConfig, id: u8) -> bool {
+    super::DROP_SLOTS
+        .iter()
+        .any(|(slot, name)| *slot == id && config.observe.iter().any(|preset| preset == name))
+}
+
 impl XdpMaps {
-    fn write_preset(&self, id: u8, enabled: bool) -> Result<(), XdpError> {
-        self.presets.update(
-            &u32::from(id).to_ne_bytes(),
-            &u32::from(enabled).to_ne_bytes(),
-        )?;
+    pub(in crate::xdp) fn write_preset(&self, id: u8, value: u32) -> Result<(), XdpError> {
+        self.presets
+            .update(&u32::from(id).to_ne_bytes(), &value.to_ne_bytes())?;
         Ok(())
     }
 
     pub fn apply_presets(&self, config: &XdpConfig) -> Result<(), XdpError> {
         for (id, enabled) in preset_cells(config) {
-            self.write_preset(id, enabled)?;
+            // Without the counters for it a preset only seems to observe, and passes in silence.
+            let value = match (enabled, observes(config, id)) {
+                (false, _) => 0,
+                (true, true) if self.stage_maps().is_some() => PRESET_OBSERVE,
+                (true, true) => 0,
+                (true, false) => 1,
+            };
+            self.write_preset(id, value)?;
+        }
+        if self.stage_maps().is_some() {
+            for id in [
+                PRESET_FIREWALL,
+                PRESET_PROTOCOL,
+                PRESET_TARGET,
+                PRESET_SIGNATURE,
+            ] {
+                let value = if observes(config, id) {
+                    PRESET_OBSERVE
+                } else {
+                    1
+                };
+                self.write_preset(id, value)?;
+            }
         }
         Ok(())
     }
@@ -46,17 +76,21 @@ impl XdpMaps {
     pub fn disable_presets(&self, config: &XdpConfig) -> Result<(), XdpError> {
         for (id, enabled) in preset_cells(config) {
             if !enabled {
-                self.write_preset(id, false)?;
+                self.write_preset(id, 0)?;
             }
         }
         Ok(())
     }
 
     pub fn preset_enabled(&self, id: u8) -> Result<bool, XdpError> {
+        Ok(self.preset_value(id)? != 0)
+    }
+
+    pub(in crate::xdp) fn preset_value(&self, id: u8) -> Result<u32, XdpError> {
         let mut value = [0; 4];
         self.presets
             .lookup(&u32::from(id).to_ne_bytes(), &mut value)?;
-        Ok(u32::from_ne_bytes(value) != 0)
+        Ok(u32::from_ne_bytes(value))
     }
 
     pub(super) fn read_limit_bytes(&self) -> Result<[u8; XDP_LIMITS_SIZE], XdpError> {

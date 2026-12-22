@@ -64,6 +64,14 @@ static const struct preset presets[] = {
 	{ "asn", PRESET_ASN, 1 },
 };
 
+/* What has a command of its own to switch it, and can observe like a preset. */
+static const struct preset observable[] = {
+	{ "firewall", PRESET_FIREWALL, 1 },
+	{ "protocol", PRESET_PROTOCOL, 1 },
+	{ "target", PRESET_TARGET, 1 },
+	{ "signature", PRESET_SIGNATURE, 1 },
+};
+
 struct limit {
 	const char *name;
 	size_t offset;
@@ -160,6 +168,9 @@ static const struct stat_name stat_names[] = {
 	{ "drop_synproxy", PRESET_SYNPROXY },
 	{ "drop_firewall", PRESET_FIREWALL },
 	{ "drop_protocol", PRESET_PROTOCOL },
+	{ "drop_tcp_state", PRESET_TCP_STATE },
+	{ "drop_target", PRESET_TARGET },
+	{ "drop_signature", PRESET_SIGNATURE },
 };
 
 static const struct stat_name synproxy_stat_names[] = {
@@ -248,7 +259,7 @@ static void usage(void)
 	      "  limit [NAME VALUE]...\n"
 	      "  guard [pps|pps_burst|ban_after|ban_window_secs|ban_secs VALUE]...   (0 = off)\n"
 	      "  amp add|del PORT\n"
-	      "  preset NAME on|off\n"
+	      "  preset NAME on|off|observe    (observe counts what it would drop)\n"
 	      "  ban IP [SECONDS] [ditchddos|ratelimit|manual]   (0 or no SECONDS = permanent)\n"
 	      "  unban IP\n"
 	      "  bans\n"
@@ -272,12 +283,25 @@ static void usage(void)
 	      "  firewall allow|deny tcp|udp|tcp_udp PORT[-PORT] [SOURCE]\n"
 	      "  firewall del tcp|udp|tcp_udp PORT[-PORT] [SOURCE]\n"
 	      "  firewall admin add|del PREFIX (passes every rule)\n"
+	      "  target list\n"
+	      "  target add PROFILE PREFIX [tcp|udp|tcp_udp [PORT[-PORT]]]\n"
+	      "  target del PREFIX\n"
+	      "  target profile PROFILE [SETTING VALUE]...  (limits, guard, presets on|off|host,\n"
+	      "          observe|ignore_lists|allow_only|syn_reset|no_tcp_state on|off)\n"
+	      "  target allow|deny|unlist PROFILE PREFIX    (sources, for this target alone)\n"
+	      "  service list\n"
+	      "  service port add NAME PORT[-PORT]\n"
+	      "  service port del tcp|udp PORT[-PORT]\n"
+	      "  service NAME rate|packets|total PER_SECOND [BURST]   (0 = off)\n"
+	      "  tcpstate on|off|observe|status\n"
+	      "  tcpstate budget PPS [BURST]   (segments of no connection that still pass)\n"
+	      "  signature list|clear\n"
 	      "  capture -w FILE|- [-s SECONDS] [-d drop|pass|both] [-P preset] [-p port] [-r proto]\n"
 	      "          [-n one_in] [-m max_pps]   (pcap, the first 128 bytes of each packet)\n"
 	      "  -B: do not trust local address space, for untrusted private segments\n"
 	      "  -L: attach the TC programs through clsact even where tcx exists\n"
 	      "  -g: group that may open the pins (default: " SERVICE_GROUP " if it exists)\n"
-	      "  -m: divide the ban and rate tables, about 310 MB whole (default: by the RAM size)\n",
+	      "  -m: divide the ban and rate tables, about 360 MB whole (default: by the RAM size)\n",
 	      stderr);
 	exit(2);
 }
@@ -880,6 +904,7 @@ static const char *const sized_maps[] = {
 	"xdp_bucket_quic",	"xdp_bucket_quic_vn",	"xdp_bucket_validated", "xdp_bucket_quic_cid",
 	"xdp_bucket_synproxy",	"xdp_syn_validated",	"xdp_syn_validated_v4", "xdp_syn_validated_nets",
 	"xdp_strikes",		"xdp_bucket_proto",
+	"xdp_tcp_flows",	"xdp_tcp_half",		"xdp_service_pending",
 };
 
 /*
@@ -1446,6 +1471,12 @@ static int is_program_pin(const char *name)
 	       !strncmp(name, TC_EGRESS_PREFIX, strlen(TC_EGRESS_PREFIX));
 }
 
+/* Whoever can write this map can take the filter out of the path. */
+static int is_root_pin(const char *name)
+{
+	return is_program_pin(name) || !strcmp(name, "xdp_programs");
+}
+
 /*
  * Pins are created 0600 for their creator, and BPF_OBJ_GET checks read and write permission on the
  * pin itself, so the group needs both on every map pin and search permission on the way there.
@@ -1473,7 +1504,7 @@ static void grant_group_access(gid_t gid)
 			fail("checking %s/%s: %s", pin_dir, entry->d_name, strerror(errno));
 		if (!S_ISREG(st.st_mode))
 			continue;
-		if (is_program_pin(entry->d_name)) {
+		if (is_root_pin(entry->d_name)) {
 			if (fchmodat(dir_fd, entry->d_name, 0600, 0))
 				fail("restricting %s/%s: %s", pin_dir, entry->d_name, strerror(errno));
 			continue;
@@ -1499,6 +1530,8 @@ static void grant_group_access(gid_t gid)
 }
 
 static void refresh_firewall_kernel(int flows_ready);
+static void seed_stages(void);
+static void refresh_local_addresses(void);
 
 static void pin_program(struct bpf_program *program)
 {
@@ -1519,7 +1552,8 @@ static int cmd_attach(int argc, char **argv)
 	struct bpf_program *program, *ingress, *egress;
 	struct group *group;
 	char config_path[PATH_MAX];
-	int opt, fresh, fresh_synproxy, fresh_quic, fresh_guard, failed = 0, trust_local = 1, grant = 0;
+	int opt, fresh, fresh_synproxy, fresh_quic, fresh_guard, fresh_stages, failed = 0;
+	int trust_local = 1, grant = 0;
 	int legacy_tc = 0, tc_ready = 1, divisor_chosen = 0, attached = 0;
 	unsigned int divisor = 0;
 	gid_t gid = 0;
@@ -1565,6 +1599,7 @@ static int cmd_attach(int argc, char **argv)
 	fresh_synproxy = !pin_exists("xdp_synproxy_config");
 	fresh_quic = !pin_exists("xdp_quic_config");
 	fresh_guard = !pin_exists("xdp_source_guard");
+	fresh_stages = !pin_exists("xdp_stage_config");
 
 	LIBBPF_OPTS(bpf_object_open_opts, open_opts, .pin_root_path = pin_dir);
 	object = bpf_object__open_file(object_path, &open_opts);
@@ -1604,6 +1639,9 @@ static int cmd_attach(int argc, char **argv)
 		seed_quic();
 	if (fresh_guard)
 		seed_guard();
+	if (fresh_stages)
+		seed_stages();
+	refresh_local_addresses();
 	seed_synproxy_key();
 
 	program = bpf_object__find_program_by_name(object, "xdp_filter");
@@ -1751,7 +1789,15 @@ static void print_presets(void)
 		__u32 id = presets[i].id, enabled = 0;
 
 		bpf_map_lookup_elem(fd, &id, &enabled);
-		printf("preset %-13s %s\n", presets[i].name, enabled ? "on" : "off");
+		printf("preset %-13s %s\n", presets[i].name,
+		       enabled == PRESET_OBSERVE ? "observe" : enabled ? "on" : "off");
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(observable); i++) {
+		__u32 id = observable[i].id, state = 0;
+
+		bpf_map_lookup_elem(fd, &id, &state);
+		if (state == PRESET_OBSERVE)
+			printf("preset %-13s observe\n", observable[i].name);
 	}
 	close(fd);
 }
@@ -1968,6 +2014,7 @@ static void print_cidr_hint(void)
 }
 
 static void print_firewall(void);
+static void print_stages(void);
 
 static int cmd_status(void)
 {
@@ -1981,6 +2028,7 @@ static int cmd_status(void)
 	print_synproxy();
 	print_quic();
 	print_firewall();
+	print_stages();
 	return 0;
 }
 
@@ -2472,6 +2520,8 @@ static void print_firewall(void)
 		printf("firewall: a change waits for `ditchddos-xdp firewall confirm`\n");
 }
 
+static const char *service_name(__u32 kind);
+
 static void list_firewall(void)
 {
 	struct fw_src_key key, next;
@@ -2491,9 +2541,9 @@ static void list_firewall(void)
 		       cell & FW_PORT_TCP_ALWAYS ? " tcp-always" : "",
 		       cell & FW_PORT_UDP_ALWAYS ? " udp-always" : "");
 		if ((cell >> FW_PORT_TCP_KIND_SHIFT) & 0xff)
-			printf(" tcp-service %u", (cell >> FW_PORT_TCP_KIND_SHIFT) & 0xff);
+			printf(" tcp-service %s", service_name((cell >> FW_PORT_TCP_KIND_SHIFT) & 0xff));
 		if ((cell >> FW_PORT_UDP_KIND_SHIFT) & 0xff)
-			printf(" udp-service %u", (cell >> FW_PORT_UDP_KIND_SHIFT) & 0xff);
+			printf(" udp-service %s", service_name((cell >> FW_PORT_UDP_KIND_SHIFT) & 0xff));
 		putchar('\n');
 	}
 	while (!bpf_map_get_next_key(rules_fd, previous, &next)) {
@@ -2684,6 +2734,8 @@ static int cmd_firewall(int argc, char **argv)
 	print_firewall();
 	return 0;
 }
+
+#include "ditchddos_xdp_stages.h"
 
 struct capture_session {
 	FILE *out;
@@ -2922,13 +2974,23 @@ static int cmd_preset(int argc, char **argv)
 	__u32 enabled;
 	int fd;
 
-	if (argc != 3 || (strcmp(argv[2], "on") && strcmp(argv[2], "off")))
+	if (argc != 3)
 		usage();
 	preset = find_preset(argv[1]);
+	for (size_t i = 0; !preset && i < ARRAY_SIZE(observable); i++)
+		if (!strcmp(observable[i].name, argv[1]))
+			preset = &observable[i];
 	if (!preset)
 		fail("unknown preset: %s", argv[1]);
 
-	enabled = !strcmp(argv[2], "on");
+	enabled = parse_state(argv[2]);
+	if (!enabled && preset->id >= PRESET_FIREWALL)
+		fail("%s is switched off by its own command; here it takes on or observe", preset->name);
+	/* Lists of bans drop in either state: a ban is a decision that was made already. */
+	if (enabled == PRESET_OBSERVE && preset->id < PRESET_GEOBLOCK)
+		fail("%s is a ban list, which cannot only observe", preset->name);
+	if (enabled == PRESET_OBSERVE && !pin_exists("xdp_observed"))
+		fail("the attached filter is older and would drop; attach again first");
 	fd = open_map("xdp_presets_config");
 	if (bpf_map_update_elem(fd, &preset->id, &enabled, BPF_ANY))
 		fail("writing preset %s: %s", preset->name, strerror(errno));
@@ -3303,6 +3365,14 @@ int main(int argc, char **argv)
 		return cmd_quic(argc, argv);
 	if (!strcmp(command, "firewall"))
 		return cmd_firewall(argc, argv);
+	if (!strcmp(command, "target"))
+		return cmd_target(argc, argv);
+	if (!strcmp(command, "service"))
+		return cmd_service(argc, argv);
+	if (!strcmp(command, "tcpstate"))
+		return cmd_tcpstate(argc, argv);
+	if (!strcmp(command, "signature"))
+		return cmd_signature(argc, argv);
 	if (!strcmp(command, "capture"))
 		return cmd_capture(argc, argv);
 	usage();

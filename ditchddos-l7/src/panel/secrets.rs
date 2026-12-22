@@ -138,6 +138,7 @@ fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
     {
         redact_at(domain, &["challenge", "turnstile_secret_key"], marker);
         redact_at(domain, &["waf", "api", "auth", "hs256_secret"], marker);
+        redact_at(domain, &["access", "oidc", "client_secret"], marker);
     }
     for source in value
         .pointer_mut("/feeds/sources")
@@ -399,6 +400,15 @@ pub(super) fn restore(imported: &mut DitchConfig, current: &DitchConfig) {
                     Some(crate::config::ApiAuth::Jwt { hs256_secret, .. }) => hs256_secret.clone(),
                     _ => None,
                 });
+        }
+        let oidc = &mut domain.access.oidc;
+        if is_redacted(oidc.client_secret.as_deref()) {
+            oidc.client_secret = current
+                .domains
+                .iter()
+                .find(|old| normalize_domain(&old.domain) == name)
+                .filter(|old| old.access.oidc.issuer == oidc.issuer)
+                .and_then(|old| old.access.oidc.client_secret.clone());
         }
         let secret = &mut domain.challenge.turnstile_secret_key;
         if is_redacted(secret.as_deref()) {

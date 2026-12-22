@@ -247,6 +247,7 @@ pub(crate) fn render(sources: &MetricsSources, config: &DitchConfig) -> String {
         feeds.push(crate::feeds::COUNTRIES_JOB);
     }
     metrics().render_feeds(&mut out, &feeds);
+    super::Metrics::render_streams(&mut out, config);
 
     if let Some(certs) = &sources.certs {
         render_certificates(&mut out, config, certs);
@@ -366,6 +367,60 @@ fn render_bans(out: &mut Exposition, bans: &BanBackend) {
         );
     }
     render_synproxy(out, maps);
+    render_shield(out, maps);
+}
+
+fn render_shield(out: &mut Exposition, maps: &crate::xdp::XdpMaps) {
+    let shield = match maps.shield_status() {
+        Ok(Some(shield)) => shield,
+        Ok(None) => return,
+        Err(err) => {
+            warn!(%err, "Failed to read the XDP target maps for the metrics");
+            return;
+        }
+    };
+    out.family(&catalog::XDP_OBSERVED_PACKETS_TOTAL);
+    for observed in &shield.observed {
+        out.sample(
+            catalog::XDP_OBSERVED_PACKETS_TOTAL.name,
+            &[("preset", &observed.preset)],
+            observed.packets,
+        );
+    }
+    out.family(&catalog::XDP_TARGET_PACKETS_TOTAL);
+    for target in &shield.targets {
+        for (verdict, packets) in [
+            ("passed", target.passed_packets),
+            ("dropped", target.dropped_packets),
+        ] {
+            out.sample(
+                catalog::XDP_TARGET_PACKETS_TOTAL.name,
+                &[("target", &target.name), ("verdict", verdict)],
+                packets,
+            );
+        }
+    }
+    out.family(&catalog::XDP_TARGET_BYTES_TOTAL);
+    for target in &shield.targets {
+        for (verdict, total) in [
+            ("passed", target.passed_bytes),
+            ("dropped", target.dropped_bytes),
+        ] {
+            out.sample(
+                catalog::XDP_TARGET_BYTES_TOTAL.name,
+                &[("target", &target.name), ("verdict", verdict)],
+                total,
+            );
+        }
+    }
+    out.family(&catalog::XDP_SERVICE_DROPPED_PACKETS_TOTAL);
+    for drop in &shield.service_drops {
+        out.sample(
+            catalog::XDP_SERVICE_DROPPED_PACKETS_TOTAL.name,
+            &[("service", &drop.service), ("reason", &drop.reason)],
+            drop.packets,
+        );
+    }
 }
 
 const SYNPROXY_EVENTS: [(usize, &str); 10] = [

@@ -2,6 +2,7 @@ pub(crate) mod admin;
 pub(crate) mod admin_h3;
 mod connection;
 mod forwarded;
+pub mod h2_fingerprint;
 mod h3_limit;
 pub mod handler;
 mod limits;
@@ -338,6 +339,8 @@ impl L7ServerBuilder {
         let telemetry = self.telemetry.unwrap_or_default();
         let detector = AttackDetector::new(self.ip_sets.clone());
         let mut upstreams = UpstreamHealth::default();
+        let waf_engine = self.waf_engine.unwrap_or_default();
+        let streams_waf = waf_engine.clone();
         let (handler, telemetry): (Arc<dyn RequestHandler>, _) = match self.custom_handler {
             // Only the default handler records anything.
             Some(custom) => (custom, Telemetry::default()),
@@ -349,7 +352,7 @@ impl L7ServerBuilder {
                 upstreams = proxy.upstream_health();
                 let default_handler =
                     DefaultL7Handler::with_proxy_and_cache(proxy, response_cache.clone())
-                        .with_waf(self.waf_engine.unwrap_or_default())
+                        .with_waf(waf_engine)
                         .with_error_pages(error_pages)
                         .with_turnstile(self.turnstile.unwrap_or_default())
                         .with_telemetry(telemetry.clone())
@@ -430,6 +433,13 @@ impl L7ServerBuilder {
             quic::run_h3_udp_listener(quic_endpoint, quic_base, shared, shutdown_rx.clone()),
         );
 
+        let streams_task = crate::streams::spawn(
+            self.config_engine.clone(),
+            streams_waf,
+            self.ip_sets.clone(),
+            shutdown_rx.clone(),
+        );
+
         let acme_task = self.acme_manager.as_ref().map(|mgr| {
             crate::supervise::spawn_critical(
                 "ACME renewal",
@@ -457,6 +467,7 @@ impl L7ServerBuilder {
             http_task,
             https_task,
             h3_task,
+            streams_task,
             acme_task,
             quic_cids,
             quic_rotation,
@@ -482,6 +493,7 @@ pub struct L7Server {
     http_task: JoinHandle<()>,
     https_task: JoinHandle<()>,
     h3_task: JoinHandle<()>,
+    streams_task: JoinHandle<()>,
     acme_task: Option<JoinHandle<()>>,
     quic_cids: QuicCidKeys,
     quic_rotation: JoinHandle<()>,
@@ -564,7 +576,12 @@ impl L7Server {
 
     pub async fn shutdown(self) {
         self.initiate_shutdown();
-        let _ = tokio::join!(self.http_task, self.https_task, self.h3_task);
+        let _ = tokio::join!(
+            self.http_task,
+            self.https_task,
+            self.h3_task,
+            self.streams_task
+        );
         self.quic_rotation.abort();
         self.quic_cids.release();
         if let Some(acme_task) = self.acme_task {

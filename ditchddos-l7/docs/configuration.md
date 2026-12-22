@@ -183,11 +183,72 @@ Each entry of `domains`:
 | `error_pages`     | `empty_body`, `default_template` or `custom_html` with templates in `templates/errors/`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `redirects`       | Redirect rules answered after the WAF: prefix, exact or regex, with `$1` and `{request_uri}` style targets (see `api/domain/domains.md`). |
 | `waiting_room`    | Queues visitors past `max_active` per node on a page that reloads itself (off by default; see `api/domain/domains.md`). |
+| `access`          | Lets only known people in: `mode` `off`, `oidc` or `client_certificate` (see [Access gate](#access-gate)). |
 | `cors`, `headers` | CORS answered at the edge, and request and response header rules with a security preset.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 A WAF action is `pass`, `drop`, `challenge` or `full-drop` (which bans the client, at L3 when XDP
 enforces), or an object such as `{ "action": "full-drop", "ban_secs": 86400 }` or
 `{ "action": "challenge", "challenge": "turnstile" }`.
+
+### Access gate
+
+`access` lets only known people reach a domain, ahead of its cache, redirects and backend. The WAF,
+bans and rate limits still apply to them, and a WAF whitelist, a paused WAF or the emergency switch
+leaves the gate on. Fields and defaults are in `api/domain/access.md`.
+
+- `oidc` sends visitors to an OpenID Connect provider (Authentik, Keycloak, Google and others).
+  Register `https://<domain>/_ditch/access/callback` there as the redirect URL. Someone has to be in
+  `allowed_emails` or `allowed_groups`; with both empty, `allow_any_account` must be set, which with a
+  public provider means everyone. The lists are read on every request, so removing someone ends their
+  session at once. `/_ditch/access/logout` signs out of this domain.
+  A provider on a private address needs `allow_private_outbound`, or every sign-in ends with "The
+  sign-in service does not answer".
+- `client_certificate` asks for a TLS certificate signed by `ca_pem`. It needs HTTP/3 off for the
+  domain, and cannot work behind a CDN that ends TLS.
+
+The backend learns who it is from `user_header` (`X-Access-User`); what a client sends under that name
+is removed. Whoever can reach the backend without passing this node goes around the gate, so close
+the backend to everyone else. A node whose release has no gate gets no gated domain from the panel,
+and the panel says so in the sync result.
+
+### Sign-in protection
+
+`waf.login` counts failed sign-ins by what the backend answers, for each account from every address
+together and for each client over every account. `mode` is `off`, `observe` or `on`. By default ten
+failures of one account in 15 minutes ask everyone who signs in to it for a challenge, and twenty of
+one client refuse it with `429`. Refusing by account would let anyone lock an account out by failing on
+it, so keep a challenge there. Fields are in `api/domain/WAF.md`.
+
+## TCP and UDP streams
+
+`streams` passes other services on to a backend unchanged, behind the same bans and IP sets:
+
+```json
+"streams": [
+  { "name": "ssh", "protocol": "tcp", "bind": "0.0.0.0:2222", "backends": ["10.0.0.5:22"],
+    "allow": { "countries": ["PL", "DE"] } },
+  { "name": "voice", "protocol": "udp", "bind": "0.0.0.0:9987", "backends": ["10.0.0.6:9987"],
+    "proxy_protocol": "v2", "nodes": ["edge-1"] }
+]
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `name`, `enabled`, `protocol` | —, `true`, `tcp` | `protocol` is `tcp` or `udp` |
+| `bind` | — | Address and port clients connect to; the XDP firewall opens it |
+| `backends` | — | `host:port`, at most 16, taken in turn; one that does not answer rests for 10 seconds |
+| `proxy_protocol` | `off` | `v1` or `v2` tells the backend the client's address; over UDP every datagram carries a v2 header. The backend has to expect it |
+| `max_connections`, `per_client`, `new_per_minute` | `1000`, `20`, `60` | Open connections in all and of one client, and new ones of one client a minute. `0` turns off the two client limits |
+| `connect_timeout_secs` | `5` | |
+| `idle_timeout_secs` | 3600 for TCP, 60 for UDP | |
+| `allow`, `deny` | empty | `networks`, `countries` and `asns`. With anything in `allow`, nobody else connects |
+| `nodes` | every node | The `node_id`s that open the port |
+
+A stream is not filtered by the WAF, which only reads HTTP. UDP sources can be forged: a stream to a
+service that answers small packets with large ones could be used for amplification, so put a
+[service filter](../../ditchddos-l3/docs/services.md#service-filters) or an `allow` list on it.
+Streams go to every node with a full configuration push; a node that takes only some scopes from its
+source gets none.
 
 ## Panel API tokens, restore points and appearance
 

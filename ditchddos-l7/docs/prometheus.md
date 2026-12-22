@@ -153,6 +153,10 @@ with XDP, the ACME ones only for ACME domains.
 | `ditchddos_active_connections` | gauge | `protocol` | Open client connections by protocol. |
 | `ditchddos_under_attack` | gauge | `domain`, `source` | 1 while Under Attack mode is on for the domain, by what turned it on. |
 | `ditchddos_client_tables_full_total` | counter | `table` | New clients a full per-client table left out, so only wider limits judged them. Tables: `rate_limit`, `rate_limit_network`, `scan`, `trust`, `pow_salts` (spent proof-of-work salts, which then go unrecorded), `upstream_clients` (clients counted for `max_requests_per_client`). |
+| `ditchddos_waf_observed_requests_total` | counter | `domain`, `rule` | Requests that a rule in observe mode would have stopped. |
+| `ditchddos_stream_connections` | gauge | `stream` | Open connections of a TCP or UDP stream. |
+| `ditchddos_stream_connections_total` | counter | `stream`, `result` | New connections of a TCP or UDP stream, by what became of them. |
+| `ditchddos_stream_bytes_total` | counter | `stream`, `direction` | Bytes a TCP or UDP stream passed on: in from clients, out to them. |
 
 ### Cache
 
@@ -173,6 +177,10 @@ with XDP, the ACME ones only for ACME domains.
 | `ditchddos_xdp_enforced` | gauge | — | 1 while an attached XDP program drops banned addresses, 0 while L7 rejects them itself. |
 | `ditchddos_xdp_packets_total` | counter | `verdict` | Packets XDP let through, since its maps were created. |
 | `ditchddos_xdp_dropped_packets_total` | counter | `preset` | Packets XDP dropped by preset, since its maps were created. |
+| `ditchddos_xdp_observed_packets_total` | counter | `preset` | Packets a preset that only observes would have dropped, since the maps were created. |
+| `ditchddos_xdp_target_packets_total` | counter | `target`, `verdict` | Packets to each protected target, passed or dropped, since the maps were created. |
+| `ditchddos_xdp_target_bytes_total` | counter | `target`, `verdict` | Bytes to each protected target, passed or dropped, since the maps were created. |
+| `ditchddos_xdp_service_dropped_packets_total` | counter | `service`, `reason` | Packets the service filters of XDP dropped, since the maps were created. |
 | `ditchddos_xdp_synproxy_active` | gauge | — | 1 while XDP answers SYNs to protected ports with cookies. |
 | `ditchddos_xdp_synproxy_kernel_support` | gauge | — | 1 when attach found bpf_sk_assign_tcp_reqsk and TC ingress, 0 in budget_only. |
 | `ditchddos_xdp_synproxy_validated_sources` | gauge | — | Sources that completed a cookie handshake and skip cookies until they expire. |

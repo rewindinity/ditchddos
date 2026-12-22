@@ -23,6 +23,7 @@ import { countryLabel, countryName, countrySearch } from "../../countries.js";
 import { domainEditor } from "./common.js";
 import { securityLevel } from "./level.js";
 import { expressionSection, modeSwitch, useAgentCategories } from "./expressions.js";
+import { loginSection } from "./login.js";
 import { t } from "../../i18n.js";
 
 // Filled by render from /api/agents: categories without an action field of their own.
@@ -36,6 +37,15 @@ const agentLabel = (name) => AGENT_CATEGORY_NAMES[name] ?? name;
 
 const MATCH_TYPES = [["exact", t("Exact")], ["prefix", t("Prefix")], ["regex", t("Regex")]];
 const UA_MATCH = [["contains", t("Contains")], ["exact", t("Exact")], ["regex", t("Regex")]];
+const RATE_KEYS = [
+  ["client_ip", t("Client IP")],
+  ["network", t("Network (/24, /48)")],
+  ["asn", "ASN"],
+  ["ja4", "JA4"],
+  ["http2_fingerprint", t("HTTP/2 fingerprint")],
+  ["cookie", "Cookie"],
+  ["header", t("Header")],
+];
 const SOFT = ["challenge", "js", "captcha", "drop"];
 
 function newRuleId(rules, prefix) {
@@ -498,6 +508,23 @@ function pathRateRules(limit, touch) {
                 }),
               ),
             },
+            {
+              title: t("Counted by"),
+              cell: (rule) => {
+                const [kind, name = ""] = (rule.key ?? "client_ip").split(/:(.*)/s);
+                const named = kind === "cookie" || kind === "header";
+                return el(
+                  "div.action-control",
+                  select(kind, RATE_KEYS, (value) => {
+                    if (value === "client_ip") delete rule.key;
+                    else rule.key = value === "cookie" ? "cookie:session" : value === "header" ? "header:x-api-key" : value;
+                    draw();
+                    touch();
+                  }, { "aria-label": t("Counted by") }),
+                  named ? input(name, (value) => { rule.key = `${kind}:${value.trim()}`; touch(); }, { class: "input mono", "aria-label": t("Name") }) : "",
+                );
+              },
+            },
             { title: t("Window (s)"), cell: (rule) => number(rule, "window_secs", t("Window in seconds")) },
             { title: t("Soft limit"), cell: (rule) => number(rule, "soft_limit_requests", t("Soft limit in requests")) },
             {
@@ -505,7 +532,7 @@ function pathRateRules(limit, touch) {
               cell: (rule) => verdictControl(rule.soft_limit_action, (value) => { rule.soft_limit_action = value; touch(); }, rule.pattern ? t("Over the soft limit of {path}", { path: rule.pattern }) : t("Over the soft limit of this path"), { allow: SOFT }),
             },
             { title: t("Hard limit"), cell: (rule) => number(rule, "hard_limit_requests", t("Hard limit in requests")) },
-            { title: t("Ban (s)"), cell: (rule) => number(rule, "hard_limit_ban_secs", t("Ban length in seconds")) },
+            { title: t("Ban (s)"), cell: (rule) => (rule.key ? el("span.hint", { title: t("Only a limit by client IP bans; others refuse the request.") }, "—") : number(rule, "hard_limit_ban_secs", t("Ban length in seconds"))) },
             {
               title: "",
               cell: (rule) => removeButton(t("Remove this limit"), () => {
@@ -670,11 +697,11 @@ function rateGroup(waf, touch, scan) {
   ];
 }
 
-function accessTab(waf, sets, touch, redraw) {
+function accessTab(waf, sets, touch, redraw, observed) {
   return [
     modeSwitch(waf, touch, redraw),
     ...(waf.mode === "advanced"
-      ? [groupTitle(t("Expression rules")), expressionSection(waf, touch)]
+      ? [groupTitle(t("Expression rules")), expressionSection(waf, touch, observed)]
       : [groupTitle(t("Fast access lists")), listsSection(waf, touch), ...networkGroup(waf, sets, touch)]),
   ];
 }
@@ -715,7 +742,7 @@ export async function render(root, { domain: name, params }) {
         key: "access",
         label: t("Access rules"),
         hint: t("Who gets in by address alone: allow and block lists, countries, networks and IP sets."),
-        build: (view, touch, context) => accessTab(view.domain.waf, sets, touch, context.redraw),
+        build: (view, touch, context) => accessTab(view.domain.waf, sets, touch, context.redraw, view.observed),
       },
       {
         key: "bots",
@@ -733,7 +760,7 @@ export async function render(root, { domain: name, params }) {
         key: "rate",
         label: t("Rate limiting"),
         hint: t("How many requests one client may send before it is challenged or banned."),
-        build: (view, touch) => rateGroup(view.domain.waf, touch, shared.scan_protection),
+        build: (view, touch, context) => [...rateGroup(view.domain.waf, touch, shared.scan_protection), loginSection(view, touch, context.redraw)],
       },
     ],
   });

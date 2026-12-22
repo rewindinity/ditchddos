@@ -102,6 +102,34 @@ families! {
         L7,
         "New clients a full per-client table left out, so only wider limits judged them."
     );
+    WAF_OBSERVED_REQUESTS_TOTAL = (
+        "ditchddos_waf_observed_requests_total",
+        "counter",
+        ["domain", "rule"],
+        L7,
+        "Requests that a rule in observe mode would have stopped."
+    );
+    STREAM_CONNECTIONS = (
+        "ditchddos_stream_connections",
+        "gauge",
+        ["stream"],
+        L7,
+        "Open connections of a TCP or UDP stream."
+    );
+    STREAM_CONNECTIONS_TOTAL = (
+        "ditchddos_stream_connections_total",
+        "counter",
+        ["stream", "result"],
+        L7,
+        "New connections of a TCP or UDP stream, by what became of them."
+    );
+    STREAM_BYTES_TOTAL = (
+        "ditchddos_stream_bytes_total",
+        "counter",
+        ["stream", "direction"],
+        L7,
+        "Bytes a TCP or UDP stream passed on: in from clients, out to them."
+    );
     CACHE_REQUESTS_TOTAL = (
         "ditchddos_cache_requests_total",
         "counter",
@@ -171,6 +199,34 @@ families! {
         ["preset"],
         XDP,
         "Packets XDP dropped by preset, since its maps were created."
+    );
+    XDP_OBSERVED_PACKETS_TOTAL = (
+        "ditchddos_xdp_observed_packets_total",
+        "counter",
+        ["preset"],
+        XDP,
+        "Packets a preset that only observes would have dropped, since the maps were created."
+    );
+    XDP_TARGET_PACKETS_TOTAL = (
+        "ditchddos_xdp_target_packets_total",
+        "counter",
+        ["target", "verdict"],
+        XDP,
+        "Packets to each protected target, passed or dropped, since the maps were created."
+    );
+    XDP_TARGET_BYTES_TOTAL = (
+        "ditchddos_xdp_target_bytes_total",
+        "counter",
+        ["target", "verdict"],
+        XDP,
+        "Bytes to each protected target, passed or dropped, since the maps were created."
+    );
+    XDP_SERVICE_DROPPED_PACKETS_TOTAL = (
+        "ditchddos_xdp_service_dropped_packets_total",
+        "counter",
+        ["service", "reason"],
+        XDP,
+        "Packets the service filters of XDP dropped, since the maps were created."
     );
     XDP_SYNPROXY_ACTIVE = (
         "ditchddos_xdp_synproxy_active",

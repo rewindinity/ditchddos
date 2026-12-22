@@ -1,3 +1,4 @@
+use super::h2_fingerprint::{Http2Fingerprint, Recorder};
 use super::handler::{BodyError, RespBody, guard_body};
 use super::limits::ConnectionSlot;
 use crate::config::{DomainLimits, Http1Limits, Http2Limits};
@@ -616,7 +617,12 @@ impl Drop for WatchedBody {
 enum Scan {
     Preface(usize),
     Header([u8; FRAME_HEADER_LEN], usize),
-    Payload(usize),
+    Payload {
+        left: usize,
+        kind: u8,
+        flags: u8,
+        stream: u32,
+    },
     Off,
 }
 
@@ -669,6 +675,7 @@ pub(crate) struct ConnIo<IO> {
     activity: Arc<Activity>,
     scan: Scan,
     budget: FrameBudget,
+    fingerprint: Option<(Recorder, Arc<Http2Fingerprint>)>,
     open: OpenConnection,
     _slot: ConnectionSlot,
 }
@@ -709,7 +716,23 @@ impl<IO> ConnIo<IO> {
                 Scan::Off
             },
             budget: FrameBudget::new(limits),
+            fingerprint: None,
             _slot: slot,
+        }
+    }
+
+    /// Fills `slot` from the frames ahead of the first request.
+    pub(crate) fn fingerprinting(mut self, slot: Arc<Http2Fingerprint>) -> Self {
+        self.fingerprint = Some((Recorder::default(), slot));
+        self
+    }
+
+    fn end_frame(&mut self, kind: u8, flags: u8, stream: u32) {
+        if let Some((recorder, slot)) = &mut self.fingerprint
+            && let Some(found) = recorder.frame(kind, flags, stream)
+        {
+            let _ = slot.set(found);
+            self.fingerprint = None;
         }
     }
 
@@ -740,20 +763,40 @@ impl<IO> ConnIo<IO> {
                         let length = usize::from(header[0]) << 16
                             | usize::from(header[1]) << 8
                             | usize::from(header[2]);
-                        self.budget.admit(header[3], header[4])?;
-                        self.scan = if length == 0 {
-                            Scan::Header([0; FRAME_HEADER_LEN], 0)
+                        let (kind, flags) = (header[3], header[4]);
+                        let stream =
+                            u32::from_be_bytes([header[5], header[6], header[7], header[8]])
+                                & 0x7fff_ffff;
+                        self.budget.admit(kind, flags)?;
+                        if length == 0 {
+                            self.scan = Scan::Header([0; FRAME_HEADER_LEN], 0);
+                            self.end_frame(kind, flags, stream);
                         } else {
-                            Scan::Payload(length)
-                        };
+                            self.scan = Scan::Payload {
+                                left: length,
+                                kind,
+                                flags,
+                                stream,
+                            };
+                        }
                     }
                 }
-                Scan::Payload(left) => {
+                Scan::Payload {
+                    left,
+                    kind,
+                    flags,
+                    stream,
+                } => {
                     let take = (*left).min(data.len());
                     *left -= take;
+                    if let Some((recorder, _)) = &mut self.fingerprint {
+                        recorder.payload(*kind, &data[..take]);
+                    }
                     data = &data[take..];
                     if *left == 0 {
+                        let (kind, flags, stream) = (*kind, *flags, *stream);
                         self.scan = Scan::Header([0; FRAME_HEADER_LEN], 0);
+                        self.end_frame(kind, flags, stream);
                     }
                 }
             }

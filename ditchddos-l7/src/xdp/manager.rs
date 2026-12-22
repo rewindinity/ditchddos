@@ -575,7 +575,7 @@ impl SetSync {
 }
 
 /// The floor of the range this host picks ephemeral ports from, as `ditchddos-xdp attach` reads it.
-fn ephemeral_port_floor() -> u64 {
+pub(super) fn ephemeral_port_floor() -> u64 {
     std::fs::read_to_string(EPHEMERAL_RANGE)
         .ok()
         .and_then(|range| range.split_whitespace().next()?.parse().ok())

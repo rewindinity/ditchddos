@@ -47,6 +47,7 @@ use tokio_rustls::TlsConnector;
 
 fn make_domain_config(domain: &str, tls: TlsCertConfig) -> DomainConfig {
     DomainConfig {
+        access: Default::default(),
         domain: domain.to_string(),
         mode: DomainMode::proxy("http://127.0.0.1:9999".to_string()),
         protocols: ProtocolConfig::default(),

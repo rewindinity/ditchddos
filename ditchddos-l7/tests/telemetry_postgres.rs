@@ -869,6 +869,7 @@ fn proxied(backend: SocketAddr) -> DomainConfig {
     let mut waf = DomainWafConfig::default();
     waf.rate_limit.enabled = false;
     DomainConfig {
+        access: Default::default(),
         domain: HOST_NAME.to_string(),
         mode: DomainMode::proxy(format!("http://{backend}")),
         protocols: ProtocolConfig::default(),

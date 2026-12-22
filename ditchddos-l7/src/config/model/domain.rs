@@ -29,6 +29,12 @@ pub struct DomainConfig {
     pub redirects: Vec<RedirectRule>,
     #[serde(default, skip_serializing_if = "WaitingRoomConfig::is_default")]
     pub waiting_room: WaitingRoomConfig,
+    /// Who may reach the domain at all.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::config::AccessConfig::is_default"
+    )]
+    pub access: crate::config::AccessConfig,
 }
 
 pub const MAX_REDIRECTS: usize = 256;

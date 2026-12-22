@@ -240,6 +240,39 @@ Counts requests per client (an IPv4 address or an IPv6 client prefix) over a sli
 
 While Under Attack mode is on, the limits are multiplied by its `rate_limit_factor`.
 
+A path rule counts by `key`: `client_ip` (default), `network` (the /24 or /48), `asn`, `ja4`,
+`http2_fingerprint`, `cookie:NAME` or `header:NAME`. Over the hard limit of any key but `client_ip`
+the request is refused with `429` and nobody is banned, since one value may stand for many people. A
+request without the value, such as one without the cookie, is held to the limits by address alone.
+
+## Sign-in protection
+
+`waf.login` counts failed sign-ins:
+
+```json
+"login": {
+  "mode": "on", "window_secs": 900,
+  "account_failures": 10, "account_action": "challenge",
+  "client_failures": 20, "client_action": "drop",
+  "endpoints": [
+    { "path": "/api/login", "match_type": "exact", "method": "POST",
+      "account_from": "body", "account_field": "user.email",
+      "failure_statuses": [401, 403], "failure_location": "" }
+  ]
+}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `mode` | `off` | `off`, `observe` or `on` |
+| `window_secs` | `900` | 1 to 86400 |
+| `account_failures`, `account_action` | `10`, `challenge` | Failures of one account from any address; `0` off |
+| `client_failures`, `client_action` | `20`, `drop` | Failures of one client on any account; `0` off |
+| `endpoints` | `[]` | At most 16. `account_from` is `body` (form or JSON field `account_field`, dots go into objects) or `basic` |
+| `failure_statuses`, `failure_location` | `[401, 403]`, empty | Backend answers that mean a failure: a status, or a redirect whose `Location` contains the text |
+
+A `drop` answers `429`. The rule IDs are `login:account` and `login:client`.
+
 ## Scan protection
 
 Overrides of the global scan protection ([settings.md](../general/settings.md#put-apisettingsscan)),
@@ -307,6 +340,7 @@ only ends the rules. Up to 100 rules.
 | `when` | A condition |
 | `then` | `allow` (stops every later rule; the path filter, rate limits and Under Attack still run), `pass` (whitelist: stops every later rule and skips the path filter, rate limits and Under Attack), `block` or `challenge` |
 | `else` | Optional: what happens when the condition does not hold; without it, the next rule decides |
+| `observe` | Default `false`. Counts what the rule would stop and leaves the request to the next rule |
 
 A condition is `{ "type": "all", "of": [ … ] }`, `{ "type": "any", "of": [ … ] }`,
 `{ "type": "not", "of": { … } }` or a match. A rule holds at most 64 nodes, nested at most 6 deep.
@@ -324,6 +358,14 @@ A condition is `{ "type": "all", "of": [ … ] }`, `{ "type": "any", "of": [ …
 | `referer` | The whole `Referer` header; empty without one |
 | `referer_host` | The host of `Origin`, or of `Referer` where `Origin` is missing or `null`: lowercase, without port, credentials or a trailing dot; empty without either header or for a URL without `scheme://` |
 | `suspect` | `any`, `suspect_path`, `lfi`, `sqli`, `xss` |
+| `method` | The request method |
+| `host` | The requested host, lowercase and without the port |
+| `http_version` | `1.0`, `1.1`, `2` or `3` |
+| `header` | The header named in `name` |
+| `cookie` | The cookie named in `name` |
+| `query` | The query parameter named in `name`, decoded; the whole raw query without a `name` |
+| `ja4` | The JA4 TLS fingerprint; empty without TLS |
+| `http2_fingerprint` | `settings\|window_update\|priority\|pseudo_headers`; empty outside HTTP/2 |
 
 | `op` | Takes |
 |---|---|

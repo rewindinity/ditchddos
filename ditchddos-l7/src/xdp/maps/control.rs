@@ -92,6 +92,10 @@ impl XdpControl for XdpMaps {
             Err(err) => status.error = Some(err.to_string()),
         }
         status.firewall = self.firewall_status();
+        match self.shield_status() {
+            Ok(shield) => status.shield = shield,
+            Err(err) => status.error = Some(err.to_string()),
+        }
         status.missing_maps = self.missing_proxy_maps();
         if self.guard.is_none() {
             status.missing_maps.push(GUARD_MAP.to_string());

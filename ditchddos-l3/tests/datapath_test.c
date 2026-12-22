@@ -3480,6 +3480,8 @@ static void measure_the_trie_and_the_hint(void)
 	       empty, PREFIXES, loaded[0], loaded[1], skipped[0], skipped[1], both[0], both[1]);
 }
 
+#include "stages_test.h"
+
 int main(int argc, char **argv)
 {
 	struct bpf_object *object;
@@ -3656,6 +3658,7 @@ int main(int argc, char **argv)
 	test_long_headers_are_checked_by_type();
 	test_initials_and_unknown_versions_are_metered_per_source();
 	test_a_connection_id_is_metered_across_sources();
+	test_stages(object);
 	measure_the_trie_and_the_hint();
 
 	struct bpf_prog_info info;

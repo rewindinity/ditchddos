@@ -48,6 +48,7 @@ async fn gunzip_bytes(compressed: &[u8]) -> Vec<u8> {
 
 fn make_domain(domain: &str, mode: DomainMode, optimization: OptimizationConfig) -> DomainConfig {
     DomainConfig {
+        access: Default::default(),
         domain: domain.to_string(),
         mode,
         protocols: ProtocolConfig::default(),

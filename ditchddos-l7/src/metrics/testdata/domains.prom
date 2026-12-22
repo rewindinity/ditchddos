@@ -74,3 +74,5 @@ ditchddos_cache_bytes_served_total{domain="a.example",rule="zeta"} 100
 # HELP ditchddos_header_rules_skipped_total Header rules left out because a variable made their value invalid.
 # TYPE ditchddos_header_rules_skipped_total counter
 ditchddos_header_rules_skipped_total{domain="a.example"} 2
+# HELP ditchddos_waf_observed_requests_total Requests that a rule in observe mode would have stopped.
+# TYPE ditchddos_waf_observed_requests_total counter

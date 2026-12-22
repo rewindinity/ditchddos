@@ -20,7 +20,7 @@ pub use clearance::{
 };
 pub use pow::VERIFY_POW_PATH;
 pub(crate) use pow::verify_pow;
-pub(crate) use web::{WithoutAltSvc, escape_html};
+pub(crate) use web::{WithoutAltSvc, escape_html, return_path};
 
 #[must_use]
 pub fn is_verify_path(path: &str) -> bool {

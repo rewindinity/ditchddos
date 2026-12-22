@@ -24,7 +24,8 @@ unpack() { # DEB DEST
 
 debian=http://deb.debian.org/debian/pool/main/l/linux-signed-amd64/
 deb=$(newest "$debian" 'linux-image-6\.1\.0-[0-9]+-amd64_6\.1\.[0-9]+-[0-9]+_amd64\.deb')
-ubuntu=http://archive.ubuntu.com/ubuntu/pool/main/l/linux/
+# UBUNTU_MIRROR=… names another mirror, for when the main archive refuses.
+ubuntu=${UBUNTU_MIRROR:-http://archive.ubuntu.com/ubuntu}/pool/main/l/linux/
 image=$(newest "$ubuntu" 'linux-image-unsigned-6\.8\.0-[0-9]+-generic_6\.8\.0-[0-9]+\.[0-9]+_amd64\.deb')
 modules=${image/linux-image-unsigned/linux-modules}
 

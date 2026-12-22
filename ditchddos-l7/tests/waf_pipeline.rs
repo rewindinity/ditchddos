@@ -84,6 +84,7 @@ impl Backend {
 
 fn domain_config(name: &str, mode: DomainMode) -> DomainConfig {
     DomainConfig {
+        access: Default::default(),
         domain: name.to_string(),
         mode,
         protocols: ProtocolConfig::default(),

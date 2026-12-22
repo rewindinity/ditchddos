@@ -4,7 +4,7 @@ use http::header::{
     IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION, USER_AGENT,
 };
 use http::{HeaderMap, Method, Request, StatusCode};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
@@ -265,6 +265,62 @@ impl Fetcher {
         validators: &Validators,
         accept: &'static str,
     ) -> Result<http::Response<Incoming>, String> {
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .uri(&url.path)
+            .header(HOST, url.authority())
+            .header(USER_AGENT, CLIENT_NAME)
+            .header(ACCEPT, accept)
+            .header(ACCEPT_ENCODING, "gzip")
+            .header(CONNECTION, "close");
+        if let Some(etag) = &validators.etag {
+            request = request.header(IF_NONE_MATCH, etag);
+        }
+        if let Some(last_modified) = &validators.last_modified {
+            request = request.header(IF_MODIFIED_SINCE, last_modified);
+        }
+        let request = request
+            .body(Full::new(Bytes::new()))
+            .map_err(|err| err.to_string())?;
+        self.send(url, request).await
+    }
+
+    /// One request to an API, without redirects. The caller sets the time limit.
+    pub(crate) async fn call(
+        &self,
+        method: Method,
+        url: &FeedUrl,
+        headers: &[(http::HeaderName, String)],
+        body: Bytes,
+        max_bytes: usize,
+    ) -> Result<(StatusCode, Vec<u8>), String> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(&url.path)
+            .header(HOST, url.authority())
+            .header(USER_AGENT, CLIENT_NAME)
+            .header(ACCEPT, "application/json")
+            .header(CONNECTION, "close");
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let request = request
+            .body(Full::new(body))
+            .map_err(|err| err.to_string())?;
+        let response = self.send(url, request).await?;
+        let status = response.status();
+        let body = Limited::new(response.into_body(), max_bytes)
+            .collect()
+            .await
+            .map_err(|err| format!("{}: {err}", url.authority()))?;
+        Ok((status, body.to_bytes().to_vec()))
+    }
+
+    async fn send(
+        &self,
+        url: &FeedUrl,
+        request: Request<Full<Bytes>>,
+    ) -> Result<http::Response<Incoming>, String> {
         let stream = tokio::time::timeout(CONNECT_TIMEOUT, self.connect(url))
             .await
             .map_err(|_| {
@@ -281,23 +337,6 @@ impl Fetcher {
             let _ = connection.await;
         });
 
-        let mut request = Request::builder()
-            .method(Method::GET)
-            .uri(&url.path)
-            .header(HOST, url.authority())
-            .header(USER_AGENT, CLIENT_NAME)
-            .header(ACCEPT, accept)
-            .header(ACCEPT_ENCODING, "gzip")
-            .header(CONNECTION, "close");
-        if let Some(etag) = &validators.etag {
-            request = request.header(IF_NONE_MATCH, etag);
-        }
-        if let Some(last_modified) = &validators.last_modified {
-            request = request.header(IF_MODIFIED_SINCE, last_modified);
-        }
-        let request = request
-            .body(Empty::<Bytes>::new())
-            .map_err(|err| err.to_string())?;
         sender
             .send_request(request)
             .await

@@ -107,9 +107,12 @@ pub struct DitchConfig {
     pub page_language: String,
     /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
     pub ja4_tool_fingerprints: Vec<String>,
-    /// Lets feeds, User-Agent sources, ntfy and SMTP reach loopback, private and link-local
+    /// Lets feeds, OpenID providers, ntfy and SMTP reach loopback, private and link-local
     /// addresses. Only `config.json` sets it, since API tokens for those areas may pick the URLs.
     pub allow_private_outbound: bool,
+    /// TCP and UDP services passed on to a backend.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub streams: Vec<super::StreamConfig>,
     pub domains: Vec<DomainConfig>,
 }
 
@@ -239,6 +242,7 @@ impl Default for DitchConfig {
             page_language: crate::i18n::AUTO.to_owned(),
             ja4_tool_fingerprints: Vec::new(),
             allow_private_outbound: false,
+            streams: Vec::new(),
             domains: Vec::new(),
         }
     }

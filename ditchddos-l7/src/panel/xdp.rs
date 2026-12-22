@@ -45,7 +45,7 @@ struct NodeXdp {
 }
 
 impl Panel {
-    async fn local_xdp_status(&self) -> Result<Option<XdpNodeStatus>, Refusal> {
+    pub(super) async fn local_xdp_status(&self) -> Result<Option<XdpNodeStatus>, Refusal> {
         let Some(local) = &self.context.local else {
             return Ok(None);
         };
@@ -254,7 +254,7 @@ impl FirewallConfirmation {
     }
 }
 
-fn panel_port(config: &crate::config::DitchConfig) -> Option<u16> {
+pub(super) fn panel_port(config: &crate::config::DitchConfig) -> Option<u16> {
     config
         .listeners
         .panel_bind
@@ -470,11 +470,25 @@ impl Panel {
         method: &Method,
         parts: &[&str],
         req: Request<Incoming>,
-        _peer: SocketAddr,
+        peer: SocketAddr,
         _grant: Option<&TokenGrant>,
     ) -> ApiResponse {
         match (method, parts) {
             (&Method::GET, ["xdp"]) => reply(self.xdp().await),
+            (&Method::GET, ["xdp", "shield"]) => reply(self.shield_view().await),
+            (&Method::PUT, ["xdp", "shield"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_shield(update, peer.ip().to_canonical()).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["xdp", "signatures", id, "drop"]) => {
+                reply(self.change_l3_signature(id, Some(true)).await)
+            }
+            (&Method::POST, ["xdp", "signatures", id, "observe"]) => {
+                reply(self.change_l3_signature(id, Some(false)).await)
+            }
+            (&Method::DELETE, ["xdp", "signatures", id]) => {
+                reply(self.change_l3_signature(id, None).await)
+            }
             (&Method::PUT, ["xdp", "limits"]) => match json_body(req).await {
                 Ok(update) => reply(self.update_limits(update).await),
                 Err(refused) => reply(Err::<(), _>(refused)),

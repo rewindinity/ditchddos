@@ -52,6 +52,7 @@ struct UpstreamEcho {
 
 fn make_proxy_domain(domain: &str, backend_url: String, limits: DomainLimits) -> DomainConfig {
     DomainConfig {
+        access: Default::default(),
         domain: domain.to_string(),
         mode: DomainMode::proxy(backend_url),
         protocols: ProtocolConfig::default(),

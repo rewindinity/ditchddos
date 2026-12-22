@@ -218,7 +218,7 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
             Needs(Threats, Write)
         }
 
-        ("GET", ["xdp"] | ["xdp", "drops" | "firewall"]) => Needs(Xdp, Read),
+        ("GET", ["xdp"] | ["xdp", "drops" | "firewall" | "shield"]) => Needs(Xdp, Read),
         ("GET", ["xdp", "captures", ..]) => Needs(Captures, Read),
         ("GET", ["simulation"]) => Needs(Simulation, Read),
         ("POST", ["simulation"] | ["simulation", "abort"]) => Needs(Simulation, Write),
@@ -230,10 +230,11 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
             [
                 "xdp",
                 "limits" | "node-limits" | "synproxy" | "quic" | "trusted" | "firewall"
-                | "protocols",
+                | "protocols" | "shield",
             ],
         )
-        | ("POST", ["xdp", "firewall", "confirm"])
+        | ("POST", ["xdp", "firewall", "confirm"] | ["xdp", "signatures", _, "drop" | "observe"])
+        | ("DELETE", ["xdp", "signatures", _])
         | ("PUT", ["settings", "xdp"]) => Needs(Xdp, Write),
 
         (
@@ -254,7 +255,9 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
             Needs(Notifications, Write)
         }
 
-        ("GET", ["settings"] | ["settings", "node"] | ["templates", ..]) => Needs(Settings, Read),
+        ("GET", ["settings"] | ["settings", "node"] | ["streams"] | ["templates", ..]) => {
+            Needs(Settings, Read)
+        }
         (
             "PUT",
             [
@@ -262,6 +265,7 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
                 "telemetry" | "ja4" | "scan" | "pages" | "listeners" | "acme" | "cache"
                 | "observability" | "ipv6",
             ]
+            | ["streams"]
             | ["templates", ..],
         ) => Needs(Settings, Write),
         ("PUT", ["settings", "panel" | "cluster" | "identity"])

@@ -26,6 +26,7 @@ import {
 } from "../ui.js";
 import { limitsSection } from "./xdplimits.js";
 import { captureSection, hostFirewallSection, servicesSection } from "./xdpfirewall.js";
+import { shieldSections } from "./xdpshield.js";
 import { t, tn } from "../i18n.js";
 import { nodeName } from "../nodes.js";
 
@@ -491,6 +492,7 @@ export async function render(root, params = []) {
   const hostFirewall = hostFirewallSection();
   const services = servicesSection();
   const captures = captureSection();
+  const shield = shieldSections();
 
   const manualByTarget = () => new Map(manual.bans.map((ban) => [ban.target, ban]));
 
@@ -710,6 +712,8 @@ export async function render(root, params = []) {
       if (stale) return;
       hostFirewall.update(firewall);
       services.update(firewall);
+      await shield.load().catch(() => {});
+      if (stale) return;
       await captures.load().catch(() => {});
       sets.replaceChildren(setsTable(xdp));
       interfaces.replaceChildren(interfacesTable(xdp));
@@ -737,6 +741,7 @@ export async function render(root, params = []) {
     ["status", t("Status"), t("Where XDP runs on each node, what it loaded, and what it dropped.")],
     ["policies", t("Drop policies"), t("Which kinds of packets are dropped: UDP reflection, ICMP and fragment floods, anomalies and listed networks.")],
     ["firewall", t("Host firewall"), t("Which inbound ports are open, and the filters of services besides the web stack.")],
+    ["targets", t("Protected targets"), t("Servers behind this host, game and voice services, TCP state and packet signatures.")],
     ["limits", t("Thresholds & SYN flood"), t("Per-source packet limits, the SYN proxy, QUIC validation, and networks that skip them.")],
     ["bans", t("Bans"), t("Addresses dropped on every node, by hand or by the WAF.")],
   ], params[0]);
@@ -781,6 +786,7 @@ export async function render(root, params = []) {
   }
 
   tabs.pane("firewall").append(hostFirewall.node, services.node, captures.node);
+  tabs.pane("targets").append(...shield.nodes);
   tabs.pane("limits").append(trusted.node, limits.node, synProxy.node, quic.node);
   tabs.pane("bans").append(
     section(

@@ -21,12 +21,12 @@ Matched as `(method, path segments)` tuples; `{x}` is a captured segment, `-> na
 each area file; login, passkey sign-in and session are reachable signed out, the rest need a
 session or an API token, see panel/tokens.rs)
 
-POST    /api/login -> login (api.rs L502)
-POST    /api/login/passkey/options -> passkey_sign_in_options (api.rs L503)
-POST    /api/login/passkey -> login_with_passkey (api.rs L506)
-GET     /api/session -> session (api.rs L509)
-GET     /api/token -> token_self (api.rs L538)
-GET     /api/session -> session (api.rs L539)
+POST    /api/login -> login (api.rs L508)
+POST    /api/login/passkey/options -> passkey_sign_in_options (api.rs L509)
+POST    /api/login/passkey -> login_with_passkey (api.rs L512)
+GET     /api/session -> session (api.rs L515)
+GET     /api/token -> token_self (api.rs L544)
+GET     /api/session -> session (api.rs L545)
 POST    /api/logout -> logout (account.rs L352)
 POST    /api/password -> change_own_password (account.rs L353)
 GET     /api/account -> own_account (account.rs L354)
@@ -165,6 +165,8 @@ GET     /api/overview -> overview (stats.rs L682)
 GET     /api/logs -> logs (stats.rs L683)
 GET     /api/analytics -> analytics (stats.rs L684)
 GET     /api/traffic/domains -> traffic_by_domain (stats.rs L688)
+GET     /api/streams -> streams_view (streams.rs L26)
+PUT     /api/streams -> update_streams (streams.rs L27)
 GET     /api/templates/{name} -> read_template (templates.rs L20)
 PUT     /api/templates/{name} -> write_template (templates.rs L21)
 GET     /api/threats -> threats (threats.rs L287)
@@ -178,12 +180,17 @@ POST    /api/account/users -> create_user (users.rs L127)
 PUT     /api/account/users/{id} -> change_user (users.rs L131)
 DELETE  /api/account/users/{id} -> delete_user (users.rs L135)
 GET     /api/xdp -> xdp (xdp.rs L477)
-PUT     /api/xdp/limits -> update_limits (xdp.rs L478)
-PUT     /api/xdp/node-limits -> update_node_limits (xdp.rs L482)
-PUT     /api/xdp/synproxy -> update_synproxy (xdp.rs L486)
-PUT     /api/xdp/quic -> update_quic (xdp.rs L490)
-PUT     /api/xdp/trusted -> update_trusted (xdp.rs L494)
-GET     /api/xdp/drops -> drop_series (xdp.rs L498)
+GET     /api/xdp/shield -> shield_view (xdp.rs L478)
+PUT     /api/xdp/shield -> update_shield (xdp.rs L479)
+POST    /api/xdp/signatures/{id}/drop -> change_l3_signature (xdp.rs L483)
+POST    /api/xdp/signatures/{id}/observe -> change_l3_signature (xdp.rs L486)
+DELETE  /api/xdp/signatures/{id} -> change_l3_signature (xdp.rs L489)
+PUT     /api/xdp/limits -> update_limits (xdp.rs L492)
+PUT     /api/xdp/node-limits -> update_node_limits (xdp.rs L496)
+PUT     /api/xdp/synproxy -> update_synproxy (xdp.rs L500)
+PUT     /api/xdp/quic -> update_quic (xdp.rs L504)
+PUT     /api/xdp/trusted -> update_trusted (xdp.rs L508)
+GET     /api/xdp/drops -> drop_series (xdp.rs L512)
 
 ### Cluster worker API, `/cluster/v1/` (ditchddos-l7/src/cluster/worker/router.rs, client in cluster/client.rs)
 
@@ -235,6 +242,9 @@ POST    /api/setup/apply -> apply (L388)
 
 ### Fixed paths and prefixes
 
+- `/_ditch/access/callback` CALLBACK_PATH (ditchddos-l7/src/access/mod.rs)
+- `/_ditch/access/login` LOGIN_PATH (ditchddos-l7/src/access/mod.rs)
+- `/_ditch/access/logout` LOGOUT_PATH (ditchddos-l7/src/access/mod.rs)
 - `/_ditch/verify/captcha` VERIFY_CAPTCHA_PATH (ditchddos-l7/src/challenge/captcha/mod.rs)
 - `/_ditch/verify/pow` VERIFY_POW_PATH (ditchddos-l7/src/challenge/pow.rs)
 - `/etc/ditchddos` DEFAULT_BASE_DIR (ditchddos-l7/src/cli.rs)
@@ -248,6 +258,12 @@ POST    /api/setup/apply -> apply (L388)
 ## Config file (`config.json`, serde types under ditchddos-l7/src/config/)
 
 Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serde attributes.
+
+### ditchddos-l7/src/config/access.rs
+- enum AccessMode [rename_all=snake_case] (L7): Off | Oidc | ClientCertificate
+- struct AccessConfig (L20): {mode: AccessMode, public_paths: Vec<String>, user_header: String, oidc: OidcConfig, client_certificate: ClientCertificateConfig}
+- struct OidcConfig (L46): {issuer: String, client_id: String, client_secret: Option<String>, scopes: String, allowed_emails: Vec<String>, allowed_groups: Vec<String>, groups_claim: String, allow_any_account: bool, session_secs: u64}
+- struct ClientCertificateConfig (L101): {ca_pem: String, allowed: Vec<String>}
 
 ### ditchddos-l7/src/config/agents.rs
 - struct AgentsConfig (L7): {sources: Vec<AgentSourceConfig>}
@@ -306,11 +322,11 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 ### ditchddos-l7/src/config/expr.rs
 - enum WafMode [rename_all=snake_case] (L10): Basic | Advanced
 - enum ExprAction [rename_all=snake_case] (L25): Pass | Allow | Block | Challenge
-- enum ExprField [rename_all=snake_case] (L37): ClientIp | IpSet | Asn | Country | Source | AgentSet | UserAgent | UriPath | Referer | RefererHost | Suspect
-- enum ExprOp [rename_all=snake_case] (L60): Eq | Ne | In | NotIn | Contains | StartsWith | EndsWith | Matches
-- struct Predicate (L86): {field: ExprField, op: ExprOp, value: String, values: Vec<String>}
-- enum Condition [rename_all=snake_case] [tag=type] (L99): All | Any | Not | Match
-- struct ExpressionRule (L134): {name: String, enabled: bool, when: Condition, then: ExprAction, otherwise: Option<ExprAction>}
+- enum ExprField [rename_all=snake_case] (L37): ClientIp | IpSet | Asn | Country | Source | AgentSet | UserAgent | UriPath | Referer | RefererHost | Suspect | Method | Host | HttpVersion | Header | Cookie | Query | Ja4 | Http2Fingerprint
+- enum ExprOp [rename_all=snake_case] (L90): Eq | Ne | In | NotIn | Contains | StartsWith | EndsWith | Matches
+- struct Predicate (L116): {field: ExprField, name: String, op: ExprOp, value: String, values: Vec<String>}
+- enum Condition [rename_all=snake_case] [tag=type] (L132): All | Any | Not | Match
+- struct ExpressionRule (L172): {name: String, enabled: bool, observe: bool, when: Condition, then: ExprAction, otherwise: Option<ExprAction>}
 
 ### ditchddos-l7/src/config/feeds.rs
 - struct FeedsConfig (L8): {fetch_on: FetchOn, sources: Vec<FeedSourceConfig>, countries: Option<CountriesConfig>, asns: Option<AsnsConfig>}
@@ -340,6 +356,12 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct SshService (L755): {port: u16, new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
 - struct ProtocolsConfig (L795): {wireguard: Vec<WireguardService>, wireguard_handshake_pps: u64, wireguard_handshake_burst: u64, dns: Vec<DnsService>, dns_query_pps: u64, dns_query_burst: u64, dns_drop_any: bool, ftp: Vec<FtpService>, ftp_meter: ConnectionMeter, ssh: Option<SshService>}
 
+### ditchddos-l7/src/config/login.rs
+- enum LoginMode [rename_all=snake_case] (L7): Off | Observe | On
+- enum AccountSource [rename_all=snake_case] (L18): Body | Basic
+- struct LoginEndpoint (L28): {path: String, match_type: PathMatchType, method: String, account_from: AccountSource, account_field: String, failure_statuses: Vec<u16>, failure_location: String}
+- struct LoginConfig (L63): {mode: LoginMode, endpoints: Vec<LoginEndpoint>, window_secs: u64, account_failures: u64, account_action: RuleAction, client_failures: u64, client_action: RuleAction}
+
 ### ditchddos-l7/src/config/model/admin.rs
 - enum RoleMode [rename_all=kebab-case] (L3): All | WafOnly | PanelOnly
 - struct RoleConfig (L11): {mode: RoleMode, xdp: bool}
@@ -363,23 +385,23 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct ChallengeConfig (L133): {active_type: ChallengeType, pow_first_tier: bool, tiers: ChallengeTiers, clearance_strict_transport: bool, clearance_cookie_ttl_secs: u64, pow_difficulty_zeros: u8, min_solve_time_ms: u64, turnstile_site_key: Option<String>, turnstile_secret_key: Option<String>, page_language: Option<String>, managed_fallback: ChallengeType}
 
 ### ditchddos-l7/src/config/model/domain.rs
-- struct DomainConfig (L3): {domain: String, mode: DomainMode, protocols: ProtocolConfig, tls: TlsCertConfig, limits: DomainLimits, optimization: OptimizationConfig, uptime_monitor: UptimeMonitorConfig, waf: DomainWafConfig, error_pages: ErrorPageConfig, challenge: ChallengeConfig, cors: CorsConfig, headers: HeadersConfig, redirects: Vec<RedirectRule>, waiting_room: WaitingRoomConfig}
-- struct RedirectRule (L39): {from: String, match_type: RouteMatch, to: String, status: u16, keep_query: bool}
-- struct WaitingRoomConfig (L69): {enabled: bool, max_active: u32, session_secs: u64, refresh_secs: u32, exempt_paths: Vec<String>}
-- enum DomainMode [rename_all=snake_case] [tag=type] (L152): Proxy | Static
-- enum Balancing [rename_all=snake_case] (L169): RoundRobin | LeastConnections | IpHash
-- struct BackendConfig (L180): {url: String, weight: u32, backup: bool}
-- struct ProxyConfig (L194): {backend_url: String, backends: Vec<BackendConfig>, balancing: Balancing, max_fails: u32, fail_cooldown_secs: u64, health_path: Option<String>, health_interval_secs: u64, verify_tls: bool, ca_path: Option<PathBuf>, sni: Option<String>, http2: bool, keepalive_connections: usize, pass_client_headers: Vec<String>, max_requests_per_backend: u32, max_requests_per_client: u32, routes: Vec<ProxyRoute>}
-- struct ProxyRoute (L238): {path: String, match_type: RouteMatch, backend_url: String, backends: Vec<BackendConfig>, balancing: Option<Balancing>, health_path: Option<String>, strip_prefix: bool}
-- enum RouteMatch [rename_all=snake_case] (L261): Prefix | Exact | Regex
-- struct ProtocolConfig (L339): {http1: bool, http2: bool, http3: bool, tls12: bool, tls13: bool}
-- enum TlsCertConfig [rename_all=snake_case] [tag=mode] (L361): Acme | Custom | NoCertificate
-- struct AcmeConfig (L434): {auto_renew: bool, renew_before_days: u32}
-- struct DomainLimits (L477): {max_request_body_size: u64, connect_timeout_ms: u64, read_timeout_ms: u64, write_timeout_ms: u64, max_response_secs: u64, body_min_rate_bytes: u64, body_grace_secs: u64, send_min_rate_bytes: u64, max_ws_connections_per_ip: u32, max_ws_frames_per_sec: u32, max_ws_frame_size: usize, max_concurrent_streams: Option<u32>}
-- struct OptimizationConfig (L550): {cache_enabled: bool, cache_ttl_secs: u64, override_cache_control: bool, cached_extensions: Vec<String>, gzip_enabled: bool, gzip_min_bytes: usize, brotli_enabled: bool, zstd_enabled: bool, cache: crate::config::CacheConfig}
-- enum MonitorVerifyMode [rename_all=snake_case] (L591): IpOnly | UaOnly | IpAndUa
-- struct UptimeMonitorConfig (L600): {enabled: bool, verify_mode: MonitorVerifyMode, healthcheck_path: String, cache_ttl_secs: u64}
-- enum ErrorPageConfig [rename_all=snake_case] [tag=mode] (L620): EmptyBody | DefaultTemplate | CustomHtml
+- struct DomainConfig (L3): {domain: String, mode: DomainMode, protocols: ProtocolConfig, tls: TlsCertConfig, limits: DomainLimits, optimization: OptimizationConfig, uptime_monitor: UptimeMonitorConfig, waf: DomainWafConfig, error_pages: ErrorPageConfig, challenge: ChallengeConfig, cors: CorsConfig, headers: HeadersConfig, redirects: Vec<RedirectRule>, waiting_room: WaitingRoomConfig, access: crate::config::AccessConfig}
+- struct RedirectRule (L45): {from: String, match_type: RouteMatch, to: String, status: u16, keep_query: bool}
+- struct WaitingRoomConfig (L75): {enabled: bool, max_active: u32, session_secs: u64, refresh_secs: u32, exempt_paths: Vec<String>}
+- enum DomainMode [rename_all=snake_case] [tag=type] (L158): Proxy | Static
+- enum Balancing [rename_all=snake_case] (L175): RoundRobin | LeastConnections | IpHash
+- struct BackendConfig (L186): {url: String, weight: u32, backup: bool}
+- struct ProxyConfig (L200): {backend_url: String, backends: Vec<BackendConfig>, balancing: Balancing, max_fails: u32, fail_cooldown_secs: u64, health_path: Option<String>, health_interval_secs: u64, verify_tls: bool, ca_path: Option<PathBuf>, sni: Option<String>, http2: bool, keepalive_connections: usize, pass_client_headers: Vec<String>, max_requests_per_backend: u32, max_requests_per_client: u32, routes: Vec<ProxyRoute>}
+- struct ProxyRoute (L244): {path: String, match_type: RouteMatch, backend_url: String, backends: Vec<BackendConfig>, balancing: Option<Balancing>, health_path: Option<String>, strip_prefix: bool}
+- enum RouteMatch [rename_all=snake_case] (L267): Prefix | Exact | Regex
+- struct ProtocolConfig (L345): {http1: bool, http2: bool, http3: bool, tls12: bool, tls13: bool}
+- enum TlsCertConfig [rename_all=snake_case] [tag=mode] (L367): Acme | Custom | NoCertificate
+- struct AcmeConfig (L440): {auto_renew: bool, renew_before_days: u32}
+- struct DomainLimits (L483): {max_request_body_size: u64, connect_timeout_ms: u64, read_timeout_ms: u64, write_timeout_ms: u64, max_response_secs: u64, body_min_rate_bytes: u64, body_grace_secs: u64, send_min_rate_bytes: u64, max_ws_connections_per_ip: u32, max_ws_frames_per_sec: u32, max_ws_frame_size: usize, max_concurrent_streams: Option<u32>}
+- struct OptimizationConfig (L556): {cache_enabled: bool, cache_ttl_secs: u64, override_cache_control: bool, cached_extensions: Vec<String>, gzip_enabled: bool, gzip_min_bytes: usize, brotli_enabled: bool, zstd_enabled: bool, cache: crate::config::CacheConfig}
+- enum MonitorVerifyMode [rename_all=snake_case] (L597): IpOnly | UaOnly | IpAndUa
+- struct UptimeMonitorConfig (L606): {enabled: bool, verify_mode: MonitorVerifyMode, healthcheck_path: String, cache_ttl_secs: u64}
+- enum ErrorPageConfig [rename_all=snake_case] [tag=mode] (L626): EmptyBody | DefaultTemplate | CustomHtml
 
 ### ditchddos-l7/src/config/model/listeners.rs
 - struct ListenerConfig (L3): {http_bind: String, https_bind: String, panel_bind: String, acme_contact_email: Option<String>, acme_staging: bool, max_connections: Option<usize>, max_connections_per_ip: usize, connection_flood_ban: ConnectionFloodBan, http1: Http1Limits, http2: Http2Limits, quic: QuicLimits, trusted_proxies: Vec<String>, client_ip_header: ClientIpHeader, proxy_protocol: ProxyProtocolConfig, post_quantum: bool}
@@ -393,31 +415,32 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct QuicLimits (L225): {max_concurrent_bidi_streams: u32, max_concurrent_uni_streams: u32, idle_timeout_secs: u64, retry_above_handshakes: usize}
 
 ### ditchddos-l7/src/config/model/mod.rs
-- struct DitchConfig (L65): {setup_completed: bool, role: Option<RoleConfig>, database_config_url: Option<String>, config_poll_secs: u64, node_id: String, server_secret_key: String, listeners: ListenerConfig, ipv6: Ipv6Config, reports: ReportsConfig, global_cache_max_bytes: u64, cache: super::NodeCacheConfig, telemetry: TelemetryConfig, cluster: ClusterConfig, panel: PanelConfig, metrics: MetricsConfig, logging: LoggingConfig, xdp: XdpConfig, acme: AcmeConfig, notifications: super::NotificationsConfig, event_export: super::EventExportConfig, crs_feed: super::CrsFeedConfig, feeds: super::FeedsConfig, agents: super::AgentsConfig, under_attack: super::UnderAttackConfig, threats: super::ThreatsConfig, scan_protection: ScanProtectionConfig, page_language: String, ja4_tool_fingerprints: Vec<String>, allow_private_outbound: bool, domains: Vec<DomainConfig>}
+- struct DitchConfig (L65): {setup_completed: bool, role: Option<RoleConfig>, database_config_url: Option<String>, config_poll_secs: u64, node_id: String, server_secret_key: String, listeners: ListenerConfig, ipv6: Ipv6Config, reports: ReportsConfig, global_cache_max_bytes: u64, cache: super::NodeCacheConfig, telemetry: TelemetryConfig, cluster: ClusterConfig, panel: PanelConfig, metrics: MetricsConfig, logging: LoggingConfig, xdp: XdpConfig, acme: AcmeConfig, notifications: super::NotificationsConfig, event_export: super::EventExportConfig, crs_feed: super::CrsFeedConfig, feeds: super::FeedsConfig, agents: super::AgentsConfig, under_attack: super::UnderAttackConfig, threats: super::ThreatsConfig, scan_protection: ScanProtectionConfig, page_language: String, ja4_tool_fingerprints: Vec<String>, allow_private_outbound: bool, streams: Vec<super::StreamConfig>, domains: Vec<DomainConfig>}
 
 ### ditchddos-l7/src/config/model/waf.rs
 - enum WafAction [rename_all=kebab-case] (L4): Pass | Drop | FullDrop | Challenge
 - struct RuleAction (L30): {action: WafAction, ban_secs: Option<u64>, challenge: Option<ChallengeType>}
-- struct DomainWafConfig (L113): {mode: crate::config::WafMode, expression_rules: Vec<crate::config::ExpressionRule>, ip_whitelist: Vec<String>, ip_blacklist: Vec<String>, malicious_ipset_action: RuleAction, malicious_rules: HashMap<String, RuleAction>, full_drop_ban_secs: u64, geoip_rules: HashMap<String, RuleAction>, geoip_default_action: RuleAction, asn_rules: HashMap<String, RuleAction>, anti_bot: AntiBotConfig, path_filter: PathFilterConfig, rate_limit: RateLimitConfig, scan_protection: ScanProtectionOverride, under_attack: crate::config::UnderAttackOverride, active_under_attack: Option<ActiveUnderAttack>, paused: bool, auto_signatures: AutoSignatureConfig, api: crate::config::ApiConfig, crs: crate::config::CrsConfig, decoys: DecoyConfig}
-- struct DecoyConfig (L161): {bait_files: bool, ai_labyrinth: bool, tarpit_secs: u32}
-- enum SignatureMode [rename_all=snake_case] (L188): Off | Suggest | Enforce
-- enum SignatureAction [rename_all=snake_case] (L198): Challenge | Drop
-- struct AutoSignatureConfig (L206): {mode: SignatureMode, action: SignatureAction}
-- struct AntiBotConfig (L293): {crawlers_action: RuleAction, scanners_action: RuleAction, seo_action: RuleAction, ai_scrapers_action: RuleAction, cli_tools_action: RuleAction, ja4_mismatch_action: RuleAction, ja4_tool_fingerprints: Vec<String>, custom_user_agents: Vec<CustomUserAgentRule>, unverified_crawler_action: RuleAction, agent_rules: std::collections::BTreeMap<String, RuleAction>}
-- struct CustomUserAgentRule (L338): {id: String, pattern: String, match_type: UserAgentMatch, action: RuleAction}
-- enum UserAgentMatch [rename_all=snake_case] (L347): Contains | Exact | Regex
-- enum PathMatchType [rename_all=snake_case] (L375): Exact | Prefix | Regex
-- struct CustomPathRule (L383): {id: String, match_type: PathMatchType, pattern: String, allowed_sources: Vec<String>, action: RuleAction}
-- struct PathFilterConfig (L393): {builtin_security_filters: bool, builtin_action: RuleAction, custom_rules: Vec<CustomPathRule>, lfi: LfiConfig, sqli: InjectionConfig, xss: InjectionConfig}
-- struct InjectionConfig (L406): {enabled: bool, action: RuleAction, inspect_path: bool, inspect_query: bool, inspect_cookies: bool, inspect_form_body_bytes: u64}
-- struct LfiConfig (L447): {enabled: bool, action: RuleAction, inspect_query: bool, inspect_form_body_bytes: u64, inspect_cookies: bool, extra_targets: Vec<String>}
-- struct ScanProtectionConfig (settings_with_override!, L476): {enabled: bool, threshold: u64, window_secs: u64, ban_secs: u64}
-- struct ScanProtectionOverride (settings_with_override!, L479): {enabled: Option<bool>, threshold: Option<u64>, window_secs: Option<u64>, ban_secs: Option<u64>}
-- struct RateLimitConfig (L499): {enabled: bool, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64, path_rules: Vec<PathRateLimitRule>}
-- struct PathRateLimitRule (L511): {id: String, match_type: PathMatchType, pattern: String, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64}
+- struct DomainWafConfig (L113): {mode: crate::config::WafMode, expression_rules: Vec<crate::config::ExpressionRule>, ip_whitelist: Vec<String>, ip_blacklist: Vec<String>, malicious_ipset_action: RuleAction, malicious_rules: HashMap<String, RuleAction>, full_drop_ban_secs: u64, geoip_rules: HashMap<String, RuleAction>, geoip_default_action: RuleAction, asn_rules: HashMap<String, RuleAction>, anti_bot: AntiBotConfig, path_filter: PathFilterConfig, rate_limit: RateLimitConfig, scan_protection: ScanProtectionOverride, under_attack: crate::config::UnderAttackOverride, active_under_attack: Option<ActiveUnderAttack>, paused: bool, auto_signatures: AutoSignatureConfig, api: crate::config::ApiConfig, crs: crate::config::CrsConfig, decoys: DecoyConfig, login: crate::config::LoginConfig}
+- struct DecoyConfig (L164): {bait_files: bool, ai_labyrinth: bool, tarpit_secs: u32}
+- enum SignatureMode [rename_all=snake_case] (L191): Off | Suggest | Enforce
+- enum SignatureAction [rename_all=snake_case] (L201): Challenge | Drop
+- struct AutoSignatureConfig (L209): {mode: SignatureMode, action: SignatureAction}
+- struct AntiBotConfig (L297): {crawlers_action: RuleAction, scanners_action: RuleAction, seo_action: RuleAction, ai_scrapers_action: RuleAction, cli_tools_action: RuleAction, ja4_mismatch_action: RuleAction, ja4_tool_fingerprints: Vec<String>, custom_user_agents: Vec<CustomUserAgentRule>, unverified_crawler_action: RuleAction, agent_rules: std::collections::BTreeMap<String, RuleAction>}
+- struct CustomUserAgentRule (L342): {id: String, pattern: String, match_type: UserAgentMatch, action: RuleAction}
+- enum UserAgentMatch [rename_all=snake_case] (L351): Contains | Exact | Regex
+- enum PathMatchType [rename_all=snake_case] (L379): Exact | Prefix | Regex
+- struct CustomPathRule (L387): {id: String, match_type: PathMatchType, pattern: String, allowed_sources: Vec<String>, action: RuleAction}
+- struct PathFilterConfig (L397): {builtin_security_filters: bool, builtin_action: RuleAction, custom_rules: Vec<CustomPathRule>, lfi: LfiConfig, sqli: InjectionConfig, xss: InjectionConfig}
+- struct InjectionConfig (L410): {enabled: bool, action: RuleAction, inspect_path: bool, inspect_query: bool, inspect_cookies: bool, inspect_form_body_bytes: u64}
+- struct LfiConfig (L451): {enabled: bool, action: RuleAction, inspect_query: bool, inspect_form_body_bytes: u64, inspect_cookies: bool, extra_targets: Vec<String>}
+- struct ScanProtectionConfig (settings_with_override!, L480): {enabled: bool, threshold: u64, window_secs: u64, ban_secs: u64}
+- struct ScanProtectionOverride (settings_with_override!, L483): {enabled: Option<bool>, threshold: Option<u64>, window_secs: Option<u64>, ban_secs: Option<u64>}
+- struct RateLimitConfig (L503): {enabled: bool, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64, path_rules: Vec<PathRateLimitRule>}
+- struct PathRateLimitRule (L515): {id: String, match_type: PathMatchType, pattern: String, key: RateLimitKey, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64}
+- enum RateLimitKey (L534): ClientIp | Network | Asn | Ja4 | Http2Fingerprint | Cookie | Header
 
 ### ditchddos-l7/src/config/model/xdp.rs
-- struct XdpConfig (L4): {bpf_pin_dir: PathBuf, preset_ditchddos: bool, preset_ratelimit: bool, preset_geoblock: bool, preset_malicious: bool, preset_anti_amp: bool, preset_tls_anomaly: bool, preset_quic_anomaly: bool, preset_synflood: bool, preset_icmp: bool, preset_fragment: bool, preset_l4_anomaly: bool, preset_byte_rate: bool, xdp_geoblock_sets: Vec<String>, xdp_geoblock_pass_sets: Vec<String>, xdp_malicious_sets: Vec<String>, xdp_malicious_pass_sets: Vec<String>, preset_asn: bool, xdp_asn_sets: Vec<String>, xdp_asn_pass_sets: Vec<String>, trusted_networks: Vec<String>, persist_bans_longer_than_secs: u64, limits: Option<crate::config::XdpLimitsConfig>, node_limits: Option<crate::config::XdpLimitsOverride>, synproxy: crate::config::SynProxyConfig, quic: crate::config::XdpQuicConfig, under_attack: crate::config::XdpUnderAttackConfig, firewall: Option<crate::config::FirewallConfig>, protocols: Option<crate::config::ProtocolsConfig>, internal_interfaces: Vec<String>}
+- struct XdpConfig (L4): {bpf_pin_dir: PathBuf, preset_ditchddos: bool, preset_ratelimit: bool, preset_geoblock: bool, preset_malicious: bool, preset_anti_amp: bool, preset_tls_anomaly: bool, preset_quic_anomaly: bool, preset_synflood: bool, preset_icmp: bool, preset_fragment: bool, preset_l4_anomaly: bool, preset_byte_rate: bool, xdp_geoblock_sets: Vec<String>, xdp_geoblock_pass_sets: Vec<String>, xdp_malicious_sets: Vec<String>, xdp_malicious_pass_sets: Vec<String>, preset_asn: bool, xdp_asn_sets: Vec<String>, xdp_asn_pass_sets: Vec<String>, trusted_networks: Vec<String>, persist_bans_longer_than_secs: u64, limits: Option<crate::config::XdpLimitsConfig>, node_limits: Option<crate::config::XdpLimitsOverride>, synproxy: crate::config::SynProxyConfig, quic: crate::config::XdpQuicConfig, under_attack: crate::config::XdpUnderAttackConfig, firewall: Option<crate::config::FirewallConfig>, protocols: Option<crate::config::ProtocolsConfig>, observe: Vec<String>, targets: Option<Vec<crate::config::TargetProfile>>, tcp_state: Option<crate::config::TcpStateConfig>, services: Option<crate::config::ServicesConfig>, signatures: Option<crate::config::L3SignatureConfig>, internal_interfaces: Vec<String>}
 
 ### ditchddos-l7/src/config/notify.rs
 - struct NotificationsConfig (L20): {discord: Vec<DiscordWebhookConfig>, ntfy: Vec<NtfyConfig>, email: Vec<EmailConfig>, slack: Vec<SlackConfig>, matrix: Vec<MatrixConfig>, generic_webhooks: Vec<GenericWebhookConfig>, attack_detection: AttackDetectionConfig, language: String}
@@ -446,6 +469,23 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct PasskeyConfig (L296): {id: String, name: String, rp_id: String, algorithm: i64, public_key: String, sign_count: u32, user_verified: bool, created: u64, last_used: Option<u64>}
 - struct BackupScheduleConfig (L322): {every_hours: u32, keep: u32, include_sets: bool, include_templates: bool}
 
+### ditchddos-l7/src/config/shield.rs
+- struct TargetMatch (L54): {network: String, proto: Option<FirewallProto>, ports: Vec<PortRange>}
+- struct TargetSources (L68): {networks: Vec<String>, countries: Vec<String>, asns: Vec<String>}
+- struct TargetProfile (L89): {name: String, matches: Vec<TargetMatch>, observe: bool, limits: XdpLimitsOverride, presets: BTreeMap<String, bool>, ignore_host_lists: bool, deny: TargetSources, allow: TargetSources, allow_only: bool, syn_reset: bool, skip_tcp_state: bool}
+- enum ObservableMode [rename_all=snake_case] (L117): Off | Observe | On
+- struct TcpStateConfig (L127): {mode: ObservableMode, unknown_pps: u64, unknown_burst: u64, flow_idle_secs: u64, learn_secs: u64}
+- enum ServiceKind [rename_all=snake_case] (L155): Source | Fivem | Minecraft | Raknet | Webrtc | Teamspeak | Openvpn | Mumble | Sip
+- struct ServiceRates (L175): {rate: f64, burst: u64, packets: u64, packets_burst: u64, total: u64, total_burst: u64}
+- struct ServiceEntry (L282): {service: ServiceKind, ports: Vec<PortRange>}
+- struct ServicesConfig (L291): {entries: Vec<ServiceEntry>, rates: BTreeMap<ServiceKind, ServiceRates>, fivem_tcp: Option<ServiceRates>}
+- enum L3SignatureMode [rename_all=snake_case] (L333): Off | Suggest | Enforce
+- struct L3SignatureConfig (L345): {mode: L3SignatureMode, linger_secs: u64}
+
+### ditchddos-l7/src/config/streams.rs
+- enum StreamProtocol [rename_all=lowercase] (L14): Tcp | Udp
+- struct StreamConfig (L32): {name: String, enabled: bool, protocol: StreamProtocol, bind: String, backends: Vec<String>, proxy_protocol: ProxyProtocolMode, max_connections: usize, per_client: usize, new_per_minute: u32, connect_timeout_secs: u64, idle_timeout_secs: Option<u64>, allow: TargetSources, deny: TargetSources, nodes: Vec<String>}
+
 ### ditchddos-l7/src/config/sync.rs
 - enum SyncScope [rename_all=snake_case] (L6): Domains | DomainBackends | Waf | UnderAttack | Certificates | SetsCustom | SetsFeeds | SetsGeoAsn | Bans | Alerts | Xdp | Telemetry
 
@@ -473,15 +513,15 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 
 - struct FileDigest (L11): {kind: FileKind, name: String, sha256: String}
 - struct NodeState (L18): {node_id: String, config_sha256: String, domains: usize, files: Vec<FileDigest>, reload_pending: bool, missing_certificates: Vec<String>, xdp_active: bool, accept: Option<Vec<SyncScope>>, applied: BTreeMap<SyncScope, String>, promoted: bool, held: Vec<SyncScope>, features: Vec<String>, version: Option<String>, tls_expires_unix: Option<u64>, tls_renewable: bool, fetches_feeds: bool}
-- struct TlsRenewal (L75): {cert_pem: Option<String>, key_pem: Option<String>, ca_pem: Option<String>}
-- struct ConfigReply (L85): {changed: bool, held: Vec<SyncScope>}
-- struct UnbanReply (L92): {removed: bool}
-- struct FlushReply (L97): {removed: u64}
-- struct XdpNodeStatus (L102): {node_id: String, status: XdpStatus, limits_managed: bool, node_limits: Option<XdpLimitsOverride>}
-- struct ApiKeyChange (L124): {api_key: String}
-- struct XdpDrops (L130): {dropped: Option<Vec<PresetCount>>}
-- struct LeaveRequest (L367): {remove_domains: bool}
-- struct FeedsMode (L374): {fetch: bool}
+- struct TlsRenewal (L78): {cert_pem: Option<String>, key_pem: Option<String>, ca_pem: Option<String>}
+- struct ConfigReply (L88): {changed: bool, held: Vec<SyncScope>}
+- struct UnbanReply (L95): {removed: bool}
+- struct FlushReply (L100): {removed: u64}
+- struct XdpNodeStatus (L105): {node_id: String, status: XdpStatus, limits_managed: bool, node_limits: Option<XdpLimitsOverride>}
+- struct ApiKeyChange (L127): {api_key: String}
+- struct XdpDrops (L133): {dropped: Option<Vec<PresetCount>>}
+- struct LeaveRequest (L370): {remove_domains: bool}
+- struct FeedsMode (L377): {fetch: bool}
 
 ## On-disk layout (ditchddos-l7/src/layout.rs, `DirectoryLayout`)
 
@@ -489,7 +529,7 @@ Default base dir /etc/ditchddos. agents_dir = base_dir/agents; ban_snapshot_file
 
 ## XDP / eBPF (ditchddos-l3; pinned under /sys/fs/bpf/ditchddos, read by ditchddos-l7/src/xdp/maps/)
 
-Presets: PRESET_NONE=0, PRESET_DITCHDDOS=1, PRESET_RATELIMIT=2, PRESET_MANUAL=3, PRESET_GEOBLOCK=10, PRESET_MALICIOUS=11, PRESET_ANTI_AMP=12, PRESET_TLS_ANOMALY=13, PRESET_QUIC_ANOMALY=14, PRESET_SYNFLOOD=15, PRESET_ICMP=16, PRESET_FRAGMENT=17, PRESET_L4_ANOMALY=18, PRESET_BYTE_RATE=19, PRESET_MANUAL_BLOCK=20, PRESET_ASN=21, PRESET_SYNPROXY=22, PRESET_FIREWALL=23, PRESET_PROTOCOL=24, PRESET_SLOTS=32
+Presets: PRESET_NONE=0, PRESET_DITCHDDOS=1, PRESET_RATELIMIT=2, PRESET_MANUAL=3, PRESET_GEOBLOCK=10, PRESET_MALICIOUS=11, PRESET_ANTI_AMP=12, PRESET_TLS_ANOMALY=13, PRESET_QUIC_ANOMALY=14, PRESET_SYNFLOOD=15, PRESET_ICMP=16, PRESET_FRAGMENT=17, PRESET_L4_ANOMALY=18, PRESET_BYTE_RATE=19, PRESET_MANUAL_BLOCK=20, PRESET_ASN=21, PRESET_SYNPROXY=22, PRESET_FIREWALL=23, PRESET_PROTOCOL=24, PRESET_TCP_STATE=25, PRESET_TARGET=26, PRESET_SIGNATURE=27, PRESET_OFF=0, PRESET_ON=1, PRESET_OBSERVE=2, PRESET_SLOTS=32
 
 CIDR actions and ban flags: CIDR_ACTION_PASS=0, CIDR_ACTION_DROP=1, CIDR_ACTION_TRUST=2, BAN_FLAG_STORED=0x1, BAN_FLAG_L7=0x2, BAN_FLAG_PREFIX=0x4, BAN_FLAG_AUTO=0x8, SYNPROXY_OFF=0, SYNPROXY_ON=1, SYNPROXY_AUTO=2, SYNPROXY_NO_WSCALE=0x1, SYNPROXY_NO_SACK=0x2, SYNPROXY_NO_TIMESTAMPS=0x4, SYNPROXY_STAT_SYN=0, SYNPROXY_STAT_SYNACK_SENT=1, SYNPROXY_STAT_BUDGET_DROP=2, SYNPROXY_STAT_EGRESS_DROP=3, SYNPROXY_STAT_COOKIE_OK=4, SYNPROXY_STAT_COOKIE_BAD=5, SYNPROXY_STAT_VALIDATED_PASS=6, SYNPROXY_STAT_ASSIGN_FAILED=7, SYNPROXY_STAT_SHAPE_DROP=8, SYNPROXY_STAT_VALIDATED_CAPPED=9, SYNPROXY_STAT_SLOTS=16, SYNPROXY_ACK_GRACE_NS=(130ULL * 1000000000ULL), SYNPROXY_VALIDATED_SYN_PPS=100, SYNPROXY_VALIDATED_SYN_BURST=200
 
@@ -568,4 +608,16 @@ CIDR actions and ban flags: CIDR_ACTION_PASS=0, CIDR_ACTION_DROP=1, CIDR_ACTION_
 - struct proto_bucket_key {__u8 addr[16]; __u32 kind}
 - struct xdp_capture_config {__u32 enabled; __u32 which; __u32 preset; __u16 port; __u8 proto; __u8 reserved0; __u32 sample_one_in; __u32 reserved1; __u64 max_pps; __u64 until_ns; __u64 reserved[3]}
 - struct capture_record {__u64 ts_ns; __u32 len; __u32 caplen; __u32 ifindex; __u16 slot; __u8 dropped; __u8 reserved; __u8 data[CAPTURE_BYTES]}
+- struct xdp_stage_config {__u32 flags; __u32 sample_one_in; __u64 sample_until_ns; __u64 unknown_pps; __u64 unknown_burst; __u64 flow_idle_secs; __u64 sample_max_pps; __u64 reserved[2]}
+- struct target_key {__u32 prefixlen; __u8 addr[16]}
+- struct target_rule {__u8 proto; __u8 profile; __u16 port_low; __u16 port_high; __u16 reserved}
+- struct target_entry {struct target_rule rules[TARGET_RULES]}
+- struct xdp_profile {struct xdp_limits limits; struct xdp_source_guard guard; __u32 flags; __u32 preset_override; __u32 preset_value; __u32 reserved0; __u64 reserved[6]}
+- struct target_list_key {__u32 prefixlen; __u32 profile; __u8 addr[16]}
+- struct xdp_target_stats {__u64 passed_packets; __u64 passed_bytes; __u64 dropped_packets; __u64 dropped_bytes}
+- struct tcp_flow_key {__u8 remote[16]; __u8 local[16]; __be16 remote_port; __be16 local_port}
+- struct tcp_half {__u64 at_ns; __u32 expected_ack; __u32 reserved}
+- struct xdp_service_config {__u64 rate_milli; __u64 burst; __u64 all_pps; __u64 all_burst; __u64 total_pps; __u64 total_burst; __u64 reserved[2]}
+- struct xdp_signature {__u64 value[SIGNATURE_WORDS]; __u64 mask[SIGNATURE_WORDS]; __u64 until_ns; __u32 action; __u32 profile}
+- struct packet_sample {__u64 words[SIGNATURE_WORDS]; __u8 source[16]; __u8 dest[16]; __u32 profile; __u32 reserved}
 

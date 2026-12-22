@@ -97,6 +97,7 @@ impl ApiState {
                 FEATURE_FETCH_FEEDS,
                 FEATURE_LEAVE,
                 FEATURE_CA_ROTATION,
+                crate::cluster::wire::FEATURE_ACCESS_GATE,
             ]
             .map(str::to_owned)
             .to_vec(),

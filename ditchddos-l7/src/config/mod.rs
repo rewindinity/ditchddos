@@ -85,6 +85,7 @@ macro_rules! redacted_debug {
     };
 }
 
+pub mod access;
 pub mod agents;
 pub mod api;
 pub mod cache;
@@ -96,10 +97,13 @@ pub mod export;
 pub mod expr;
 pub mod feeds;
 pub mod firewall;
+pub mod login;
 pub mod model;
-pub mod notify;
+mod notify;
 pub mod panel;
 pub mod postgres;
+mod shield;
+pub mod streams;
 pub mod sync;
 pub mod threats;
 pub mod under_attack;
@@ -116,6 +120,7 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+pub use access::*;
 pub use agents::*;
 pub use api::*;
 pub use cache::*;
@@ -127,10 +132,13 @@ pub use export::*;
 pub use expr::*;
 pub use feeds::*;
 pub use firewall::*;
+pub use login::*;
 pub use model::*;
 pub use notify::*;
 pub use panel::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};
+pub use shield::*;
+pub use streams::*;
 pub use sync::{
     PULL_NAME_RULE, PULL_SCHEME, PathSegment, SyncScope, is_pull_name, parse_local_path,
     validate_sync,
@@ -721,6 +729,7 @@ mod tests {
         let mut updated = (**initial).clone();
         updated.node_id = "edge-eu-central-1".to_string();
         updated.domains.push(DomainConfig {
+            access: Default::default(),
             domain: "example.com".to_string(),
             mode: DomainMode::proxy("http://127.0.0.1:8000".to_string()),
             protocols: ProtocolConfig::default(),

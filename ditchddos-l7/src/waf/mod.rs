@@ -7,6 +7,8 @@ mod expression;
 mod induced;
 pub mod inject;
 pub mod lfi;
+mod login;
+pub(crate) use login::form_decoded;
 mod network;
 mod path;
 mod policy;
@@ -198,6 +200,7 @@ pub struct WafEngine {
     trust: Arc<trust::TrustTracker>,
     unsolved: Arc<unsolved::UnsolvedTracker>,
     induced: Arc<induced::InducedTracker>,
+    logins: Arc<login::LoginTracker>,
 }
 
 impl Default for WafEngine {
@@ -213,6 +216,7 @@ impl Default for WafEngine {
             trust: Arc::default(),
             unsolved: Arc::default(),
             induced: Arc::default(),
+            logins: Arc::default(),
         }
     }
 }
@@ -719,6 +723,72 @@ impl WafEngine {
     }
 }
 
+impl WafEngine {
+    /// Counts a sign-in attempt before the backend sees it, so that parallel guesses cannot
+    /// outrun the answers, and refuses one past the limits. The attempt it returns must be
+    /// settled with the backend's answer; one that never gets an answer stays counted.
+    pub(crate) async fn check_login(
+        &self,
+        req: Request<ReqBody>,
+        ctx: &RequestContext,
+        earlier: Option<&WafDecision>,
+    ) -> Result<
+        (Request<ReqBody>, Option<login::LoginAttempt>),
+        Box<(Response<RespBody>, WafDecision)>,
+    > {
+        let Some(domain) = ctx.domain() else {
+            return Ok((req, None));
+        };
+        if domain.waf.login.mode == crate::config::LoginMode::Off
+            || domain.waf.paused
+            || earlier.is_some_and(|decision| decision.verdict == WafVerdict::Bypass)
+            || crate::emergency::bypassed()
+        {
+            return Ok((req, None));
+        }
+        let compiled = self.policies.for_config(ctx.config_arc());
+        let Some(policy) = ctx.domain_index().and_then(|index| compiled.domain(index)) else {
+            return Ok((req, None));
+        };
+        let Some((login, endpoint)) = policy
+            .login
+            .as_ref()
+            .and_then(|login| Some((login, login.endpoint(&req)?)))
+        else {
+            return Ok((req, None));
+        };
+        let read_timeout = Duration::from_millis(domain.limits.read_timeout_ms);
+        let (req, accounts) = login::accounts(req, endpoint, read_timeout).await;
+        let attempt = login::LoginAttempt::new(
+            Arc::clone(&self.logins),
+            login,
+            endpoint,
+            (!ctx.client().is_trusted_proxy).then(|| ctx.client_ip()),
+            &accounts,
+        );
+        let is_tool = |ja4: &crate::tls::Ja4Fingerprint| policy.anti_bot.is_tool_fingerprint(ja4);
+        let clearance = ClearanceCheck::new(compiled.clearance());
+        let decision = attempt.judge(login).filter(|decision| {
+            !matches!(decision.verdict, WafVerdict::Challenge(demand)
+                if clearance.passes(req.headers(), ctx, demand, &is_tool))
+        });
+        let Some(decision) = decision else {
+            return Ok((req, Some(attempt)));
+        };
+        if login.observes() {
+            if let Some(metrics) = ctx.domain_metrics() {
+                metrics.observed(&decision.rule_id);
+            }
+            return Ok((req, Some(attempt)));
+        }
+        attempt.refund();
+        match self.respond(&decision, &req, ctx, &compiled) {
+            Some(response) => Err(Box::new((response, decision))),
+            None => Ok((req, None)),
+        }
+    }
+}
+
 const INLINE_SCAN_BYTES: usize = 64 * 1024;
 
 /// Each filter sees no more of the body than its own limit, as the larger buffer is another
@@ -824,6 +894,25 @@ pub(crate) fn without_body_for_head(
         *resp.body_mut() = empty_response_body();
     }
     resp
+}
+
+/// Name and value of each request cookie, in bytes that need not be ASCII.
+pub(crate) fn cookies(
+    headers: &http::HeaderMap,
+) -> impl Iterator<Item = (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> {
+    headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .flat_map(|header| header.as_bytes().split(|byte| *byte == b';'))
+        .map(|pair| {
+            let pair = pair.trim_ascii();
+            let at = pair.iter().position(|byte| *byte == b'=');
+            let (name, value) = at.map_or((pair, &[][..]), |at| (&pair[..at], &pair[at + 1..]));
+            (
+                String::from_utf8_lossy(name.trim_ascii()),
+                String::from_utf8_lossy(value.trim_ascii()),
+            )
+        })
 }
 
 /// Browsers mark requests a page made them send, always with all three fetch metadata headers and

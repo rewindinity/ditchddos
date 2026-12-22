@@ -27,6 +27,7 @@ per area, so a bot that only reports statistics can hold a token that can do not
 | [general/bans.md](general/bans.md) | XDP ban lists, manual bans, flushing presets |
 | [general/threats.md](general/threats.md) | Recorded offenders, promotion to a block list, reporting |
 | [general/xdp.md](general/xdp.md) | XDP presets, limits, SYN proxy, QUIC, trusted networks, drops |
+| [general/streams.md](general/streams.md) | TCP and UDP services passed on to a backend |
 | [general/under-attack.md](general/under-attack.md) | Under Attack mode for every domain and its global settings |
 | [general/notifications.md](general/notifications.md) | Discord, ntfy and email channels, attack detection |
 | [general/certificates.md](general/certificates.md) | Certificate and TLS overviews across nodes |
@@ -36,6 +37,7 @@ per area, so a bot that only reports statistics can hold a token that can do not
 | [domain/domains.md](domain/domains.md) | Listing, reading, creating, changing and deleting domains; proxy, limits, protocols |
 | [domain/WAF.md](domain/WAF.md) | The WAF of one domain: IP, country, ASN, bot, path, injection and rate rules |
 | [domain/challenge.md](domain/challenge.md) | Challenge types, tiers, proof of work, Turnstile |
+| [domain/access.md](domain/access.md) | Letting only known people in: OpenID Connect or client certificates |
 | [domain/api-protection.md](domain/api-protection.md) | API paths, OpenAPI contract, API keys, JWT and limits per caller |
 | [domain/cache.md](domain/cache.md) | Cache rules, compression, cache listing, rule tests and purges |
 | [domain/connections.md](domain/connections.md) | Client connections open right now for one domain, per node |

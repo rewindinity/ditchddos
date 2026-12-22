@@ -733,6 +733,21 @@ input[type="file"]::file-selector-button {
   gap: 16px 20px;
 }
 
+.field-stack {
+  display: grid;
+  gap: 8px;
+}
+
+.field-groups {
+  display: grid;
+  gap: 20px;
+  margin-bottom: 16px;
+}
+
+.field-grid > .button {
+  align-self: end;
+}
+
 .form-error {
   color: var(--bad);
 }

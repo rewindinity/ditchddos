@@ -15,7 +15,7 @@ use ditchddos_l7::xdp::{
     PRESET_MANUAL_BLOCK, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD,
     PRESET_TLS_ANOMALY, STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED,
 };
-use ditchddos_l7::xdp::{QuicCell, SynProxyController};
+use ditchddos_l7::xdp::{QuicCell, StageController, SynProxyController};
 use ditchddos_l7::{
     BanPreset, BanRequest, BanSink, CidrRule, ConfigEngine, DirectoryLayout, IpSetManager,
     OperatingMode, SyncReport, XdpControl, XdpError, XdpManager, XdpMaps,
@@ -1614,4 +1614,74 @@ fn the_self_test_runs_crafted_packets_through_the_live_program() {
     );
     let syn = by_name("syn_flood");
     assert!(matches!(syn.verdict.as_str(), "drop" | "tx"), "{syn:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn targets_and_tcp_state_follow_the_config_and_are_handed_back() {
+    let node = Node::start().await;
+    let stages = StageController::new(
+        Arc::clone(&node.maps),
+        node.engine.clone(),
+        node.ip_sets.clone(),
+        ditchddos_l7::under_attack::UnderAttack::in_memory(),
+    );
+    let status = || {
+        node.maps
+            .shield_status()
+            .expect("status")
+            .expect("the maps of this ditchddos-l3")
+    };
+    let names = || -> Vec<String> {
+        let targets = status().targets;
+        targets.into_iter().map(|target| target.name).collect()
+    };
+    let state = |mode: &str, learn: u64| {
+        serde_json::from_value(serde_json::json!({"mode": mode, "learn_secs": learn}))
+            .expect("tcp state")
+    };
+
+    node.configure(|xdp| {
+        xdp.targets = Some(
+            serde_json::from_value(serde_json::json!([
+                {"name": "game", "matches": [
+                    {"network": "192.0.2.10", "proto": "udp", "ports": ["27015-27020"]},
+                    {"network": "2001:db8:77::/64"}
+                ], "deny": {"networks": ["198.51.100.0/24"]}},
+                {"name": "web", "matches": [{"network": "192.0.2.10", "proto": "tcp"}]}
+            ]))
+            .expect("targets"),
+        );
+        xdp.services = Some(
+            serde_json::from_value(serde_json::json!({"entries": [
+                {"service": "source", "ports": ["27015-27020"]}
+            ]}))
+            .expect("services"),
+        );
+        xdp.tcp_state = Some(state("on", 0));
+    });
+    stages.sync().expect("sync");
+    stages.sync().expect("nothing left to write");
+    assert_eq!(names(), ["game", "web"]);
+    assert_eq!(status().tcp_state, "on");
+
+    node.configure(|xdp| {
+        xdp.targets.as_mut().expect("targets").remove(0);
+        xdp.tcp_state = Some(state("off", 0));
+    });
+    stages.sync().expect("sync a change");
+    assert_eq!(names(), ["web"]);
+    assert_eq!(status().tcp_state, "off");
+
+    node.configure(|xdp| xdp.tcp_state = Some(state("on", 300)));
+    stages.sync().expect("sync the learning state");
+    assert_eq!(status().tcp_state, "observe", "it learns before it drops");
+
+    node.configure(|xdp| {
+        xdp.targets = None;
+        xdp.services = None;
+        xdp.tcp_state = None;
+    });
+    stages.sync().expect("hand back");
+    assert_eq!(status().tcp_state, "off");
 }

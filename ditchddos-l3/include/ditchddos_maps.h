@@ -34,6 +34,21 @@
 #define PRESET_FIREWALL 23
 /* Packets the protocol filters of declared services refuse. */
 #define PRESET_PROTOCOL 24
+/* TCP segments that belong to no connection, past the budget kept for the kernel's resets. */
+#define PRESET_TCP_STATE 25
+/* Sources a protected target's own lists refuse. */
+#define PRESET_TARGET 26
+/* Packets that match an attack signature. */
+#define PRESET_SIGNATURE 27
+
+/*
+ * What a cell of xdp_presets_config holds. An object from before PRESET_OBSERVE drops on any value
+ * but 0, so a writer looks for the xdp_observed pin first. The cells without a toggle take
+ * PRESET_OBSERVE as well.
+ */
+#define PRESET_OFF 0
+#define PRESET_ON 1
+#define PRESET_OBSERVE 2 /* counts in xdp_observed what it would drop, and lets it pass */
 
 /* Spare cells let later presets ship without a map change, which would invalidate the pins. */
 #define PRESET_SLOTS 32
@@ -446,6 +461,187 @@ struct capture_record {
 	__u8 data[CAPTURE_BYTES];
 };
 
+/*
+ * The programs xdp_filter tail-calls, in xdp_programs. Each is verified on its own and has a stack
+ * of its own, which one program no longer had room for on 6.1 and 6.8.
+ */
+#define STAGE_TARGET 0 /* xdp_filter for a packet to a protected target, under its profile */
+#define STAGE_SERVICES 1 /* target lists, signatures, service filters and TCP state */
+#define STAGE_SLOTS 8
+
+#define STAGE_FLAG_TARGETS 0x1
+#define STAGE_FLAG_SERVICES 0x2 /* a port of xdp_fw_ports names a SERVICE_* kind */
+#define STAGE_FLAG_TCP_STATE 0x4
+#define STAGE_FLAG_SIGNATURES 0x8
+#define STAGE_FLAG_SAMPLES 0x10
+/* xdp_local_addrs holds every address of the host, so any other destination is forwarded. */
+#define STAGE_FLAG_LOCAL_ADDRS 0x20
+/* Everything but the target lookup and the address list needs the second program. */
+#define STAGE_FLAGS_SECOND 0x1f
+
+struct xdp_stage_config {
+	__u32 flags;
+	__u32 sample_one_in;
+	__u64 sample_until_ns; /* bpf_ktime_get_ns clock */
+	/* Segments of no known connection that still reach the kernel, so that it resets a few. */
+	__u64 unknown_pps;
+	__u64 unknown_burst;
+	__u64 flow_idle_secs; /* how long a forwarded connection may be silent */
+	__u64 sample_max_pps;
+	__u64 reserved[2];
+};
+
+/* Protected targets: a destination prefix, and on it ports and a protocol, under one profile. */
+#define TARGET_MAX_ENTRIES 4096
+#define TARGET_RULES 8
+#define PROFILE_SLOTS 64 /* 0 is the host itself */
+#define TARGET_LIST_MAX_ENTRIES (1 << 21)
+
+struct target_key {
+	__u32 prefixlen;
+	__u8 addr[16]; /* IPv4 as ::ffff:a.b.c.d */
+};
+
+struct target_rule {
+	__u8 proto; /* 0 = any */
+	__u8 profile; /* 0 ends the list */
+	__u16 port_low; /* 0 to 65535 also takes packets without ports */
+	__u16 port_high;
+	__u16 reserved;
+};
+
+struct target_entry {
+	struct target_rule rules[TARGET_RULES]; /* the first match decides */
+};
+
+#define PROFILE_OBSERVE 0x1 /* nothing the filters find is dropped, only counted */
+#define PROFILE_IGNORE_LISTS 0x2 /* the host's country, ASN and malicious lists do not apply */
+#define PROFILE_LISTS 0x4 /* xdp_target_lists holds entries of this profile */
+#define PROFILE_ALLOW_ONLY 0x8 /* only sources its lists allow pass */
+#define PROFILE_SYN_RESET 0x10 /* under a SYN flood, sources prove themselves by a reset cookie */
+#define PROFILE_NO_TCP_STATE 0x20
+
+struct xdp_profile {
+	struct xdp_limits limits;
+	struct xdp_source_guard guard;
+	__u32 flags;
+	__u32 preset_override; /* bits of the presets this profile decides itself */
+	__u32 preset_value;
+	__u32 reserved0;
+	__u64 reserved[6];
+};
+
+#define TARGET_LIST_DENY 1
+#define TARGET_LIST_ALLOW 2
+
+struct target_list_key {
+	__u32 prefixlen;
+	__u32 profile;
+	__u8 addr[16];
+};
+
+#define TARGET_LIST_FIXED_BITS 32
+
+struct xdp_target_stats {
+	__u64 passed_packets;
+	__u64 passed_bytes;
+	__u64 dropped_packets;
+	__u64 dropped_bytes;
+};
+
+/*
+ * Forwarded connections, recorded by TC egress. One moves from xdp_tcp_half to xdp_tcp_flows once
+ * the client acknowledges the server's sequence number, so spoofed SYNs never evict a real one.
+ */
+#define TCP_FLOW_MAX_ENTRIES (1 << 18)
+#define TCP_HALF_MAX_ENTRIES (1 << 16)
+#define LOCAL_ADDR_MAX_ENTRIES 4096
+
+struct tcp_flow_key {
+	__u8 remote[16];
+	__u8 local[16];
+	__be16 remote_port;
+	__be16 local_port;
+};
+
+struct tcp_half {
+	__u64 at_ns;
+	__u32 expected_ack; /* the server's sequence number plus one */
+	__u32 reserved;
+};
+
+/*
+ * Service kinds past the PROTO_* ones, in the same bytes of xdp_fw_ports, with their settings in
+ * xdp_service_config. An object from before them would read a kind modulo PROTO_KINDS, so a writer
+ * looks for the xdp_service_config pin first.
+ */
+#define SERVICE_SOURCE 8 /* Source engine and other A2S games */
+#define SERVICE_FIVEM 9
+#define SERVICE_MINECRAFT 10 /* Java Edition, TCP */
+#define SERVICE_RAKNET 11 /* Bedrock before 26.60 and other RakNet games */
+#define SERVICE_WEBRTC 12 /* Bedrock's NetherNet: STUN and DTLS */
+#define SERVICE_TEAMSPEAK 13
+#define SERVICE_OPENVPN 14
+#define SERVICE_MUMBLE 15
+#define SERVICE_SIP 16
+#define SERVICE_FIVEM_TCP 17
+#define SERVICE_KINDS 32
+
+struct xdp_service_config {
+	/* Queries, handshakes or new connections of one source, in thousandths a second. 0 = off. */
+	__u64 rate_milli;
+	__u64 burst;
+	__u64 all_pps; /* every packet of one source */
+	__u64 all_burst;
+	__u64 total_pps; /* what rate_milli meters, from every source together */
+	__u64 total_burst;
+	__u64 reserved[2];
+};
+
+#define SERVICE_STAT(kind, reason) ((kind) * PROTO_REASONS + (reason))
+#define SERVICE_STAT_SLOTS (SERVICE_KINDS * PROTO_REASONS)
+#define SERVICE_BUCKET_ALL 0x200 /* proto_bucket_key.kind of the all_pps bucket */
+
+/*
+ * A packet as signatures see it. words[0]: protocol, TCP flags, TTL, 0, IP length, TCP window;
+ * words[1]: source port, destination port, 0, 0; words[2]: the first eight payload bytes, zero past
+ * its end. Bytes sit in this order from the lowest, and 16-bit values are in network order.
+ */
+#define SIGNATURE_WORDS 3
+#define SIGNATURE_SLOTS 8
+#define SIGNATURE_OFF 0
+#define SIGNATURE_DROP 1
+#define SIGNATURE_OBSERVE 2
+
+struct xdp_signature {
+	__u64 value[SIGNATURE_WORDS];
+	__u64 mask[SIGNATURE_WORDS];
+	__u64 until_ns; /* bpf_ktime_get_ns clock, 0 = until removed */
+	__u32 action;
+	__u32 profile; /* only packets to this target, 0 = all */
+};
+
+struct packet_sample {
+	__u64 words[SIGNATURE_WORDS];
+	__u8 source[16];
+	__u8 dest[16];
+	__u32 profile;
+	__u32 reserved;
+};
+
+#define SAMPLE_RING_BYTES (1 << 19)
+
+_Static_assert(sizeof(struct xdp_stage_config) == 64, "xdp_stage_config ABI");
+_Static_assert(sizeof(struct target_key) == 20, "target_key ABI");
+_Static_assert(sizeof(struct target_entry) == 64, "target_entry ABI");
+_Static_assert(sizeof(struct xdp_profile) == 256, "xdp_profile ABI");
+_Static_assert(sizeof(struct target_list_key) == 24, "target_list_key ABI");
+_Static_assert(sizeof(struct xdp_target_stats) == 32, "xdp_target_stats ABI");
+_Static_assert(sizeof(struct tcp_flow_key) == 36, "tcp_flow_key ABI");
+_Static_assert(sizeof(struct tcp_half) == 16, "tcp_half ABI");
+_Static_assert(sizeof(struct xdp_service_config) == 64, "xdp_service_config ABI");
+_Static_assert(sizeof(struct xdp_signature) == 64, "xdp_signature ABI");
+_Static_assert(sizeof(struct packet_sample) == 64, "packet_sample ABI");
 _Static_assert(sizeof(struct xdp_capture_config) == 64, "xdp_capture_config ABI");
 _Static_assert(sizeof(struct capture_record) == 152, "capture_record ABI");
 _Static_assert(sizeof(struct xdp_fw_config) == 64, "xdp_fw_config ABI");

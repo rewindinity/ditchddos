@@ -35,6 +35,8 @@ other files in this folder cover each section:
   "domain": { "domain": "shop.example", "mode": { "type": "proxy", "backend_url": "http://10.0.1.5:8080" }, "…": "the domain object" },
   "revision": "4f1c…",
   "turnstile_secret_set": false,
+  "oidc_secret_set": false,
+  "observed": { "expr:office only": 12 },
   "cache_stats": [ { "rule": "static", "hits": 91022, "misses": 1203, "stale": 12, "collapsed": 88, "bytes_served": 9182733 } ],
   "lfi_counts": { "…": "LFI filter hits by target kind" }
 }
@@ -45,6 +47,8 @@ other files in this folder cover each section:
 | `domain` | The domain object, with every default filled in. `challenge.turnstile_secret_key` is always `null` here |
 | `revision` | SHA-256 of the stored object. Send it back with a `PUT` to refuse the write if someone changed the domain in between |
 | `turnstile_secret_set` | Whether a Turnstile secret is stored |
+| `oidc_secret_set` | Whether an OpenID Connect client secret is stored ([access.md](access.md)) |
+| `observed` | Requests each rule in observe mode would have stopped, by rule ID |
 | `cache_stats` | Per cache rule, summed over every node that reported |
 | `lfi_counts` | LFI filter hits, summed the same way |
 

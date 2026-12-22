@@ -144,6 +144,11 @@ pub struct IpSetSnapshot {
 }
 
 impl IpSetSnapshot {
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self::build(1, Vec::new())
+    }
+
     /// Sorting by `(address, prefix length)` is a pre-order walk of the prefix tree, so a stack of
     /// open ancestors supplies each prefix's chain without any table queries. Set indices follow
     /// `(category, name)` order, which makes equal-prefix ties between GeoIP sets deterministic.

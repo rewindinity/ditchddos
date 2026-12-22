@@ -28,7 +28,7 @@ a route missing there is closed to every token.
 | `xdp` | XDP firewall | Presets, limits, SYN proxy, QUIC, trusted networks, drop counters |
 | `datasets` | Data sets | Feeds, country and ASN sets, IP sets, User-Agent sets |
 | `notifications` | Notifications | Alert channels, attack detection, test messages |
-| `settings` | Settings | Telemetry, JA4, scan protection, page language, node settings, templates |
+| `settings` | Settings | Telemetry, JA4, scan protection, page language, node settings, templates, TCP and UDP streams |
 | `system` | Panel access and cluster | Panel host, TLS and allow list; cluster settings; cluster key rotation. **Write only**: `read` grants nothing more, since these settings are read through `settings` |
 | `backup` | Backup | Exports, restore points, imports, the backup schedule |
 | `captures` | Packet captures | Starting, listing, downloading and deleting packet captures, which hold the first 128 bytes of other people's packets |
@@ -162,6 +162,10 @@ own domains ([authentication.md](authentication.md#domains)).
 | PUT | `/api/xdp/trusted` | write |
 | GET | `/api/xdp/firewall` | read |
 | PUT | `/api/xdp/firewall`, `/api/xdp/protocols` | write |
+| GET | `/api/xdp/shield` | read |
+| PUT | `/api/xdp/shield` | write |
+| POST | `/api/xdp/signatures/{id}/drop`, `/api/xdp/signatures/{id}/observe` | write |
+| DELETE | `/api/xdp/signatures/{id}` | write |
 | POST | `/api/xdp/firewall/confirm` | write |
 
 ### `datasets`
@@ -211,6 +215,7 @@ own domains ([authentication.md](authentication.md#domains)).
 |---|---|---|
 | GET | `/api/settings` | read |
 | GET | `/api/settings/node` | read |
+| GET | `/api/streams` | read |
 | GET | `/api/templates/{path}` | read |
 | PUT | `/api/settings/telemetry` | write; a new `postgres_url` also needs `system: write` |
 | PUT | `/api/settings/ja4` | write |
@@ -221,6 +226,7 @@ own domains ([authentication.md](authentication.md#domains)).
 | PUT | `/api/settings/cache` | write |
 | PUT | `/api/settings/observability` | write |
 | PUT | `/api/settings/ipv6` | write |
+| PUT | `/api/streams` | write |
 | PUT | `/api/templates/{path}` | write |
 
 ### `system`

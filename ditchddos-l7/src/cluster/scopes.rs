@@ -935,6 +935,7 @@ mod tests {
     fn domain(name: &str, backend: &str) -> crate::config::DomainConfig {
         use crate::config::*;
         DomainConfig {
+            access: Default::default(),
             domain: name.to_string(),
             mode: DomainMode::Proxy(ProxyConfig {
                 backend_url: backend.to_string(),

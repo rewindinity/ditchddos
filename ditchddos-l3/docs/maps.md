@@ -42,6 +42,21 @@ drop counter in `xdp_stats`.
 | `xdp_capture`                      | ring buffer   | —               | `struct capture_record`, 4 MB |
 | `xdp_capture_budget`               | array         | `0`             | records per second, as `synack_budget` |
 | `xdp_capture_scratch`              | per-CPU array | `0`, `1`        | the last counter a verdict went to on this CPU; the sampling count |
+| `xdp_stage_config`                 | array         | `0`             | `struct xdp_stage_config`: which later stages run |
+| `xdp_observed`                     | per-CPU array | preset id       | packets an observing preset let pass |
+| `xdp_targets`                      | LPM trie      | prefix, address | `struct target_entry` |
+| `xdp_target_lists`                 | LPM trie      | profile, address | `1` deny, `2` allow |
+| `xdp_profiles`                     | array         | profile         | `struct xdp_profile` |
+| `xdp_target_stats`                 | per-CPU array | profile         | packets and bytes passed and dropped |
+| `xdp_local_addrs`                  | hash          | address         | `1` for an address of this host |
+| `xdp_service_config`, `xdp_service_budget` | array | service kind    | rates, and the budget of all sources |
+| `xdp_service_stats`                | per-CPU array | kind × reason   | packets             |
+| `xdp_service_pending`              | LRU hash      | connection      | where a Minecraft handshake has to start |
+| `xdp_tcp_flows`, `xdp_tcp_half`    | LRU hash      | connection      | forwarded connections, and those not confirmed yet |
+| `xdp_unknown_budget`               | array         | `0`             | segments of no connection that still pass |
+| `xdp_signatures`                   | array         | slot            | `struct xdp_signature` |
+| `xdp_signature_stats`              | per-CPU array | slot            | packets that matched |
+| `xdp_samples`, `xdp_sample_budget` | ring buffer, array | —          | packet samples for L7, 512 KB, and their rate |
 
 The TC programs are pinned as `tc_in_IFACE` and `tc_eg_IFACE` next to `link_IFACE`. Pins from
 before the SYN proxy lack its maps: `attach` creates and seeds them, and L7 reports them missing

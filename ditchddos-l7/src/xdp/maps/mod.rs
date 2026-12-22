@@ -126,6 +126,8 @@ pub struct XdpMaps {
     firewall: Option<super::firewall::FirewallMaps>,
     /// `None` when the loaded `ditchddos-l3` predates packet captures.
     capture: Option<super::capture::CaptureMaps>,
+    /// `None` when the loaded `ditchddos-l3` predates targets, services, TCP state and signatures.
+    stages: Option<super::stages::StageMaps>,
     cidr_hint: Option<CidrHint>,
     /// When L7 last wrote a QUIC key, in Unix seconds.
     quic_key_written_at: AtomicU64,
@@ -232,6 +234,7 @@ impl XdpMaps {
             proxy: ProxyMaps::open(pin_dir)?,
             firewall: super::firewall::FirewallMaps::open(pin_dir)?,
             capture: super::capture::CaptureMaps::open(pin_dir)?,
+            stages: super::stages::StageMaps::open(pin_dir)?,
             cidr_hint: CidrHint::open(pin_dir),
             quic_key_written_at: AtomicU64::new(0),
             opened_at: Instant::now(),
@@ -272,6 +275,10 @@ impl XdpMaps {
     #[must_use]
     pub const fn firewall_maps(&self) -> Option<&super::firewall::FirewallMaps> {
         self.firewall.as_ref()
+    }
+
+    pub(super) const fn stage_maps(&self) -> Option<&super::stages::StageMaps> {
+        self.stages.as_ref()
     }
 
     pub(super) const fn capture_maps(&self) -> Option<&super::capture::CaptureMaps> {

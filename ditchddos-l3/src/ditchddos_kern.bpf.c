@@ -84,6 +84,8 @@ char LICENSE[] SEC("license") = "Dual MIT/GPL";
 #define SYN_V4 0x1
 #define SYN_UNANSWERABLE 0x2 /* a SYN behind IP options, extension headers or in a fragment */
 #define SYN_NO_TRANSPORT 0x4 /* an IPv6 chain that hides the transport header */
+_Static_assert(PROFILE_SYN_RESET >> 1 == 0x8, "SYN_BY_RESET is that flag shifted, without a branch");
+#define SYN_BY_RESET 0x8 /* to a target whose sources prove themselves with a cookie and a reset */
 
 #define IPPROTO_ROUTING_ 43
 #define IPPROTO_FRAGMENT_ 44
@@ -108,7 +110,7 @@ enum bucket_kind {
 	BUCKET_QUIC_VN,
 	BUCKET_QUIC_CID_SHORT, /* from judge_quic: our tagged CID, in a short header */
 	BUCKET_QUIC_CID_LONG, /* in a long header */
-	BUCKET_QUIC_CID, /* the CID is in parsed.cid */
+	BUCKET_QUIC_CID, /* the CID is in stage_scratch.cid */
 };
 
 struct parsed {
@@ -127,7 +129,18 @@ struct parsed {
 	__u16 l4_offset;
 	__u8 trusted;
 	__u8 no_transport;
-	struct quic_cid_key cid;
+	/* 0 for the host itself. */
+	__u32 profile;
+	__u32 profile_flags;
+};
+
+/* What the header checks need of it, on a stack that is deeper by then. */
+struct l4_at {
+	void *l4;
+	__u32 l4_length;
+	__u32 l4_offset;
+	__u32 profile;
+	__u32 bare_syn;
 };
 
 struct tcp_options {
@@ -606,6 +619,15 @@ static __always_inline int preset_on(__u32 id)
 	return enabled && *enabled;
 }
 
+#include "stage_maps.bpf.h"
+
+#define JUDGE_V4 0x100
+
+static __always_inline int preset_for(__u32 profile, __u32 id)
+{
+	return has_profile(profile) ? profile_preset(id, profile) : preset_on(id);
+}
+
 static __always_inline struct cidr_rule *cidr_lookup(void *active, const void *key)
 {
 	__u32 zero = 0;
@@ -614,8 +636,10 @@ static __always_inline struct cidr_rule *cidr_lookup(void *active, const void *k
 	return trie ? bpf_map_lookup_elem(trie, key) : NULL;
 }
 
-static __always_inline int cidr_verdict(const struct cidr_rule *rule)
+static __always_inline int cidr_verdict(const struct cidr_rule *rule, const struct parsed *p)
 {
+	__u32 id, *cell;
+
 	if (!rule)
 		return NO_VERDICT;
 	if (rule->action == CIDR_ACTION_PASS) {
@@ -624,9 +648,20 @@ static __always_inline int cidr_verdict(const struct cidr_rule *rule)
 	}
 	if (rule->action == CIDR_ACTION_TRUST)
 		return TRUSTED;
-	if (rule->action != CIDR_ACTION_DROP || !preset_on(rule->preset_id))
+	id = rule->preset_id;
+	cell = bpf_map_lookup_elem(&xdp_presets_config, &id);
+	if (rule->action != CIDR_ACTION_DROP || !cell || !*cell)
 		return NO_VERDICT;
-	count(rule->preset_id);
+	/* A manual block is the operator's word, which no profile takes back. */
+	if (id != PRESET_MANUAL_BLOCK) {
+		if (p->profile_flags & PROFILE_IGNORE_LISTS)
+			return NO_VERDICT;
+		if (*cell == PRESET_OBSERVE || (p->profile_flags & PROFILE_OBSERVE)) {
+			observed(id);
+			return NO_VERDICT;
+		}
+	}
+	count(id);
 	return XDP_DROP;
 }
 
@@ -896,7 +931,7 @@ static __always_inline int prefix_banned(const __u8 *source, const struct xdp_li
  * ClientHello. A hello legally spans segments and records, so its length is bounded by the protocol
  * and never by this packet.
  */
-static __always_inline int tls_anomaly(const struct tcphdr *th, const struct parsed *p,
+static __always_inline int tls_anomaly(const struct tcphdr *th, const struct l4_at *p,
 				       void *data_end)
 {
 	__u32 header = (__u32)th->doff * 4;
@@ -1076,18 +1111,18 @@ static __always_inline int tcp_flags_anomaly(const struct tcphdr *th)
 	return (fin || psh || urg) && !ack && !syn && !rst;
 }
 
-static __always_inline __u32 judge_tcp(struct parsed *p, void *data_end,
+static __always_inline __u32 judge_tcp(struct l4_at *p, void *data_end,
 				       const struct xdp_limits *limits, enum bucket_kind *bucket)
 {
 	const struct tcphdr *th = p->l4;
 
 	if ((void *)(th + 1) > data_end)
-		return preset_on(PRESET_L4_ANOMALY) ? PRESET_L4_ANOMALY : NOT_DROPPED;
-	if (preset_on(PRESET_L4_ANOMALY) && (th->doff < 5 || tcp_flags_anomaly(th)))
+		return preset_for(p->profile, PRESET_L4_ANOMALY) ? PRESET_L4_ANOMALY : NOT_DROPPED;
+	if (preset_for(p->profile, PRESET_L4_ANOMALY) && (th->doff < 5 || tcp_flags_anomaly(th)))
 		return PRESET_L4_ANOMALY;
 	p->bare_syn = th->syn && !th->ack && th->doff >= 5;
 
-	if (th->syn && preset_on(PRESET_SYNFLOOD)) {
+	if (th->syn && preset_for(p->profile, PRESET_SYNFLOOD)) {
 		/* Nothing here opens connections from a port it listens on, so this answers a spoof. */
 		if (th->ack) {
 			if (limits->amp_ephemeral && bpf_ntohs(th->dest) < limits->amp_ephemeral)
@@ -1098,28 +1133,29 @@ static __always_inline __u32 judge_tcp(struct parsed *p, void *data_end,
 	}
 
 	/* The port is looked up last: few packets get past the byte checks. */
-	if (th->doff >= 5 && preset_on(PRESET_TLS_ANOMALY) && tls_anomaly(th, p, data_end) &&
+	if (th->doff >= 5 && preset_for(p->profile, PRESET_TLS_ANOMALY) && tls_anomaly(th, p, data_end) &&
 	    port_listed(&xdp_synproxy_ports, th->dest))
 		return PRESET_TLS_ANOMALY;
 	return NOT_DROPPED;
 }
 
-static __always_inline __u32 judge_udp(struct xdp_md *ctx, struct parsed *p, void *data_end,
+static __always_inline __u32 judge_udp(struct xdp_md *ctx, struct l4_at *p, void *data_end,
 				       const struct xdp_limits *limits, enum bucket_kind *bucket)
 {
 	const struct udphdr *uh = p->l4;
+	struct stage_scratch *scratch;
 	struct xdp_quic_config *quic;
 	__u32 zero = 0;
 	__u16 port;
 
 	if ((void *)(uh + 1) > data_end)
-		return preset_on(PRESET_L4_ANOMALY) ? PRESET_L4_ANOMALY : NOT_DROPPED;
-	if (preset_on(PRESET_L4_ANOMALY) && bpf_ntohs(uh->len) < sizeof(*uh))
+		return preset_for(p->profile, PRESET_L4_ANOMALY) ? PRESET_L4_ANOMALY : NOT_DROPPED;
+	if (preset_for(p->profile, PRESET_L4_ANOMALY) && bpf_ntohs(uh->len) < sizeof(*uh))
 		return PRESET_L4_ANOMALY;
 
-	if (preset_on(PRESET_ANTI_AMP) && amp_anomaly(uh, limits->amp_ephemeral))
+	if (preset_for(p->profile, PRESET_ANTI_AMP) && amp_anomaly(uh, limits->amp_ephemeral))
 		return PRESET_ANTI_AMP;
-	if (!preset_on(PRESET_QUIC_ANOMALY))
+	if (!preset_for(p->profile, PRESET_QUIC_ANOMALY))
 		return NOT_DROPPED;
 
 	port = bpf_ntohs(uh->dest);
@@ -1137,7 +1173,10 @@ static __always_inline __u32 judge_udp(struct xdp_md *ctx, struct parsed *p, voi
 
 			if ((void *)(cid + QUIC_CID_LEN) > data_end)
 				return PRESET_QUIC_ANOMALY;
-			__builtin_memcpy(p->cid.cid, cid, QUIC_CID_LEN);
+			scratch = stage_scratch();
+			if (!scratch)
+				return NOT_DROPPED;
+			__builtin_memcpy(scratch->cid.cid, cid, QUIC_CID_LEN);
 			*bucket = BUCKET_QUIC_CID;
 		}
 		return verdict & 0xff;
@@ -1203,7 +1242,7 @@ static __always_inline int bogus_pmtu(const __u8 *icmp, void *data_end, int is_v
 		       PMTU_MIN_V6;
 }
 
-static __always_inline __u32 judge_icmp(const struct parsed *p, void *data_end,
+static __always_inline __u32 judge_icmp(const struct l4_at *p, void *data_end,
 					const struct xdp_limits *limits, int is_v4,
 					enum bucket_kind *bucket)
 {
@@ -1221,6 +1260,55 @@ static __always_inline __u32 judge_icmp(const struct parsed *p, void *data_end,
 	if ((is_v4 && icmp[0] == ICMP_ECHO) || (!is_v4 && icmp[0] == ICMPV6_ECHO_REQUEST))
 		*bucket = BUCKET_ICMP_ECHO;
 	return NOT_DROPPED;
+}
+
+static __always_inline struct xdp_limits *limits_of(__u32 profile)
+{
+	struct xdp_profile *own;
+	__u32 zero = 0;
+
+	if (!has_profile(profile))
+		return bpf_map_lookup_elem(&xdp_limits, &zero);
+	own = profile_of(profile);
+	/* Without this clang joins both lookups in one call, which the kernel then cannot inline. */
+	asm volatile("" : "+r"(own));
+	return own ? &own->limits : NULL;
+}
+
+#define JUDGED_BUCKET_SHIFT 8
+#define JUDGED_SYN 0x10000
+
+/*
+ * The checks of the transport header: the drop counter in the low byte, the bucket to meter the
+ * packet in and whether it opens a connection. Global and with a scalar result, because each path
+ * through it would otherwise verify the rest of the filter again.
+ */
+__noinline int judge_headers(struct xdp_md *ctx, __u32 l4_offset, __u32 l4_length, __u32 meta,
+			     __u32 profile)
+{
+	void *data = (void *)(long)ctx->data, *data_end = (void *)(long)ctx->data_end;
+	enum bucket_kind bucket = BUCKET_NONE;
+	struct l4_at at = {};
+	struct xdp_limits *limits;
+	__u32 slot = NOT_DROPPED, proto = meta & 0xff;
+	int is_v4 = !!(meta & JUDGE_V4);
+
+	if (!ctx)
+		return NOT_DROPPED;
+	limits = limits_of(profile);
+	if (!limits)
+		return NOT_DROPPED;
+	at.l4_offset = l4_offset & L4_OFFSET_MASK;
+	at.l4 = data + at.l4_offset;
+	at.l4_length = l4_length;
+	at.profile = profile;
+	if (proto == IPPROTO_TCP)
+		slot = judge_tcp(&at, data_end, limits, &bucket);
+	else if (proto == IPPROTO_UDP)
+		slot = judge_udp(ctx, &at, data_end, limits, &bucket);
+	else if (preset_for(profile, PRESET_ICMP))
+		slot = judge_icmp(&at, data_end, limits, is_v4, &bucket);
+	return (slot & 0xff) | (bucket << JUDGED_BUCKET_SHIFT) | (at.bare_syn ? JUDGED_SYN : 0);
 }
 
 static __always_inline void parse_tcp_options(const struct tcphdr *th, void *data_end,
@@ -1776,6 +1864,87 @@ static __always_inline int synproxy_answer(struct xdp_md *ctx, struct syn_at *p,
 	return XDP_TX;
 }
 
+static __always_inline void validated_net_key(const struct bucket_key *source,
+					      struct bucket_key *key, __u8 prefix)
+{
+	*key = *source;
+	mask_address(key->addr, prefix);
+	key->addr[15] = prefix;
+}
+
+/*
+ * Takes one of the `cap` slots of a network, or refuses. The add claims the slot, so CPUs racing
+ * for the last one cannot both win. A window runs until the last validation it counted expires, so
+ * at most `cap` are ever live; an expired one is restarted by whichever CPU wins its until_ns.
+ */
+static __always_inline int claim_validation(const struct bucket_key *key, __u64 cap, __u64 until,
+					    __u64 now)
+{
+	struct validated_net fresh = { .count = 1, .until_ns = until };
+	struct validated_net *net = bpf_map_lookup_elem(&xdp_syn_validated_nets, key);
+	__u64 seen_until, seen_count;
+
+	if (!net)
+		return !bpf_map_update_elem(&xdp_syn_validated_nets, key, &fresh, BPF_NOEXIST);
+	seen_until = *(volatile __u64 *)&net->until_ns;
+	if (seen_until <= now) {
+		seen_count = *(volatile __u64 *)&net->count;
+		if (__sync_val_compare_and_swap(&net->until_ns, seen_until, until) != seen_until)
+			return 0;
+		__sync_fetch_and_add(&net->count, 1 - seen_count);
+		return 1;
+	}
+	if (__sync_fetch_and_add(&net->count, 1) >= cap) {
+		__sync_fetch_and_add(&net->count, -1);
+		return 0;
+	}
+	if (until > seen_until)
+		*(volatile __u64 *)&net->until_ns = until;
+	return 1;
+}
+
+static __always_inline void release_validation(const struct bucket_key *key)
+{
+	struct validated_net *net = bpf_map_lookup_elem(&xdp_syn_validated_nets, key);
+
+	if (net)
+		__sync_fetch_and_add(&net->count, -1);
+}
+
+/* A refusal costs the client nothing it had: its handshake is complete, only not remembered. */
+static __always_inline int net_may_validate(const struct bucket_key *source, __u64 until,
+					    __u64 now)
+{
+	struct bucket_key net_key, site_key;
+
+	validated_net_key(source, &net_key, 64);
+	validated_net_key(source, &site_key, 48);
+	if (!claim_validation(&net_key, SYN_VALIDATED_PER_NET, until, now))
+		return 0;
+	if (!claim_validation(&site_key, SYN_VALIDATED_PER_SITE, until, now)) {
+		release_validation(&net_key);
+		return 0;
+	}
+	return 1;
+}
+
+static __always_inline void mark_validated(const void *l3, int is_v4, const void *data_end,
+					   const struct xdp_synproxy_config *config, __u64 now)
+{
+	struct bucket_key key;
+	__u64 expires = now + config->validated_ttl_secs * NSEC_PER_SEC;
+
+	if (address_key(&key, l3, is_v4, 1, data_end))
+		return;
+	if (is_v4) {
+		bpf_map_update_elem(&xdp_syn_validated_v4, &key, &expires, BPF_ANY);
+		return;
+	}
+	if (!net_may_validate(&key, expires, now))
+		return;
+	bpf_map_update_elem(&xdp_syn_validated, &key, &expires, BPF_ANY);
+}
+
 /*
  * Real clients never send these, and the kernel's SYN queue would take them while the proxy shields
  * it from every other SYN. TC ingress refuses to complete such a handshake anyway.
@@ -1839,12 +2008,17 @@ __noinline int synproxy_syn(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset
 	}
 	p.l4 = data + p.l4_offset;
 	th = p.l4;
-	if ((void *)(th + 1) > data_end || !port_listed(&xdp_synproxy_ports, th->dest))
+	if ((void *)(th + 1) > data_end ||
+	    (!(shape & SYN_BY_RESET) && !port_listed(&xdp_synproxy_ports, th->dest)))
 		return NO_VERDICT;
 	synproxy_count(SYNPROXY_STAT_SYN);
 
 	config = bpf_map_lookup_elem(&xdp_synproxy_config, &zero);
-	if (!config || !config->active || !config->handshake_ready)
+	if (!config || !config->active || (!config->handshake_ready && !(shape & SYN_BY_RESET)))
+		return NO_VERDICT;
+	/* The proxy ends in a socket of this host, which a forwarded connection has none of. */
+	if (!(shape & SYN_BY_RESET) &&
+	    (address_key(&source, p.l3, is_v4, 0, data_end) || !address_is_local(&source)))
 		return NO_VERDICT;
 	if (address_key(&source, p.l3, is_v4, 1, data_end))
 		return NO_VERDICT;
@@ -1877,15 +2051,17 @@ __noinline int synproxy_syn(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset
 
 /* A tag says this server issued the CID, not to whom, so one handshake's CID is metered as a whole. */
 static __always_inline int quic_over_limit(enum bucket_kind bucket, const struct bucket_key *source,
-					   const struct quic_cid_key *cid, __u64 now)
+					   __u64 now)
 {
 	__u32 zero = 0;
 	struct xdp_quic_config *quic = bpf_map_lookup_elem(&xdp_quic_config, &zero);
+	struct stage_scratch *scratch = stage_scratch();
 
 	if (!quic)
 		return 0;
 	if (bucket == BUCKET_QUIC_CID)
-		return over_packet_limit(&xdp_bucket_quic_cid, cid, quic->cid_pps ?: QUIC_CID_PPS,
+		return scratch &&
+		       over_packet_limit(&xdp_bucket_quic_cid, &scratch->cid, quic->cid_pps ?: QUIC_CID_PPS,
 					 quic->cid_burst ?: QUIC_CID_BURST, now);
 	if (bucket == BUCKET_QUIC_INITIAL)
 		return quic->initial_pps &&
@@ -1977,12 +2153,131 @@ static __always_inline int mark_ack(struct xdp_md *ctx, __u32 mark)
 	return NO_VERDICT;
 }
 
+/* Turns a TCP segment into the reset that answers it, and sends it back. */
+__noinline int synproxy_reset(struct xdp_md *ctx, __u32 l3_offset, __u32 is_v4)
+{
+	void *data = (void *)(long)ctx->data, *data_end = (void *)(long)ctx->data_end;
+	__u8 mac[ETH_ALEN];
+	struct ethhdr *eth;
+	struct tcphdr *th;
+	long frame, length;
+	__u32 sum;
+	__be16 port;
+	void *l3;
+
+	if (!ctx)
+		return XDP_DROP;
+	l3_offset &= 31;
+	frame = (long)l3_offset + (is_v4 ? sizeof(struct iphdr) : sizeof(struct ipv6hdr)) + sizeof(*th);
+	if (frame < ETH_ZLEN)
+		frame = ETH_ZLEN;
+	asm volatile("%[length] = %[end]; %[length] -= %[start]"
+		     : [length] "=&r"(length)
+		     : [end] "r"(data_end), [start] "r"(data));
+	if (bpf_xdp_adjust_tail(ctx, (int)(frame - length)))
+		return XDP_DROP;
+	data = (void *)(long)ctx->data;
+	data_end = (void *)(long)ctx->data_end;
+	eth = data;
+	l3 = data + l3_offset;
+	if ((void *)(eth + 1) > data_end)
+		return XDP_DROP;
+	__builtin_memcpy(mac, eth->h_source, ETH_ALEN);
+	__builtin_memcpy(eth->h_source, eth->h_dest, ETH_ALEN);
+	__builtin_memcpy(eth->h_dest, mac, ETH_ALEN);
+
+	sum = bpf_htons(IPPROTO_TCP) + bpf_htons(sizeof(*th));
+	if (is_v4) {
+		struct iphdr *ip = l3;
+		__be32 address;
+
+		th = (void *)(ip + 1);
+		if ((void *)(th + 1) > data_end || ip->ihl != 5)
+			return XDP_DROP;
+		address = ip->saddr;
+		ip->saddr = ip->daddr;
+		ip->daddr = address;
+		ip->tot_len = bpf_htons(sizeof(*ip) + sizeof(*th));
+		ip->ttl = SYNACK_TTL;
+		ip->check = 0;
+		ip->check = csum_fold(csum_words(ip, sizeof(*ip)));
+		sum += csum_words(&ip->saddr, 8);
+	} else {
+		struct ipv6hdr *ip = l3;
+		struct in6_addr address;
+
+		th = (void *)(ip + 1);
+		if ((void *)(th + 1) > data_end)
+			return XDP_DROP;
+		address = ip->saddr;
+		ip->saddr = ip->daddr;
+		ip->daddr = address;
+		ip->payload_len = bpf_htons(sizeof(*th));
+		ip->hop_limit = SYNACK_TTL;
+		sum += csum_words(&ip->saddr, 32);
+	}
+	port = th->source;
+	th->source = th->dest;
+	th->dest = port;
+	th->seq = th->ack_seq;
+	th->ack_seq = 0;
+	((__u8 *)th)[12] = sizeof(*th) / 4 << 4;
+	((__u8 *)th)[13] = 0x04; /* RST */
+	th->window = 0;
+	th->urg_ptr = 0;
+	th->check = 0;
+	th->check = csum_fold(sum + csum_words(th, sizeof(*th)));
+	return XDP_TX;
+}
+
+/*
+ * The ACK of a source proving itself to a forwarded target. Nothing here can finish its handshake
+ * with the server, so it is reset, and its next SYN goes through as a validated one. Any other ACK
+ * may belong to a connection from before the flood and is left alone.
+ */
+__noinline int synproxy_prove(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 is_v4,
+			      __u64 now)
+{
+	void *data = (void *)(long)ctx->data, *data_end = (void *)(long)ctx->data_end;
+	struct xdp_synproxy_config *config;
+	struct synproxy_scratch *scratch;
+	struct bucket_key key;
+	struct tcphdr *th;
+	__u32 zero = 0;
+	void *l3;
+
+	if (!ctx)
+		return NO_VERDICT;
+	config = bpf_map_lookup_elem(&xdp_synproxy_config, &zero);
+	scratch = bpf_map_lookup_elem(&xdp_synproxy_scratch, &zero);
+	if (!config || !scratch || (!config->active && now >= config->ack_until_ns))
+		return NO_VERDICT;
+	l3 = data + (l3_offset & 31);
+	th = data + (l4_offset & 127);
+	if ((void *)(th + 1) > data_end || !th->ack || th->syn || th->rst || th->fin)
+		return NO_VERDICT;
+	if (address_key(&key, l3, is_v4, 1, data_end) || source_validated(&key, now))
+		return NO_VERDICT;
+	__builtin_memset(&scratch->flow, 0, sizeof(scratch->flow));
+	if (flow_addresses(&scratch->flow, l3, is_v4, data_end))
+		return NO_VERDICT;
+	scratch->flow.sport = th->source;
+	scratch->flow.dport = th->dest;
+	scratch->flow.isn = bpf_ntohl(th->seq) - 1;
+	if (!cookie_valid(&scratch->flow, bpf_ntohl(th->ack_seq) - 1, now))
+		return NO_VERDICT;
+	mark_validated(l3, is_v4, data_end, config, now);
+	synproxy_count(SYNPROXY_STAT_COOKIE_OK);
+	count(PRESET_SYNPROXY);
+	return XDP_TX;
+}
+
 /*
  * The ACK that completes a cookie handshake, judged before the kernel builds an skb for it, so that a
  * spoofed ACK flood is dropped here. The verdict reaches TC in the metadata: TC repeats the socket
  * lookup only for a valid cookie, which it needs the listener for, and judges a packet that carries
- * no verdict itself. Like synproxy_syn, it takes no packet pointers, and it returns XDP_DROP or
- * NO_VERDICT alone, so that its caller carries no state past it for the verifier to split on.
+ * no verdict itself. Like synproxy_syn, it takes no packet pointers, and its caller
+ * carries no state past it for the verifier to split on.
  */
 __noinline int synproxy_ack(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 is_v4,
 			    __u64 now)
@@ -2037,6 +2332,11 @@ __noinline int synproxy_ack(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset
 	bpf_sk_release(skc);
 	if (state != BPF_TCP_LISTEN)
 		return mark_ack(ctx, ACK_META_PASS);
+	/* A listener on every address also matches connections this host only forwards. */
+	if (address_key(&key, l3, is_v4, 0, data_end))
+		return NO_VERDICT;
+	if (!address_is_local(&key))
+		return mark_ack(ctx, ACK_META_PASS);
 
 	if (flow_addresses(&flow, l3, is_v4, data_end))
 		return NO_VERDICT;
@@ -2055,6 +2355,7 @@ __noinline int synproxy_ack(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset
 
 #define FW_META_V4 0x100
 #define FW_META_SYN 0x200
+#define FW_META_LATER 0x400 /* a later fragment, or no transport header */
 #define FW_META_KIND_SHIFT 16
 #define DNS_HEADER 12
 #define DNS_MAX_LABELS 64
@@ -2354,7 +2655,7 @@ __noinline int judge_ports(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset,
 
 	kind = (cell >> (proto == IPPROTO_TCP ? FW_PORT_TCP_KIND_SHIFT : FW_PORT_UDP_KIND_SHIFT)) &
 	       0xff;
-	if (kind) {
+	if (kind && kind < PROTO_KINDS) {
 		int slot = judge_protocol(ctx, l3_offset, l4_offset,
 					  (meta & 0xffff) | (kind << FW_META_KIND_SHIFT));
 
@@ -2392,12 +2693,67 @@ refuse:
 	return PRESET_FIREWALL;
 }
 
-/* Everything stateless runs first, so that a dropped packet costs no bucket insert. */
-static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p, void *data_end,
-					    int is_v4, __u64 now)
+/*
+ * Whether judge_ports and synproxy_ack have anything to do. They ask again themselves; asked here,
+ * a packet they would wave through is spared the call, which costs about 10 ns on CPUs that need
+ * return thunks.
+ */
+static __always_inline int ports_judged(void)
 {
 	__u32 zero = 0;
-	struct xdp_limits *limits = bpf_map_lookup_elem(&xdp_limits, &zero);
+	struct xdp_fw_config *config = bpf_map_lookup_elem(&xdp_fw_config, &zero);
+
+	return config && (fw_enforced(config) || config->protocols);
+}
+
+static __always_inline int acks_judged(__u64 now)
+{
+	__u32 zero = 0;
+	struct xdp_synproxy_config *config = bpf_map_lookup_elem(&xdp_synproxy_config, &zero);
+
+	return config && config->handshake_ready && (config->active || now < config->ack_until_ns);
+}
+
+/* Out of the limits, which are the start of the profile: one pointer less for Linux 6.1 to follow. */
+static __always_inline struct xdp_source_guard *guard_of(struct xdp_limits *limits, __u32 profile)
+{
+	__u32 zero = 0;
+
+	if (has_profile(profile))
+		return &((struct xdp_profile *)limits)->guard;
+	return bpf_map_lookup_elem(&xdp_source_guard, &zero);
+}
+
+_Static_assert(offsetof(struct xdp_profile, limits) == 0, "guard_of casts the limits back");
+
+static __always_inline void read_profile(struct parsed *p, __u32 profile)
+{
+	struct xdp_profile *own;
+
+	if (!has_profile(profile))
+		return;
+	own = profile_of(profile);
+	if (!own)
+		return;
+	p->profile = profile;
+	p->profile_flags = own->flags;
+}
+
+/* Gives a source buckets of its own at each target, in bytes that its masked address leaves 0. */
+static __always_inline void bucket_for_profile(struct bucket_key *key, __u32 profile, int is_v4)
+{
+	if (is_v4)
+		key->addr[0] = (__u8)(profile & (PROFILE_SLOTS - 1));
+	else
+		key->addr[15] ^= (__u8)(profile & (PROFILE_SLOTS - 1));
+}
+
+/* Everything stateless runs first, so that a dropped packet costs no bucket insert. */
+static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p, int is_v4,
+					    __u64 now, __u32 profile)
+{
+	__u32 zero = 0;
+	struct xdp_limits *limits = limits_of(profile);
 	struct xdp_source_guard *guard;
 	struct guard_scratch *scratch = NULL;
 	enum bucket_kind bucket = BUCKET_NONE;
@@ -2408,9 +2764,9 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 	if (!limits)
 		return XDP_PASS;
 
-	if (p->chain_anomaly && preset_on(PRESET_L4_ANOMALY))
+	if (p->chain_anomaly && preset_for(p->profile, PRESET_L4_ANOMALY))
 		slot = PRESET_L4_ANOMALY;
-	else if (fragmented && preset_on(PRESET_FRAGMENT) &&
+	else if (fragmented && preset_for(p->profile, PRESET_FRAGMENT) &&
 		 (p->fragment == FRAGMENT_ATOMIC || p->tiny_first_fragment ||
 		  p->overlapping_fragment))
 		slot = PRESET_FRAGMENT;
@@ -2420,20 +2776,23 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 			 p->proto == IPPROTO_UDP ? sizeof(struct udphdr) : 0;
 		if (p->l4_length && p->l4_length < min_l4)
 			slot = STAT_MALFORMED;
-		else if (p->proto == IPPROTO_TCP)
-			slot = judge_tcp(p, data_end, limits, &bucket);
-		else if (p->proto == IPPROTO_UDP)
-			slot = judge_udp(ctx, p, data_end, limits, &bucket);
-		else if ((p->proto == IPPROTO_ICMP && is_v4) ||
-			 (p->proto == IPPROTO_ICMPV6_ && !is_v4)) {
-			if (preset_on(PRESET_ICMP))
-				slot = judge_icmp(p, data_end, limits, is_v4, &bucket);
+		else if (p->proto == IPPROTO_TCP || p->proto == IPPROTO_UDP ||
+			 p->proto == (is_v4 ? IPPROTO_ICMP : IPPROTO_ICMPV6_)) {
+			__u32 judged = judge_headers(ctx, p->l4_offset, p->l4_length,
+						     p->proto | (is_v4 ? JUDGE_V4 : 0), profile);
+
+			slot = judged & 0xff;
+			bucket = (judged >> JUDGED_BUCKET_SHIFT) & 0xff;
+			p->bare_syn = !!(judged & JUDGED_SYN);
 		}
 	}
 
-	if (slot == NOT_DROPPED && !p->trusted && p->fragment != FRAGMENT_LATER)
-		slot = judge_ports(ctx, p->l3_offset, p->l4_offset,
-				   p->proto | (is_v4 ? FW_META_V4 : 0) | (p->bare_syn ? FW_META_SYN : 0));
+	slot = settle(slot, profile);
+	if (slot == NOT_DROPPED && !p->trusted && p->fragment != FRAGMENT_LATER && ports_judged())
+		slot = settle(judge_ports(ctx, p->l3_offset, p->l4_offset,
+					  p->proto | (is_v4 ? FW_META_V4 : 0) |
+						  (p->bare_syn ? FW_META_SYN : 0)),
+			      profile);
 	if (slot != NOT_DROPPED)
 		goto drop;
 	if (source_banned(p, limits, is_v4, now))
@@ -2441,7 +2800,8 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 
 	/* Only a SYN the proxy leaves alone, such as one from a validated source, is metered. */
 	if (p->bare_syn && p->proto == IPPROTO_TCP && p->fragment != FRAGMENT_LATER) {
-		__u32 shape = is_v4 ? SYN_V4 : 0;
+		__u32 shape = (is_v4 ? SYN_V4 : 0) |
+			      ((p->profile_flags & PROFILE_SYN_RESET) >> 1);
 		int verdict;
 
 		if (fragmented || p->l4_offset - p->l3_offset != (is_v4 ? sizeof(struct iphdr) :
@@ -2457,21 +2817,33 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 			return verdict;
 	} else if (p->proto == IPPROTO_TCP && p->fragment == FRAGMENT_NONE &&
 		   (is_v4 || p->l4_offset - p->l3_offset == sizeof(struct ipv6hdr))) {
-		if (synproxy_ack(ctx, p->l3_offset, p->l4_offset, is_v4, now) == XDP_DROP)
-			return XDP_DROP;
+		int verdict;
+
+		if (p->profile_flags & PROFILE_SYN_RESET) {
+			verdict = synproxy_prove(ctx, p->l3_offset, p->l4_offset, is_v4, now);
+			if (verdict == XDP_TX)
+				return synproxy_reset(ctx, p->l3_offset, is_v4);
+		} else {
+			verdict = acks_judged(now) ? synproxy_ack(ctx, p->l3_offset, p->l4_offset,
+								  is_v4, now) :
+						     NO_VERDICT;
+		}
+		if (verdict != NO_VERDICT)
+			return verdict;
 	}
 
-	guard = bpf_map_lookup_elem(&xdp_source_guard, &zero);
+	guard = guard_of(limits, profile);
 	if (guard && guard->ban_after && !p->trusted) {
 		scratch = bpf_map_lookup_elem(&xdp_guard_scratch, &zero);
 		if (scratch)
 			scratch->source = p->source;
 	}
 	mask_source(&p->source, limits, is_v4);
-	if ((limits->rate_bytes || (guard && guard->pps)) && preset_on(PRESET_BYTE_RATE) &&
+	bucket_for_profile(&p->source, profile, is_v4);
+	if ((limits->rate_bytes || (guard && guard->pps)) && preset_for(p->profile, PRESET_BYTE_RATE) &&
 	    over_rate(&p->source, limits, guard, p->length, now)) {
 		slot = PRESET_BYTE_RATE;
-	} else if (fragmented && limits->frag_pps && preset_on(PRESET_FRAGMENT) &&
+	} else if (fragmented && limits->frag_pps && preset_for(p->profile, PRESET_FRAGMENT) &&
 		   over_packet_limit(&xdp_bucket_frag, &p->source, limits->frag_pps,
 				     limits->frag_burst, now)) {
 		slot = PRESET_FRAGMENT;
@@ -2488,11 +2860,13 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 		slot = PRESET_ICMP;
 	} else if ((bucket == BUCKET_QUIC_INITIAL || bucket == BUCKET_QUIC_VN ||
 		    bucket == BUCKET_QUIC_CID) &&
-		   quic_over_limit(bucket, &p->source, &p->cid, now)) {
+		   quic_over_limit(bucket, &p->source, now)) {
 		/* Not escalated: a CID bucket is shared by every source of the connection. */
-		count(PRESET_QUIC_ANOMALY);
-		return XDP_DROP;
+		slot = settle(PRESET_QUIC_ANOMALY, profile);
+		if (slot != NOT_DROPPED)
+			goto drop;
 	}
+	slot = settle(slot, profile);
 
 	if (slot != NOT_DROPPED) {
 		/* Echo requests and fragments need no handshake, so their source proves nothing. */
@@ -2501,6 +2875,18 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 		goto drop;
 	}
 	count(p->trusted ? STAT_WHITELISTED : STAT_PASSED);
+	if (!p->trusted) {
+		struct stage_scratch *stage = stage_scratch();
+
+		if (stage) {
+			stage->l3_offset = p->l3_offset;
+			stage->l4_offset = p->l4_offset;
+			stage->meta = p->proto | (is_v4 ? FW_META_V4 : 0) |
+				      (p->fragment == FRAGMENT_LATER || p->no_transport ?
+					       FW_META_LATER : 0);
+			stage->parsed = 1;
+		}
+	}
 	return XDP_PASS;
 
 drop:
@@ -2509,7 +2895,7 @@ drop:
 }
 
 static __noinline int filter_v4(struct xdp_md *ctx, struct iphdr *ip, void *data_end,
-				__u32 l3_offset)
+				__u32 l3_offset, __u32 profile)
 {
 	struct cidr_key_v4 key = { .prefixlen = 32 };
 	struct parsed p = {};
@@ -2534,9 +2920,10 @@ static __noinline int filter_v4(struct xdp_md *ctx, struct iphdr *ip, void *data
 			      ip->protocol == IPPROTO_UDP ? sizeof(struct udphdr) : 0))
 		goto malformed;
 
+	read_profile(&p, profile);
 	key.addr = ip->saddr;
 	if (!cidr_v4_unlisted(key.addr, now)) {
-		verdict = cidr_verdict(cidr_lookup(&xdp_cidr_v4_active, &key));
+		verdict = cidr_verdict(cidr_lookup(&xdp_cidr_v4_active, &key), &p);
 		if (verdict == TRUSTED)
 			p.trusted = 1;
 		else if (verdict != NO_VERDICT)
@@ -2558,7 +2945,7 @@ static __noinline int filter_v4(struct xdp_md *ctx, struct iphdr *ip, void *data
 		p.tiny_first_fragment = !offset && total && total - header < 16; /* RFC 1858 3.1 */
 		p.overlapping_fragment = offset == 1; /* RFC 1858 3.2 */
 	}
-	return filter_transport(ctx, &p, data_end, 1, now);
+	return filter_transport(ctx, &p, 1, now, profile);
 
 malformed:
 	count(STAT_MALFORMED);
@@ -2572,26 +2959,35 @@ static __always_inline int v6_is_extension(__u8 header)
 	       header == IPPROTO_AH || header == IPPROTO_MH_;
 }
 
-/*
- * Stops a hop-by-hop header from hiding the transport header from every filter. The loop must stay
- * rolled and the offset masked: unrolled, each iteration multiplies the states that re-verify the
- * whole L4 tree, which ran past the verifier's budget on some kernels.
- */
-static __always_inline void walk_v6_chain(struct ipv6hdr *ip, void *data_end, __u64 max_ext,
-					  struct parsed *p)
-{
-	__u8 next = ip->nexthdr;
-	__u32 offset = 0;
+#define CHAIN_PROTO_SHIFT 16
+#define CHAIN_FRAGMENT_SHIFT 24
+#define CHAIN_ANOMALY 0x10000000
+#define CHAIN_NO_TRANSPORT 0x20000000
 
+/*
+ * Stops a hop-by-hop header from hiding the transport header from every filter. Returns where the
+ * chain ends, the protocol there and what was wrong on the way, all in one scalar: inlined, every
+ * number of headers verified the whole filter behind it again.
+ */
+__noinline int walk_v6_chain(struct xdp_md *ctx, __u32 l3_offset, __u32 max_ext)
+{
+	void *data = (void *)(long)ctx->data, *data_end = (void *)(long)ctx->data_end;
+	struct ipv6hdr *ip = data + (l3_offset & 31);
+	__u32 offset = 0, found = 0, fragment = FRAGMENT_NONE;
+	__u8 next;
+
+	if (!ctx || (void *)(ip + 1) > data_end)
+		return CHAIN_ANOMALY | CHAIN_NO_TRANSPORT;
+	next = ip->nexthdr;
 #pragma clang loop unroll(disable)
-	for (int i = 0; i < V6_MAX_EXTHDR; i++) {
+	for (__u32 i = 0; i < V6_MAX_EXTHDR; i++) {
 		__u8 *header = (__u8 *)(ip + 1) + offset;
 		__u32 length;
 
 		if (!v6_is_extension(next))
 			break;
-		if ((max_ext && (__u64)i >= max_ext) || (void *)(header + 8) > data_end) {
-			p->chain_anomaly = 1;
+		if ((max_ext && i >= max_ext) || (void *)(header + 8) > data_end) {
+			found |= CHAIN_ANOMALY;
 			break;
 		}
 
@@ -2600,12 +2996,12 @@ static __always_inline void walk_v6_chain(struct ipv6hdr *ip, void *data_end, __
 			__u16 fragment_offset = field & 0xfff8;
 
 			if (!fragment_offset && !(field & 1))
-				p->fragment = FRAGMENT_ATOMIC;
+				fragment = FRAGMENT_ATOMIC;
 			else
-				p->fragment = fragment_offset ? FRAGMENT_LATER : FRAGMENT_FIRST;
+				fragment = fragment_offset ? FRAGMENT_LATER : FRAGMENT_FIRST;
 			length = 8;
 		} else if (next == IPPROTO_ROUTING_ && header[2] == 0 && header[3] > 0) {
-			p->chain_anomaly = 1; /* RH0 source routing, RFC 5095 */
+			found |= CHAIN_ANOMALY; /* RH0 source routing, RFC 5095 */
 			break;
 		} else if (next == IPPROTO_AH) {
 			length = ((__u32)header[1] + 2) * 4;
@@ -2616,41 +3012,27 @@ static __always_inline void walk_v6_chain(struct ipv6hdr *ip, void *data_end, __
 		next = header[0];
 		offset += length;
 		if (offset >= V6_MAX_CHAIN) {
-			p->chain_anomaly = 1;
+			found |= CHAIN_ANOMALY;
 			offset = V6_MAX_CHAIN - 1;
 			break;
 		}
 		if (next == IPPROTO_NONE_)
 			break;
 	}
-
-	offset &= V6_MAX_CHAIN - 1;
-	if (v6_is_extension(next)) {
-		p->chain_anomaly = 1;
-		p->no_transport = 1;
-	}
-
-	p->l4 = (__u8 *)(ip + 1) + offset;
-	p->l4_offset = p->l3_offset + sizeof(*ip) + offset;
-	p->proto = next;
-	if (ip->payload_len) {
-		__u32 payload = bpf_ntohs(ip->payload_len);
-
-		if (payload > offset)
-			p->l4_length = payload - offset;
-		else
-			p->chain_anomaly = 1;
-	}
+	if (v6_is_extension(next))
+		found |= CHAIN_ANOMALY | CHAIN_NO_TRANSPORT;
+	return found | (fragment << CHAIN_FRAGMENT_SHIFT) | ((__u32)next << CHAIN_PROTO_SHIFT) |
+	       (offset & (V6_MAX_CHAIN - 1));
 }
 
 static __noinline int filter_v6(struct xdp_md *ctx, struct ipv6hdr *ip, void *data_end,
-				__u32 l3_offset)
+				__u32 l3_offset, __u32 profile)
 {
 	struct cidr_key_v6 key = { .prefixlen = 128 };
 	struct parsed p = {};
-	__u32 zero = 0;
 	struct xdp_limits *limits;
 	__u64 now = bpf_ktime_get_coarse_ns();
+	__u32 chain, offset;
 	int verdict;
 
 	if ((void *)(ip + 1) > data_end || ip->version != 6) {
@@ -2658,16 +3040,17 @@ static __noinline int filter_v6(struct xdp_md *ctx, struct ipv6hdr *ip, void *da
 		return XDP_DROP;
 	}
 
+	read_profile(&p, profile);
 	__builtin_memcpy(key.addr, &ip->saddr, sizeof(key.addr));
 	if (!cidr_v6_unlisted(key.addr, now)) {
-		verdict = cidr_verdict(cidr_lookup(&xdp_cidr_v6_active, &key));
+		verdict = cidr_verdict(cidr_lookup(&xdp_cidr_v6_active, &key), &p);
 		if (verdict == TRUSTED)
 			p.trusted = 1;
 		else if (verdict != NO_VERDICT)
 			return verdict;
 	}
 
-	limits = bpf_map_lookup_elem(&xdp_limits, &zero);
+	limits = limits_of(profile);
 	if (!limits)
 		return XDP_PASS;
 
@@ -2675,8 +3058,24 @@ static __noinline int filter_v6(struct xdp_md *ctx, struct ipv6hdr *ip, void *da
 	p.l3_offset = l3_offset;
 	__builtin_memcpy(p.source.addr, key.addr, sizeof(key.addr));
 	p.length = (__u32)bpf_ntohs(ip->payload_len) + sizeof(*ip);
-	walk_v6_chain(ip, data_end, limits->v6_max_ext, &p);
-	return filter_transport(ctx, &p, data_end, 0, now);
+	chain = walk_v6_chain(ctx, l3_offset,
+			      limits->v6_max_ext > V6_MAX_EXTHDR ? 0 : (__u32)limits->v6_max_ext);
+	offset = chain & (V6_MAX_CHAIN - 1);
+	p.l4 = (__u8 *)(ip + 1) + offset;
+	p.l4_offset = l3_offset + sizeof(*ip) + offset;
+	p.proto = (chain >> CHAIN_PROTO_SHIFT) & 0xff;
+	p.fragment = (chain >> CHAIN_FRAGMENT_SHIFT) & 3;
+	p.chain_anomaly = !!(chain & CHAIN_ANOMALY);
+	p.no_transport = !!(chain & CHAIN_NO_TRANSPORT);
+	if (ip->payload_len) {
+		__u32 payload = bpf_ntohs(ip->payload_len);
+
+		if (payload > offset)
+			p.l4_length = payload - offset;
+		else
+			p.chain_anomaly = 1;
+	}
+	return filter_transport(ctx, &p, 0, now, profile);
 }
 
 /* Only the first header of each layer: enough to pick packets for a capture. */
@@ -2778,7 +3177,7 @@ __noinline int capture_packet(struct xdp_md *ctx, int verdict)
 	return 1;
 }
 
-static __always_inline int filter_frame(struct xdp_md *ctx)
+static __always_inline int filter_frame(struct xdp_md *ctx, __u32 profile)
 {
 	void *data = (void *)(long)ctx->data;
 	void *data_end = (void *)(long)ctx->data_end;
@@ -2818,25 +3217,13 @@ static __always_inline int filter_frame(struct xdp_md *ctx)
 		count(STAT_MALFORMED);
 		return XDP_DROP;
 	case bpf_htons(ETH_P_IP):
-		return filter_v4(ctx, next, data_end, l3_offset);
+		return filter_v4(ctx, next, data_end, l3_offset, profile);
 	case bpf_htons(ETH_P_IPV6):
-		return filter_v6(ctx, next, data_end, l3_offset);
+		return filter_v6(ctx, next, data_end, l3_offset, profile);
 	default:
 		count(STAT_NON_IP);
 		return XDP_PASS;
 	}
-}
-
-SEC("xdp")
-int xdp_filter(struct xdp_md *ctx)
-{
-	int verdict = filter_frame(ctx);
-	__u32 zero = 0;
-	struct xdp_capture_config *capture = bpf_map_lookup_elem(&xdp_capture_config, &zero);
-
-	if (capture && capture->enabled)
-		capture_packet(ctx, verdict);
-	return verdict;
 }
 
 struct tc_tcp {
@@ -2897,86 +3284,7 @@ static __always_inline int tc_parse_tcp(struct __sk_buff *skb, struct tc_tcp *ou
 	return (void *)(out->th + 1) <= data_end && out->th->doff >= 5;
 }
 
-static __always_inline void validated_net_key(const struct bucket_key *source,
-					      struct bucket_key *key, __u8 prefix)
-{
-	*key = *source;
-	mask_address(key->addr, prefix);
-	key->addr[15] = prefix;
-}
-
-/*
- * Takes one of the `cap` slots of a network, or refuses. The add claims the slot, so CPUs racing
- * for the last one cannot both win. A window runs until the last validation it counted expires, so
- * at most `cap` are ever live; an expired one is restarted by whichever CPU wins its until_ns.
- */
-static __always_inline int claim_validation(const struct bucket_key *key, __u64 cap, __u64 until,
-					    __u64 now)
-{
-	struct validated_net fresh = { .count = 1, .until_ns = until };
-	struct validated_net *net = bpf_map_lookup_elem(&xdp_syn_validated_nets, key);
-	__u64 seen_until, seen_count;
-
-	if (!net)
-		return !bpf_map_update_elem(&xdp_syn_validated_nets, key, &fresh, BPF_NOEXIST);
-	seen_until = *(volatile __u64 *)&net->until_ns;
-	if (seen_until <= now) {
-		seen_count = *(volatile __u64 *)&net->count;
-		if (__sync_val_compare_and_swap(&net->until_ns, seen_until, until) != seen_until)
-			return 0;
-		__sync_fetch_and_add(&net->count, 1 - seen_count);
-		return 1;
-	}
-	if (__sync_fetch_and_add(&net->count, 1) >= cap) {
-		__sync_fetch_and_add(&net->count, -1);
-		return 0;
-	}
-	if (until > seen_until)
-		*(volatile __u64 *)&net->until_ns = until;
-	return 1;
-}
-
-static __always_inline void release_validation(const struct bucket_key *key)
-{
-	struct validated_net *net = bpf_map_lookup_elem(&xdp_syn_validated_nets, key);
-
-	if (net)
-		__sync_fetch_and_add(&net->count, -1);
-}
-
-/* A refusal costs the client nothing it had: its handshake is complete, only not remembered. */
-static __always_inline int net_may_validate(const struct bucket_key *source, __u64 until,
-					    __u64 now)
-{
-	struct bucket_key net_key, site_key;
-
-	validated_net_key(source, &net_key, 64);
-	validated_net_key(source, &site_key, 48);
-	if (!claim_validation(&net_key, SYN_VALIDATED_PER_NET, until, now))
-		return 0;
-	if (!claim_validation(&site_key, SYN_VALIDATED_PER_SITE, until, now)) {
-		release_validation(&net_key);
-		return 0;
-	}
-	return 1;
-}
-
-static __always_inline void mark_validated(const void *l3, int is_v4, const void *data_end,
-					   const struct xdp_synproxy_config *config, __u64 now)
-{
-	struct bucket_key key;
-	__u64 expires = now + config->validated_ttl_secs * NSEC_PER_SEC;
-
-	if (address_key(&key, l3, is_v4, 1, data_end))
-		return;
-	if (is_v4) {
-		bpf_map_update_elem(&xdp_syn_validated_v4, &key, &expires, BPF_ANY);
-		return;
-	}
-	if (!net_may_validate(&key, expires, now))
-		return;
-	bpf_map_update_elem(&xdp_syn_validated, &key, &expires, BPF_ANY);
-}
+#include "stages.bpf.h"
 
 static __always_inline struct bpf_sock *lookup_tcp(struct __sk_buff *skb, const struct tc_tcp *t)
 {
@@ -3067,7 +3375,9 @@ int tc_synproxy_ingress(struct __sk_buff *skb)
 	if (!skc)
 		return TC_ACT_OK;
 	now = bpf_ktime_get_coarse_ns();
-	if (skc->state != BPF_TCP_LISTEN) {
+	if (skc->state != BPF_TCP_LISTEN ||
+	    address_key(&key, t.l3, t.is_v4, 0, (void *)(long)skb->data_end) ||
+	    !address_is_local(&key)) {
 		bpf_sk_release(skc);
 		return TC_ACT_OK;
 	}
@@ -3189,6 +3499,7 @@ SEC("tc")
 int tc_synproxy_egress(struct __sk_buff *skb)
 {
 	fw_record(skb);
+	tcp_record(skb);
 	struct xdp_synproxy_config *config;
 	struct bucket_key key;
 	struct tc_tcp t;

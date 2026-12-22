@@ -403,7 +403,7 @@ impl DefaultL7Handler {
     /// Also returns what decided the request, for telemetry, and where the response came from.
     async fn route(
         &self,
-        req: Request<ReqBody>,
+        mut req: Request<ReqBody>,
         ctx: RequestContext,
         edge: Option<&Arc<EdgeRequest>>,
         mut detail: Detail<'_>,
@@ -450,6 +450,13 @@ impl DefaultL7Handler {
                 return (response, Some(verifying), Source::Challenge);
             }
             _ => {}
+        }
+
+        if let Some(domain) = ctx.domain()
+            && let Err(refused) = crate::access::check(&mut req, &ctx, domain).await
+        {
+            let (response, decision) = *refused;
+            return (response, Some(decision), Source::Challenge);
         }
 
         if let Some((domain, runtime)) = ctx.domain().zip(ctx.domain_runtime())
@@ -518,6 +525,23 @@ impl DefaultL7Handler {
             edge.attach(&mut req);
         }
 
+        let (mut req, login) = match self
+            .waf
+            .check_login(req, &ctx, enforcement.decision.as_ref())
+            .await
+        {
+            Ok(checked) => checked,
+            Err(refused) => {
+                let (response, decision) = *refused;
+                let source = if matches!(decision.verdict, WafVerdict::Challenge(_)) {
+                    Source::Challenge
+                } else {
+                    Source::Error
+                };
+                return (response, Some(decision), source);
+            }
+        };
+
         let foreign = crate::waf::chosen_by_another_page(req.headers());
         let proxied = ctx
             .domain()
@@ -531,6 +555,9 @@ impl DefaultL7Handler {
         } else {
             execute_optimized_request(req, &ctx, &self.proxy, &self.static_host, &self.cache).await
         };
+        if let Some(login) = login {
+            login.settle(&response, is_rejection(&response));
+        }
         if let Some(refresh) = enforcement.refresh {
             response.headers_mut().append(SET_COOKIE, refresh);
         }
@@ -1017,6 +1044,7 @@ mod tests {
         let mut cfg = (**engine.load()).clone();
         for (name, http3) in [("h3.example.com", true), ("noh3.example.com", false)] {
             cfg.domains.push(DomainConfig {
+                access: Default::default(),
                 domain: name.to_string(),
                 mode: DomainMode::proxy("http://127.0.0.1:9000".to_string()),
                 protocols: ProtocolConfig {
@@ -1165,6 +1193,7 @@ mod tests {
         let engine = ConfigEngine::load_or_init_local(tmp.path().join("config.json")).expect("cfg");
         let mut cfg = (**engine.load()).clone();
         cfg.domains.push(DomainConfig {
+            access: Default::default(),
             domain: "ws.example.com".to_string(),
             mode: DomainMode::proxy("http://127.0.0.1:9000".to_string()),
             protocols: ProtocolConfig::default(),
@@ -1255,6 +1284,7 @@ mod tests {
 
         let mut cfg = (**engine.load()).clone();
         cfg.domains.push(DomainConfig {
+            access: Default::default(),
             domain: "h3.example.com".to_string(),
             mode: DomainMode::proxy("http://127.0.0.1:9000".to_string()),
             protocols: ProtocolConfig {
@@ -1277,6 +1307,7 @@ mod tests {
             waiting_room: Default::default(),
         });
         cfg.domains.push(DomainConfig {
+            access: Default::default(),
             domain: "noh3.example.com".to_string(),
             mode: DomainMode::proxy("http://127.0.0.1:9000".to_string()),
             protocols: ProtocolConfig {

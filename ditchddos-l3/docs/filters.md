@@ -14,6 +14,11 @@ Back to the [ditchddos-l3 README](../README.md).
    and [Protocol filters](firewall.md#protocol-filters)).
 5. Banned addresses and, for IPv6, banned prefixes.
 6. The SYN proxy on protected ports, then per-source buckets for SYNs, ICMP, fragments and bytes.
+7. Where they are in use: a target's source lists, the TCP state filter, the
+   [service filters](services.md) and packet signatures.
+
+Traffic to a [protected target](services.md#protected-targets) goes through the same steps with the
+target's limits and presets in place of the host's.
 
 ## Filters
 
@@ -60,6 +65,9 @@ a bucket that another CPU created in the meantime, so neither hands out a second
 | `fragment`     | RFC 1858 tiny and overlapping fragments, and fragments over `frag_pps`     |
 | `l4_anomaly`   | Impossible TCP flags, malformed headers, abusive IPv6 extension chains     |
 | `byte_rate`    | Bytes over `rate_bytes` from one source                                    |
+| `target`       | Sources a target's own lists refuse ([services.md](services.md#protected-targets)) |
+| `tcp_state`    | TCP segments of no known connection ([services.md](services.md#tcp-state)) |
+| `signature`    | Packets that match a flood's signature ([services.md](services.md#packet-signatures)) |
 
 A flood of echo requests from random sources fills no per-source bucket, and the kernel answers
 each one, which doubles the load on the uplink. `icmp_echo_total_pps` holds the echo requests of

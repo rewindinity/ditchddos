@@ -1275,6 +1275,7 @@ mod tests {
         };
         let mut config = DitchConfig::default();
         config.domains.push(DomainConfig {
+            access: Default::default(),
             domain: "app.example.com".to_string(),
             mode: DomainMode::proxy("http://127.0.0.1:9".to_string()),
             protocols: ProtocolConfig::default(),

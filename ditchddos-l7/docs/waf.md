@@ -110,6 +110,19 @@ send the header it likes. A page served with `Referrer-Policy: no-referrer` send
 same-site GET requests, and such requests are refused too. Narrow the rule with
 `uri_path starts_with "/api"`, or answer with `challenge` while you try it.
 
+### Observing a rule
+
+A rule with `observe` counts the requests it would have blocked or challenged and leaves them to the
+next rule. The count is shown under the rule and in `ditchddos_waf_observed_requests_total`.
+
+### Fingerprints
+
+`ja4` is the TLS fingerprint. `http2_fingerprint` is made of what a client sends first on an HTTP/2
+connection, in the published Akamai format `settings|window_update|priority|pseudo_headers`, such as
+`1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`. The connections page of a domain lists both for
+real clients. Fingerprints change with browser versions, so match those of a tool you want to stop,
+not the ones of browsers you expect.
+
 ### Copying rules as text
 
 The panel writes each rule in a text form that is the same in every language, shown under the rule

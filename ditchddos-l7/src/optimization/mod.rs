@@ -73,7 +73,10 @@ pub(crate) async fn execute_optimized_request(
         Some(path) => {
             let rule = ctx
                 .cache_rules()
-                .filter(|_| global_max_bytes > 0)
+                // What signed-in people see is not for the next visitor.
+                .filter(|_| {
+                    global_max_bytes > 0 && domain_cfg.access.mode == crate::config::AccessMode::Off
+                })
                 .and_then(|rules| {
                     match_cache_rule(rules, &method, &path, raw_query, host, req.headers())
                 })

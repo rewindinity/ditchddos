@@ -58,7 +58,15 @@ function connectionsTable(rows) {
             row.other_domains?.length ? el("span.hint", t("Also carries {domains}", { domains: row.other_domains.join(", ") })) : null,
           ),
       },
-      { title: "JA4", mono: true, cell: (row) => row.ja4 ?? "" },
+      {
+        title: t("Fingerprints"),
+        mono: true,
+        cell: (row) => el(
+          "div.domain-cell",
+          el("span", { title: "JA4" }, row.ja4 ?? ""),
+          row.http2_fingerprint ? el("span.hint", { title: "HTTP/2" }, row.http2_fingerprint) : null,
+        ),
+      },
       { title: "", cell: (row) => banButton(row.client) },
     ],
     rows,

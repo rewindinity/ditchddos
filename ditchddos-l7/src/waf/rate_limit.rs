@@ -1,12 +1,13 @@
 use super::path::PathMatcher;
 use super::policy::WafConfigError;
 use super::{BanPreset, RuleId, WafDecision, WafRequest, WafRule, WafVerdict};
-use crate::config::{DomainConfig, RuleAction, WafAction};
+use crate::config::{DomainConfig, RateLimitKey, RuleAction, WafAction};
 use crate::metrics::ClientTable;
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use http::StatusCode;
 use std::collections::HashMap;
+use std::hash::BuildHasher as _;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -17,6 +18,8 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const FULL_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_CLIENT_COUNTERS: usize = 1 << 19;
 const MAX_NETWORK_COUNTERS: usize = 1 << 17;
+/// Apart from the clients' table, since a client can make up any number of cookies or headers.
+const MAX_KEY_COUNTERS: usize = 1 << 17;
 
 /// One host usually controls a whole IPv6 prefix, so counting single addresses would let it rotate
 /// past the limit and fill the table.
@@ -105,6 +108,17 @@ struct ThresholdConfig {
 }
 
 impl RateThresholds {
+    /// For a key that many clients may share: over the hard limit requests are refused, and no
+    /// address is banned for what others did.
+    fn without_bans(mut self) -> Self {
+        for verdict in [&mut self.soft_verdict, &mut self.hard_verdict] {
+            if let WafVerdict::FullDrop { status, .. } = *verdict {
+                *verdict = WafVerdict::Drop { status };
+            }
+        }
+        self
+    }
+
     /// A limit of `0` is off rather than "block everything", and a `0` window has no rate to measure.
     fn compile(scope: String, rule_id: &str, config: &ThresholdConfig) -> Option<Self> {
         if config.window_secs == 0 || (config.soft_limit == 0 && config.hard_limit == 0) {
@@ -173,6 +187,7 @@ impl RateThresholds {
 
 struct PathRateRule {
     matcher: PathMatcher,
+    key: RateLimitKey,
     limits: RateThresholds,
 }
 
@@ -207,7 +222,12 @@ impl RateLimitPolicy {
             };
 
             let limits = RateThresholds::compile(
-                format!("{name}#{}", rule.id),
+                if rule.key.is_client_ip() {
+                    format!("{name}#{}", rule.id)
+                } else {
+                    // Another key starts its own counters.
+                    format!("{name}#{}#{}", rule.id, String::from(rule.key.clone()))
+                },
                 &format!("rate-limit:{}", rule.id),
                 &ThresholdConfig {
                     window_secs: rule.window_secs,
@@ -218,7 +238,15 @@ impl RateLimitPolicy {
                 },
             );
             if let Some(limits) = limits {
-                path_rules.push(PathRateRule { matcher, limits });
+                path_rules.push(PathRateRule {
+                    matcher,
+                    limits: if rule.key.is_client_ip() {
+                        limits
+                    } else {
+                        limits.without_bans()
+                    },
+                    key: rule.key.clone(),
+                });
             }
         }
 
@@ -244,7 +272,7 @@ impl RateLimitPolicy {
 ///
 /// A full table leaves new clients out rather than evicting, so a flood of fresh addresses cannot
 /// reset the counters of clients already being limited.
-struct Limiter {
+pub(super) struct Limiter {
     counters: DashMap<RateKey, WindowCounter, foldhash::fast::RandomState>,
     len: AtomicUsize,
     capacity: usize,
@@ -254,7 +282,7 @@ struct Limiter {
 }
 
 impl Limiter {
-    fn new(capacity: usize, table: ClientTable) -> Arc<Self> {
+    pub(super) fn new(capacity: usize, table: ClientTable) -> Arc<Self> {
         Arc::new(Self {
             counters: DashMap::with_hasher(foldhash::fast::RandomState::default()),
             len: AtomicUsize::new(0),
@@ -267,23 +295,37 @@ impl Limiter {
 
     /// The client's estimate for the window, or `None` when the table had no room for it.
     fn record(&self, limits: &RateThresholds, client: IpAddr, now: Instant) -> Option<u64> {
-        let key = RateKey {
-            scope: limits.scope,
-            client,
-        };
+        self.record_in(limits.scope, limits.window, client, now)
+    }
+
+    pub(super) fn record_in(
+        &self,
+        scope: u32,
+        window: Duration,
+        client: IpAddr,
+        now: Instant,
+    ) -> Option<u64> {
+        let key = RateKey { scope, client };
         match self.counters.entry(key) {
-            Entry::Occupied(mut entry) => Some(entry.get_mut().record(now, limits.window)),
+            Entry::Occupied(mut entry) => Some(entry.get_mut().record(now, window)),
             Entry::Vacant(entry) => {
                 if self.len.load(Ordering::Relaxed) >= self.capacity {
                     crate::metrics::metrics().client_table_full(self.table);
                     return None;
                 }
                 self.len.fetch_add(1, Ordering::Relaxed);
-                Some(
-                    entry
-                        .insert(WindowCounter::new(now))
-                        .record(now, limits.window),
-                )
+                Some(entry.insert(WindowCounter::new(now)).record(now, window))
+            }
+        }
+    }
+
+    /// Takes one recorded request back.
+    pub(super) fn refund(&self, scope: u32, client: IpAddr) {
+        if let Some(mut counter) = self.counters.get_mut(&RateKey { scope, client }) {
+            if counter.current > 0 {
+                counter.current -= 1;
+            } else {
+                counter.previous = counter.previous.saturating_sub(1);
             }
         }
     }
@@ -299,7 +341,7 @@ impl Limiter {
     }
 
     /// Sweeps off the request path, because `retain` walks every shard of a possibly huge table.
-    fn sweep_if_due(self: &Arc<Self>, now: Instant) {
+    pub(super) fn sweep_if_due(self: &Arc<Self>, now: Instant) {
         let elapsed_ms = now.saturating_duration_since(self.started).as_millis();
         let elapsed_ms = u64::try_from(elapsed_ms).unwrap_or(u64::MAX);
         let last = self.last_sweep_ms.load(Ordering::Relaxed);
@@ -323,11 +365,44 @@ impl Limiter {
     }
 }
 
+/// What a request counts under, packed into an address so that the counters keep one shape.
+/// `None` when the request has nothing to count by: the limits by address still hold for it.
+fn key_of(key: &RateLimitKey, request: &WafRequest<'_>) -> Option<IpAddr> {
+    let headers = request.req.headers();
+    let connection = request.ctx.connection();
+    Some(match key {
+        RateLimitKey::ClientIp => rate_bucket(request.client_ip),
+        RateLimitKey::Network => match request.client_ip.to_canonical() {
+            IpAddr::V4(ip) => IpAddr::V4((u32::from(ip) & 0xffff_ff00).into()),
+            IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) & (u128::MAX << 80)).into()),
+        },
+        RateLimitKey::Asn => hashed(request.ip_sets.as_ref()?.asn()?.as_bytes()),
+        RateLimitKey::Ja4 => hashed(connection.ja4()?.as_str().as_bytes()),
+        RateLimitKey::Http2Fingerprint => hashed(connection.http2_fingerprint()?.as_bytes()),
+        RateLimitKey::Cookie(name) => super::cookies(headers)
+            .find(|(cookie, _)| cookie == name)
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(_, value)| hashed(value.as_bytes()))?,
+        RateLimitKey::Header(name) => headers
+            .get(name)
+            .filter(|value| !value.is_empty())
+            .map(|value| hashed(value.as_bytes()))?,
+    })
+}
+
+/// Seeded at random, so nobody can make two values share a counter.
+pub(super) fn hashed(value: &[u8]) -> IpAddr {
+    static SEEDS: LazyLock<[std::hash::RandomState; 2]> = LazyLock::new(Default::default);
+    let [high, low] = [0, 1].map(|half| u128::from(SEEDS[half].hash_one(value)));
+    IpAddr::V6((high << 64 | low).into())
+}
+
 /// Counts each client, and each IPv6 network wider than a client under `network_factor` times the
 /// limits, so that rotating through the client prefixes of one allocation still converges.
 pub struct RateLimitFilter {
     clients: Arc<Limiter>,
     networks: Arc<Limiter>,
+    keys: Arc<Limiter>,
 }
 
 impl RateLimitFilter {
@@ -336,6 +411,7 @@ impl RateLimitFilter {
         Self {
             clients: Limiter::new(MAX_CLIENT_COUNTERS, ClientTable::RateLimit),
             networks: Limiter::new(MAX_NETWORK_COUNTERS, ClientTable::RateLimitNetwork),
+            keys: Limiter::new(MAX_KEY_COUNTERS, ClientTable::RateLimitKeys),
         }
     }
 
@@ -374,20 +450,39 @@ impl WafRule for RateLimitFilter {
         let network = crate::net::network_bucket(request.client_ip);
         self.clients.sweep_if_due(now);
         self.networks.sweep_if_due(now);
+        self.keys.sweep_if_due(now);
 
         let domain = policy
             .domain
             .as_ref()
             .and_then(|limits| self.check(limits, client, network, now));
-        let path = policy
+        // The first rule of a path decides for each key, so a limit by cookie adds to the one by
+        // address instead of replacing it.
+        let mut seen: Vec<&RateLimitKey> = Vec::new();
+        let paths: Vec<WafDecision> = policy
             .path_rules
             .iter()
-            .find(|rule| rule.matcher.matches(&request.path.normalized))
-            .and_then(|rule| self.check(&rule.limits, client, network, now));
+            .filter(|rule| rule.matcher.matches(&request.path.normalized))
+            .filter(|rule| {
+                let first = !seen.contains(&&rule.key);
+                if first {
+                    seen.push(&rule.key);
+                }
+                first
+            })
+            .filter_map(|rule| {
+                if rule.key.is_client_ip() {
+                    return self.check(&rule.limits, client, network, now);
+                }
+                let key = key_of(&rule.key, request)?;
+                rule.limits
+                    .decide(self.keys.record(&rule.limits, key, now)?)
+            })
+            .collect();
 
         domain
             .into_iter()
-            .chain(path)
+            .chain(paths)
             .max_by_key(|decision| decision.verdict.severity())
     }
 

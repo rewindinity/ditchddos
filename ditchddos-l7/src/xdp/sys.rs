@@ -15,6 +15,7 @@ const BPF_PROG_TEST_RUN: libc::c_int = 10;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
 const BPF_MAP_LOOKUP_BATCH: libc::c_int = 24;
 
+pub(super) const BPF_MAP_TYPE_HASH: u32 = 1;
 pub(super) const BPF_MAP_TYPE_ARRAY: u32 = 2;
 pub(super) const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 pub(super) const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
@@ -636,6 +637,43 @@ pub(super) fn addressed_interfaces() -> Vec<String> {
         libc::freeifaddrs(list);
     }
     names
+}
+
+/// Every address of this host's interfaces, loopback included.
+pub(super) fn interface_addresses() -> Vec<std::net::IpAddr> {
+    let mut addresses = Vec::new();
+    // SAFETY: as in `addressed_interfaces`; an address of a family is read as that family's
+    // `sockaddr`, which is what the kernel stored.
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&raw mut list) != 0 {
+            return addresses;
+        }
+        let mut cursor = list;
+        while !cursor.is_null() {
+            let entry = &*cursor;
+            if !entry.ifa_addr.is_null() {
+                match i32::from((*entry.ifa_addr).sa_family) {
+                    libc::AF_INET => {
+                        let address: libc::sockaddr_in =
+                            std::ptr::read_unaligned(entry.ifa_addr.cast());
+                        addresses.push(std::net::IpAddr::from(
+                            address.sin_addr.s_addr.to_ne_bytes(),
+                        ));
+                    }
+                    libc::AF_INET6 => {
+                        let address: libc::sockaddr_in6 =
+                            std::ptr::read_unaligned(entry.ifa_addr.cast());
+                        addresses.push(std::net::IpAddr::from(address.sin6_addr.s6_addr));
+                    }
+                    _ => {}
+                }
+            }
+            cursor = entry.ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    addresses
 }
 
 /// The index stands in for an interface that went away since it was attached.

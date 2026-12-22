@@ -42,6 +42,7 @@ const BROWSER: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 
 
 fn static_domain(name: &str, root: &Path) -> DomainConfig {
     DomainConfig {
+        access: Default::default(),
         domain: name.to_string(),
         mode: DomainMode::Static {
             root_dir: root.to_path_buf(),

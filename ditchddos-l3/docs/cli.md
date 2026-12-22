@@ -64,7 +64,7 @@ other commands only open the map pins, which root and members of the pin group c
 | `status` | Attach mode per interface, presets, limits, counters, the CIDR hint. |
 | `limit [NAME VALUE]…` | Shows or sets the limits below. |
 | `amp add\|del PORT` | Edits the reflector port list used by `anti_amp`. |
-| `preset NAME on\|off` | Switches a preset. |
+| `preset NAME on\|off\|observe` | Switches a preset; `observe` counts what it would drop and lets it pass. |
 | `ban IP [SECONDS] [ditchddos\|ratelimit\|manual]` | Bans an address; no or `0` seconds is permanent. |
 | `unban IP`, `bans`, `flush ditchddos\|ratelimit\|manual` | Removes one ban, lists bans, removes the bans of one kind. |
 | `cidr add pass\|trust\|geoblock\|malicious\|asn\|manual PREFIX [SET_ID]` | Adds one prefix. |
@@ -74,6 +74,10 @@ other commands only open the map pins, which root and members of the pin group c
 | `quic on\|off\|status`, `ports PORT…`, `initial PPS [BURST]`, `unknown PPS [BURST]`, `cid PPS [BURST]` | See [QUIC validation](synproxy-quic.md#quic-validation). |
 | `capture -w FILE\|- [-s SECONDS] [-d drop\|pass\|both] [-P preset] [-p port] [-r proto] [-n one_in] [-m max_pps]` | Writes a pcap of the first 128 bytes of chosen packets from the `xdp_capture` ring, 10 s of dropped packets at most 2000 a second by default. One reader at a time: not while L7 captures. |
 | `firewall status\|list\|confirm`, `mode MODE`, `ssh PORT [-f]`, `icmp allow\|limit\|deny`, `allow\|deny\|del PROTO PORTS [SOURCE]`, `admin add\|del PREFIX` | See [Host firewall](firewall.md#host-firewall). |
+| `target list`, `target add PROFILE PREFIX [tcp\|udp\|tcp_udp [PORT[-PORT]]]`, `target del PREFIX`, `target profile PROFILE [SETTING VALUE]…`, `target allow\|deny\|unlist PROFILE PREFIX` | See [Protected targets](services.md#protected-targets). |
+| `service list`, `service port add NAME PORT[-PORT]`, `service port del tcp\|udp PORT[-PORT]`, `service NAME rate\|packets\|total PER_SECOND [BURST]` | See [Service filters](services.md#service-filters). |
+| `tcpstate on\|off\|observe\|status`, `tcpstate budget PPS [BURST]` | See [TCP state](services.md#tcp-state). |
+| `signature list\|clear` | See [Packet signatures](services.md#packet-signatures). |
 
 Limits for `limit`, with their defaults:
 

@@ -1,5 +1,6 @@
 //! DitchDDoS L7 WAF, Reverse Proxy, XDP Integration, and Control Plane.
 
+pub mod access;
 pub mod agents;
 pub mod apiguard;
 pub mod bans;
@@ -29,6 +30,7 @@ pub mod server;
 pub mod setup;
 pub mod simulation;
 pub mod static_host;
+pub mod streams;
 pub(crate) mod striped;
 pub mod supervise;
 pub mod telemetry;
@@ -357,6 +359,13 @@ async fn start_ban_backend(
                 .with_under_attack(under_attack.clone())
                 .start();
             xdp::FirewallController::new(Arc::clone(&maps), config_engine.clone(), mode).start();
+            xdp::StageController::new(
+                Arc::clone(&maps),
+                config_engine.clone(),
+                ip_sets.clone(),
+                under_attack.clone(),
+            )
+            .start();
             xdp::spawn_offload(Arc::clone(&maps), config_engine.clone(), ip_sets.clone());
             BanBackend::Xdp(maps)
         }

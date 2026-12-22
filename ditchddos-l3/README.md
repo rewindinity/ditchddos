@@ -141,6 +141,7 @@ See [SYN proxy and QUIC validation](docs/synproxy-quic.md).
 | [The ditchddos-xdp command](docs/cli.md)               | Every command and limit, `trust` and `pass`, attach mode                 |
 | [Filters and presets](docs/filters.md)                 | Packet order, CIDR tries, per-source buckets, every preset, ICMP         |
 | [Host firewall and protocol filters](docs/firewall.md) | Modes, lock-out guard, replies to the host's own connections, services   |
+| [Targets, services, TCP state, signatures](docs/services.md) | Servers behind this host, observe mode, game and voice filters with their sources |
 | [SYN proxy and QUIC validation](docs/synproxy-quic.md) | Cookies, validated sources, the SYN-ACK budget, QUIC connection IDs      |
 | [Shared maps and memory](docs/maps.md)                 | The pinned maps, their memory use, the L7 sync, counters                 |
 | [Tests](docs/testing.md)                               | Packet checks, the KVM harness, distribution kernels, upgrade checks     |

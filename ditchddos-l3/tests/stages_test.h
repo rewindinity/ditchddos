@@ -1,0 +1,860 @@
+/* Tests of protected targets, observe mode, services, TCP state and signatures. */
+
+static int stage_map, targets_map, profiles_map, target_lists_map, target_stats_map, observed_map;
+static int local_addrs_map, tcp_flows_map, tcp_half_map, service_config_map, service_stats_map;
+static int signatures_map, signature_stats_map, samples_ring, service_pending_map, programs_map;
+static int unknown_budget_map;
+static struct xdp_stage_config stage;
+static struct xdp_profile profile_one;
+
+#define HOST_ADDRESS "198.51.100.1"
+#define GAME_PORT 27016
+
+static void put_zero(int fd, const void *value)
+{
+	__u32 zero = 0;
+
+	if (bpf_map_update_elem(fd, &zero, value, BPF_ANY))
+		abort();
+}
+
+static __u64 per_cpu_total(int fd, __u32 slot)
+{
+	int cpus = libbpf_num_possible_cpus();
+	__u64 values[cpus > 0 ? cpus : 1], total = 0;
+
+	if (bpf_map_lookup_elem(fd, &slot, values))
+		abort();
+	for (int i = 0; i < cpus; i++)
+		total += values[i];
+	return total;
+}
+
+static struct xdp_target_stats target_total(__u32 profile)
+{
+	int cpus = libbpf_num_possible_cpus();
+	struct xdp_target_stats values[cpus > 0 ? cpus : 1], total = { 0 };
+
+	if (bpf_map_lookup_elem(target_stats_map, &profile, values))
+		abort();
+	for (int i = 0; i < cpus; i++) {
+		total.passed_packets += values[i].passed_packets;
+		total.passed_bytes += values[i].passed_bytes;
+		total.dropped_packets += values[i].dropped_packets;
+		total.dropped_bytes += values[i].dropped_bytes;
+	}
+	return total;
+}
+
+static void push_stage(__u32 flags)
+{
+	stage.flags = flags;
+	put_zero(stage_map, &stage);
+}
+
+static void push_profile(void)
+{
+	__u32 one = 1;
+
+	if (bpf_map_update_elem(profiles_map, &one, &profile_one, BPF_ANY))
+		abort();
+}
+
+static void put_target(const char *address, __u32 prefixlen, const struct target_rule *rules, int count)
+{
+	struct target_key key = { .prefixlen = 96 + prefixlen };
+	struct target_entry entry = { 0 };
+	__u32 addr = v4(address);
+
+	key.addr[10] = key.addr[11] = 0xff;
+	memcpy(&key.addr[12], &addr, 4);
+	memcpy(entry.rules, rules, (size_t)count * sizeof(*rules));
+	if (bpf_map_update_elem(targets_map, &key, &entry, BPF_ANY))
+		abort();
+}
+
+static void target_whole_host(void)
+{
+	struct target_rule rule = { .profile = 1, .port_high = 65535 };
+
+	put_target(HOST_ADDRESS, 32, &rule, 1);
+}
+
+static void put_local(const char *address)
+{
+	struct bucket_key key = { 0 };
+	__u32 addr = v4(address);
+	__u8 one = 1;
+
+	key.addr[10] = key.addr[11] = 0xff;
+	memcpy(&key.addr[12], &addr, 4);
+	if (bpf_map_update_elem(local_addrs_map, &key, &one, BPF_ANY))
+		abort();
+}
+
+static void reset_stages(void)
+{
+	struct xdp_signature none = { 0 };
+	struct xdp_service_config off = { 0 };
+	struct synack_budget empty = { 0 };
+
+	memset(&stage, 0, sizeof(stage));
+	push_stage(0);
+	memset(&profile_one, 0, sizeof(profile_one));
+	profile_one.limits = limits;
+	push_profile();
+	clear_map(targets_map, sizeof(struct target_key));
+	clear_map(target_lists_map, sizeof(struct target_list_key));
+	clear_map(local_addrs_map, sizeof(struct bucket_key));
+	clear_map(tcp_flows_map, sizeof(struct tcp_flow_key));
+	clear_map(tcp_half_map, sizeof(struct tcp_flow_key));
+	clear_map(service_pending_map, sizeof(struct tcp_flow_key));
+	for (__u32 i = 0; i < SIGNATURE_SLOTS; i++)
+		bpf_map_update_elem(signatures_map, &i, &none, BPF_ANY);
+	for (__u32 i = 0; i < SERVICE_KINDS; i++)
+		bpf_map_update_elem(service_config_map, &i, &off, BPF_ANY);
+	put_zero(unknown_budget_map, &empty);
+	for (__u32 id = PRESET_TCP_STATE; id <= PRESET_SIGNATURE; id++)
+		set_preset(id, PRESET_ON);
+	reset_firewall();
+}
+
+static int syn_from(__u32 source, __u16 port)
+{
+	return tcp_v4(source, port, TCP_SYN, NULL, 0);
+}
+
+static void test_a_target_has_limits_of_its_own(void)
+{
+	struct target_rule rules[2] = {
+		{ .proto = IPPROTO_TCP, .profile = 1, .port_low = 8000, .port_high = 8010 },
+	};
+	struct xdp_target_stats before, after;
+	__u32 source = v4("198.18.202.11");
+
+	reset_stages();
+	put_target(HOST_ADDRESS, 32, rules, 1);
+	profile_one.limits.syn_pps = 1;
+	profile_one.limits.syn_burst = 2;
+	push_profile();
+	/* Configured but not enabled: the host's own limits, which are off here. */
+	for (int i = 0; i < 4; i++)
+		CHECK(syn_from(source, 8000) == XDP_PASS_RESULT);
+
+	push_stage(STAGE_FLAG_TARGETS);
+	before = target_total(1);
+	CHECK(syn_from(source, 8000) == XDP_PASS_RESULT);
+	CHECK(syn_from(source, 8010) == XDP_PASS_RESULT);
+	CHECK(syn_from(source, 8005) == XDP_DROP_RESULT);
+	after = target_total(1);
+	CHECK(after.passed_packets == before.passed_packets + 2);
+	CHECK(after.dropped_packets == before.dropped_packets + 1);
+	CHECK(after.dropped_bytes > before.dropped_bytes);
+	/* Another port, protocol and address are the host's. */
+	for (int i = 0; i < 4; i++) {
+		CHECK(syn_from(source, 8011) == XDP_PASS_RESULT);
+		CHECK(udp_v4(source, CLIENT_PORT, 8005, "x", 1) == XDP_PASS_RESULT);
+	}
+	CHECK(target_total(1).passed_packets == after.passed_packets);
+	reset_stages();
+}
+
+static void test_a_target_never_shares_a_bucket_with_the_host(void)
+{
+	struct target_rule rule = { .profile = 1, .port_low = 8000, .port_high = 8000 };
+	__u32 source = v4("198.18.202.12");
+
+	reset_stages();
+	limits.syn_pps = 1;
+	limits.syn_burst = 2;
+	push_limits();
+	profile_one.limits = limits;
+	push_profile();
+	put_target(HOST_ADDRESS, 32, &rule, 1);
+	push_stage(STAGE_FLAG_TARGETS);
+	CHECK(syn_from(source, 9000) == XDP_PASS_RESULT);
+	CHECK(syn_from(source, 9000) == XDP_PASS_RESULT);
+	CHECK(syn_from(source, 9000) == XDP_DROP_RESULT);
+	CHECK(syn_from(source, 8000) == XDP_PASS_RESULT);
+	reset_limits();
+	reset_stages();
+}
+
+static void test_the_longest_prefix_and_first_rule_pick_the_profile(void)
+{
+	struct target_rule wide = { .profile = 1, .port_high = 65535 };
+	struct target_rule host[2] = {
+		{ .proto = IPPROTO_UDP, .profile = 2, .port_low = 53, .port_high = 53 },
+	};
+	__u64 one, two;
+	__u32 source = v4("198.18.202.13"), slot = 2;
+
+	reset_stages();
+	if (bpf_map_update_elem(profiles_map, &slot, &profile_one, BPF_ANY))
+		abort();
+	put_target("198.51.100.0", 24, &wide, 1);
+	push_stage(STAGE_FLAG_TARGETS);
+	one = target_total(1).passed_packets;
+	two = target_total(2).passed_packets;
+	CHECK(syn_from(source, 80) == XDP_PASS_RESULT);
+	CHECK(target_total(1).passed_packets == one + 1);
+	put_target(HOST_ADDRESS, 32, host, 1);
+	/* The address has an entry of its own now, which does not fall back to the wider one. */
+	CHECK(syn_from(source, 80) == XDP_PASS_RESULT);
+	CHECK(udp_v4(source, CLIENT_PORT, 53, "q", 1) == XDP_PASS_RESULT);
+	CHECK(target_total(1).passed_packets == one + 1);
+	CHECK(target_total(2).passed_packets == two + 1);
+	reset_stages();
+}
+
+static void test_a_target_decides_presets_for_itself(void)
+{
+	__u32 source = v4("198.18.202.14");
+
+	reset_stages();
+	target_whole_host();
+	push_stage(STAGE_FLAG_TARGETS);
+	CHECK(tcp_v4(source, 80, TCP_SYN | TCP_FIN, NULL, 0) == XDP_DROP_RESULT);
+	profile_one.preset_override = 1U << PRESET_L4_ANOMALY;
+	push_profile();
+	CHECK(tcp_v4(source, 80, TCP_SYN | TCP_FIN, NULL, 0) == XDP_PASS_RESULT);
+	set_preset(PRESET_L4_ANOMALY, 0);
+	profile_one.preset_value = 1U << PRESET_L4_ANOMALY;
+	push_profile();
+	CHECK(tcp_v4(source, 80, TCP_SYN | TCP_FIN, NULL, 0) == XDP_DROP_RESULT);
+	set_preset(PRESET_L4_ANOMALY, 1);
+	reset_stages();
+}
+
+static void put_target_list(const char *address, __u32 prefixlen, __u8 action)
+{
+	struct target_list_key key = { .prefixlen = TARGET_LIST_FIXED_BITS + 96 + prefixlen, .profile = 1 };
+	__u32 addr = v4(address);
+
+	key.addr[10] = key.addr[11] = 0xff;
+	memcpy(&key.addr[12], &addr, 4);
+	if (bpf_map_update_elem(target_lists_map, &key, &action, BPF_ANY))
+		abort();
+}
+
+static void test_a_target_has_source_lists_of_its_own(void)
+{
+	__u64 drops = stat_total(PRESET_TARGET), passed = stat_total(STAT_PASSED);
+
+	reset_stages();
+	target_whole_host();
+	profile_one.flags = PROFILE_LISTS;
+	push_profile();
+	put_target_list("198.18.203.0", 24, TARGET_LIST_DENY);
+	put_target_list("198.18.203.7", 32, TARGET_LIST_ALLOW);
+	push_stage(STAGE_FLAG_TARGETS);
+	CHECK(packet_v4(v4("198.18.203.9")) == XDP_DROP_RESULT);
+	CHECK(stat_total(PRESET_TARGET) == drops + 1);
+	CHECK(stat_total(STAT_PASSED) == passed); /* a late drop takes its pass back */
+	CHECK(packet_v4(v4("198.18.203.7")) == XDP_PASS_RESULT);
+	CHECK(packet_v4(v4("198.18.202.15")) == XDP_PASS_RESULT);
+	profile_one.flags |= PROFILE_ALLOW_ONLY;
+	push_profile();
+	CHECK(packet_v4(v4("198.18.202.15")) == XDP_DROP_RESULT);
+	CHECK(packet_v4(v4("198.18.203.7")) == XDP_PASS_RESULT);
+
+	/* The host's own lists, unless the target leaves them out. */
+	profile_one.flags = 0;
+	push_profile();
+	put_cidr4("198.18.202.128", 25, CIDR_ACTION_DROP, PRESET_GEOBLOCK);
+	CHECK(packet_v4(v4("198.18.202.200")) == XDP_DROP_RESULT);
+	profile_one.flags = PROFILE_IGNORE_LISTS;
+	push_profile();
+	CHECK(packet_v4(v4("198.18.202.200")) == XDP_PASS_RESULT);
+	del_cidr4("198.18.202.128", 25);
+	put_cidr4("198.18.202.128", 25, CIDR_ACTION_DROP, PRESET_MANUAL_BLOCK);
+	CHECK(packet_v4(v4("198.18.202.200")) == XDP_DROP_RESULT);
+	del_cidr4("198.18.202.128", 25);
+	reset_stages();
+}
+
+static void test_observing_counts_what_it_would_drop(void)
+{
+	__u32 source = v4("198.18.202.16");
+	__u64 seen = per_cpu_total(observed_map, PRESET_L4_ANOMALY), dropped;
+
+	reset_stages();
+	set_preset(PRESET_L4_ANOMALY, PRESET_OBSERVE);
+	dropped = stat_total(PRESET_L4_ANOMALY);
+	CHECK(tcp_v4(source, 80, TCP_SYN | TCP_FIN, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(per_cpu_total(observed_map, PRESET_L4_ANOMALY) == seen + 1);
+	CHECK(stat_total(PRESET_L4_ANOMALY) == dropped);
+	set_preset(PRESET_L4_ANOMALY, 1);
+
+	set_preset(PRESET_GEOBLOCK, PRESET_OBSERVE);
+	put_cidr4("198.18.202.0", 24, CIDR_ACTION_DROP, PRESET_GEOBLOCK);
+	seen = per_cpu_total(observed_map, PRESET_GEOBLOCK);
+	CHECK(packet_v4(source) == XDP_PASS_RESULT);
+	CHECK(per_cpu_total(observed_map, PRESET_GEOBLOCK) == seen + 1);
+	del_cidr4("198.18.202.0", 24);
+	set_preset(PRESET_GEOBLOCK, 1);
+
+	/* A source over an observed rate is neither dropped nor on its way to a ban. */
+	limits.syn_pps = 1;
+	limits.syn_burst = 1;
+	push_limits();
+	set_preset(PRESET_SYNFLOOD, PRESET_OBSERVE);
+	seen = per_cpu_total(observed_map, PRESET_SYNFLOOD);
+	for (int i = 0; i < 5; i++)
+		CHECK(syn_from(source, 80) == XDP_PASS_RESULT);
+	CHECK(per_cpu_total(observed_map, PRESET_SYNFLOOD) == seen + 4);
+	set_preset(PRESET_SYNFLOOD, 1);
+	reset_limits();
+
+	/* One target can observe while the host enforces. */
+	{
+		struct target_rule rule = { .profile = 1, .port_low = 8000, .port_high = 8000 };
+
+		put_target(HOST_ADDRESS, 32, &rule, 1);
+	}
+	profile_one.flags = PROFILE_OBSERVE;
+	push_profile();
+	push_stage(STAGE_FLAG_TARGETS);
+	CHECK(tcp_v4(source, 8000, TCP_SYN | TCP_FIN, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(tcp_v4(source, 80, TCP_SYN | TCP_FIN, NULL, 0) == XDP_DROP_RESULT);
+	reset_stages();
+}
+
+static void test_a_missing_stage_leaves_the_verdict(void)
+{
+	__u32 target = STAGE_TARGET;
+
+	reset_stages();
+	target_whole_host();
+	profile_one.flags = PROFILE_LISTS | PROFILE_ALLOW_ONLY;
+	push_profile();
+	push_stage(STAGE_FLAG_TARGETS);
+	CHECK(packet_v4(v4("198.18.202.17")) == XDP_DROP_RESULT);
+	{
+		__u32 slot = STAGE_SERVICES;
+
+		CHECK(!bpf_map_delete_elem(programs_map, &slot));
+		CHECK(packet_v4(v4("198.18.202.17")) == XDP_PASS_RESULT);
+		CHECK(!bpf_map_delete_elem(programs_map, &target));
+		/* Without the target's program the host's filter still judges. */
+		CHECK(packet_v4(v4("198.18.202.17")) == XDP_PASS_RESULT);
+		CHECK(tcp_v4(v4("198.18.202.17"), 80, TCP_SYN | TCP_FIN, NULL, 0) == XDP_DROP_RESULT);
+	}
+	reset_stages();
+}
+
+static void declare_service(__u32 port, __u32 kind, int udp, const struct xdp_service_config *settings)
+{
+	set_port(port, kind << (udp ? FW_PORT_UDP_KIND_SHIFT : FW_PORT_TCP_KIND_SHIFT));
+	if (bpf_map_update_elem(service_config_map, &kind, settings, BPF_ANY))
+		abort();
+	push_stage(STAGE_FLAG_SERVICES);
+}
+
+static int game(__u32 source, const void *payload, __u32 size)
+{
+	return udp_v4(source, CLIENT_PORT, GAME_PORT, payload, size);
+}
+
+static void test_source_queries_are_metered_and_game_traffic_is_not(void)
+{
+	struct xdp_service_config settings = { .rate_milli = 10000, .burst = 3 };
+	static const char info[25] = "\xff\xff\xff\xffTSource Engine Query";
+	__u32 source = v4("198.18.202.20");
+
+	reset_stages();
+	declare_service(GAME_PORT, SERVICE_SOURCE, 1, &settings);
+	for (int i = 0; i < 3; i++)
+		CHECK(game(source, info, sizeof(info)) == XDP_PASS_RESULT);
+	CHECK(game(source, info, sizeof(info)) == XDP_DROP_RESULT);
+	for (int i = 0; i < 5; i++)
+		CHECK(game(source, "\x12\0\0\0state", 9) == XDP_PASS_RESULT);
+	CHECK(game(v4("198.18.202.21"), info, 5) == XDP_DROP_RESULT); /* cut short */
+	CHECK(game(v4("198.18.202.21"), "\xff\xff\xff\xffU\1\2\3\4", 9) == XDP_PASS_RESULT);
+	CHECK(per_cpu_total(service_stats_map, SERVICE_STAT(SERVICE_SOURCE, PROTO_REASON_RATE)) == 1);
+	CHECK(per_cpu_total(service_stats_map, SERVICE_STAT(SERVICE_SOURCE, PROTO_REASON_SHAPE)) == 1);
+
+	/* From many sources together. */
+	settings.total_pps = 1;
+	settings.total_burst = 2;
+	declare_service(GAME_PORT, SERVICE_SOURCE, 1, &settings);
+	CHECK(game(v4("198.18.202.22"), info, sizeof(info)) == XDP_PASS_RESULT);
+	CHECK(game(v4("198.18.202.23"), info, sizeof(info)) == XDP_PASS_RESULT);
+	CHECK(game(v4("198.18.202.24"), info, sizeof(info)) == XDP_DROP_RESULT);
+	reset_stages();
+}
+
+static void test_fivem_meters_queries_packets_and_connections(void)
+{
+	struct xdp_service_config settings = { .rate_milli = 1000, .burst = 3, .all_pps = 100, .all_burst = 6 };
+	struct xdp_service_config tcp = { .rate_milli = 5000, .burst = 2 };
+	__u32 source = v4("198.18.202.25"), kind = SERVICE_FIVEM_TCP;
+
+	reset_stages();
+	declare_service(30120, SERVICE_FIVEM, 1, &settings);
+	for (int i = 0; i < 3; i++)
+		CHECK(udp_v4(source, CLIENT_PORT, 30120, "\xff\xff\xff\xffgetinfo x", 13) == XDP_PASS_RESULT);
+	CHECK(udp_v4(source, CLIENT_PORT, 30120, "\xff\xff\xff\xffgetinfo x", 13) == XDP_DROP_RESULT);
+	CHECK(udp_v4(source, CLIENT_PORT, 30120, "\x8f\xff\1\2\3", 5) == XDP_PASS_RESULT);
+	CHECK(udp_v4(source, CLIENT_PORT, 30120, "\x8f\xff\1\2\3", 5) == XDP_PASS_RESULT);
+	CHECK(udp_v4(source, CLIENT_PORT, 30120, "\x8f\xff\1\2\3", 5) == XDP_DROP_RESULT);
+
+	if (bpf_map_update_elem(service_config_map, &kind, &tcp, BPF_ANY))
+		abort();
+	set_port(30120, kind << FW_PORT_TCP_KIND_SHIFT);
+	CHECK(syn_from(source, 30120) == XDP_PASS_RESULT);
+	CHECK(syn_from(source, 30120) == XDP_PASS_RESULT);
+	CHECK(syn_from(source, 30120) == XDP_DROP_RESULT);
+	CHECK(tcp_v4(source, 30120, TCP_ACK, "GET", 3) == XDP_PASS_RESULT);
+	reset_stages();
+}
+
+static const __u8 raknet_magic_bytes[16] = { 0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe,
+					     0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56, 0x78 };
+
+static void test_raknet_checks_the_magic_where_each_message_has_it(void)
+{
+	struct xdp_service_config settings = { 0 };
+	__u8 ping[33] = { 0x01 }, request[64] = { 0x05 };
+	__u32 source = v4("198.18.202.26");
+
+	reset_stages();
+	declare_service(GAME_PORT, SERVICE_RAKNET, 1, &settings);
+	memcpy(ping + 9, raknet_magic_bytes, 16);
+	memcpy(request + 1, raknet_magic_bytes, 16);
+	CHECK(game(source, ping, sizeof(ping)) == XDP_PASS_RESULT);
+	CHECK(game(source, request, sizeof(request)) == XDP_PASS_RESULT);
+	ping[9] ^= 1;
+	request[1] ^= 1;
+	CHECK(game(source, ping, sizeof(ping)) == XDP_DROP_RESULT);
+	CHECK(game(source, request, sizeof(request)) == XDP_DROP_RESULT);
+	CHECK(game(source, "\x84\1\0\0data", 8) == XDP_PASS_RESULT);
+	CHECK(game(source, "\x1c\1\0\0pong", 8) == XDP_DROP_RESULT); /* the server's own reply */
+	reset_stages();
+}
+
+static void test_webrtc_takes_stun_and_dtls(void)
+{
+	struct xdp_service_config settings = { 0 };
+	__u8 stun[28] = { 0, 1, 0, 8, 0x21, 0x12, 0xa4, 0x42 };
+	__u8 dtls[32] = { 22, 0xfe, 0xff };
+	__u32 source = v4("198.18.202.27");
+
+	reset_stages();
+	declare_service(19132, SERVICE_WEBRTC, 1, &settings);
+	CHECK(udp_v4(source, CLIENT_PORT, 19132, stun, sizeof(stun)) == XDP_PASS_RESULT);
+	stun[3] = 12;
+	CHECK(udp_v4(source, CLIENT_PORT, 19132, stun, sizeof(stun)) == XDP_DROP_RESULT);
+	stun[3] = 8;
+	stun[4] = 0;
+	CHECK(udp_v4(source, CLIENT_PORT, 19132, stun, sizeof(stun)) == XDP_DROP_RESULT);
+	CHECK(udp_v4(source, CLIENT_PORT, 19132, dtls, sizeof(dtls)) == XDP_PASS_RESULT);
+	dtls[0] = 0x2f; /* a DTLS 1.3 record */
+	CHECK(udp_v4(source, CLIENT_PORT, 19132, dtls, sizeof(dtls)) == XDP_PASS_RESULT);
+	dtls[0] = 0x80;
+	CHECK(udp_v4(source, CLIENT_PORT, 19132, dtls, sizeof(dtls)) == XDP_DROP_RESULT);
+	reset_stages();
+}
+
+static void test_teamspeak_openvpn_mumble_and_sip_shapes(void)
+{
+	struct xdp_service_config settings = { 0 };
+	__u8 ts3[34] = "TS3INIT1";
+	__u8 vpn[14] = { 7 << 3 };
+	__u32 source = v4("198.18.202.28");
+
+	reset_stages();
+	declare_service(GAME_PORT, SERVICE_TEAMSPEAK, 1, &settings);
+	ts3[9] = 101;
+	ts3[12] = 0x88;
+	CHECK(game(source, ts3, 34) == XDP_PASS_RESULT);
+	CHECK(game(source, ts3, 33) == XDP_DROP_RESULT);
+	ts3[17] = 1; /* the server's reply */
+	CHECK(game(source, ts3, 34) == XDP_DROP_RESULT);
+	CHECK(game(source, "voicedata", 9) == XDP_PASS_RESULT);
+
+	declare_service(GAME_PORT, SERVICE_OPENVPN, 1, &settings);
+	CHECK(game(source, vpn, 14) == XDP_PASS_RESULT);
+	CHECK(game(source, vpn, 13) == XDP_DROP_RESULT);
+	vpn[0] = 8 << 3;
+	CHECK(game(source, vpn, 14) == XDP_DROP_RESULT);
+	vpn[0] = 9 << 3 | 1;
+	CHECK(game(source, vpn, 14) == XDP_PASS_RESULT);
+
+	declare_service(GAME_PORT, SERVICE_MUMBLE, 1, &settings);
+	CHECK(game(source, "abcd", 4) == XDP_DROP_RESULT);
+	CHECK(game(source, "abcde", 5) == XDP_PASS_RESULT);
+
+	settings.rate_milli = 8000;
+	settings.burst = 2;
+	declare_service(GAME_PORT, SERVICE_SIP, 1, &settings);
+	CHECK(game(source, "REGISTER sip:x", 14) == XDP_PASS_RESULT);
+	CHECK(game(source, "INVITE sip:x", 12) == XDP_PASS_RESULT);
+	CHECK(game(source, "OPTIONS sip:x", 13) == XDP_DROP_RESULT);
+	CHECK(game(source, "SIP/2.0 200 OK", 14) == XDP_PASS_RESULT);
+	CHECK(game(source, "\r\n\r\n", 4) == XDP_PASS_RESULT);
+	CHECK(game(source, "\r\n", 2) == XDP_PASS_RESULT);
+	CHECK(game(source, "garbage", 7) == XDP_DROP_RESULT);
+	reset_stages();
+}
+
+static int minecraft(__u16 sport, __u8 flags, __u32 seq, const void *payload, __u32 size)
+{
+	__u8 l4[1500];
+	__u32 length = l4_tcp(l4, 25565, flags, payload, size);
+
+	l4[0] = (__u8)(sport >> 8);
+	l4[1] = (__u8)sport;
+	seq = htonl(seq);
+	memcpy(l4 + 4, &seq, 4);
+	return send_v4(v4("198.18.202.30"), IPPROTO_TCP, l4, length, NO_FRAGMENT);
+}
+
+/* Length, id 0, version 767 (1.21), "play.example" and its length, port, intent 2. */
+static const __u8 handshake[] = { 19,  0,   0xff, 0x05, 12,  'p', 'l', 'a',  'y',  '.',
+				  'e', 'x', 'a',  'm',  'p', 'l', 'e', 0x63, 0xdd, 2 };
+
+static void test_minecraft_opens_with_a_handshake(void)
+{
+	struct xdp_service_config settings = { .rate_milli = 3334, .burst = 10 };
+	__u8 broken[sizeof(handshake)];
+
+	reset_stages();
+	declare_service(25565, SERVICE_MINECRAFT, 0, &settings);
+	CHECK(minecraft(50001, TCP_SYN, 100, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(minecraft(50001, TCP_ACK, 101, NULL, 0) == XDP_PASS_RESULT);
+	/* Ahead of the handshake: dropped now, sent again after it. */
+	CHECK(minecraft(50001, TCP_ACK, 121, "later", 5) == XDP_DROP_RESULT);
+	CHECK(minecraft(50001, TCP_ACK | TCP_PSH, 101, handshake, sizeof(handshake)) == XDP_PASS_RESULT);
+	CHECK(minecraft(50001, TCP_ACK, 121, "later", 5) == XDP_PASS_RESULT);
+
+	for (int field = 0; field < 4; field++) {
+		static const __u8 at[4] = { 0, 1, 4, 19 }, value[4] = { 18, 1, 13, 4 };
+
+		memcpy(broken, handshake, sizeof(broken));
+		broken[at[field]] = value[field];
+		CHECK(minecraft((__u16)(50010 + field), TCP_SYN, 7, NULL, 0) == XDP_PASS_RESULT);
+		CHECK(minecraft((__u16)(50010 + field), TCP_ACK, 8, broken, sizeof(broken)) ==
+		      XDP_DROP_RESULT);
+	}
+	CHECK(minecraft(50020, TCP_SYN, 7, "x", 1) == XDP_DROP_RESULT);
+	/* A connection from before the filter is not judged. */
+	CHECK(minecraft(50021, TCP_ACK, 8, "anything", 8) == XDP_PASS_RESULT);
+	for (int i = 0; i < 5; i++)
+		CHECK(minecraft((__u16)(50030 + i), TCP_SYN, 7, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(minecraft(50040, TCP_SYN, 7, NULL, 0) == XDP_DROP_RESULT);
+	reset_stages();
+}
+
+/* A segment of the server's half of a forwarded connection, leaving through TC egress. */
+static void server_segment(struct frame *f, __u32 client, __u16 port, __u8 flags, __u32 seq)
+{
+	struct iphdr ip = { .version = 4, .ihl = 5, .ttl = 63, .protocol = IPPROTO_TCP };
+	struct tcphdr th = { .source = htons(port), .dest = htons(CLIENT_PORT), .doff = 5 };
+
+	((__u8 *)&th)[13] = flags;
+	th.seq = htonl(seq);
+	ip.tot_len = htons(sizeof(ip) + sizeof(th));
+	ip.saddr = v4(HOST_ADDRESS);
+	ip.daddr = client;
+	frame_ether(f, ETH_P_IP);
+	frame_put(f, &ip, sizeof(ip));
+	frame_put(f, &th, sizeof(th));
+}
+
+static int client_ack(__u32 source, __u16 port, __u32 ack, __u8 flags)
+{
+	__u8 l4[64];
+	__u32 size = l4_tcp(l4, port, flags, NULL, 0);
+
+	ack = htonl(ack);
+	memcpy(l4 + 8, &ack, 4);
+	return send_v4(source, IPPROTO_TCP, l4, size, NO_FRAGMENT);
+}
+
+static void test_segments_of_no_connection_drop(void)
+{
+	__u32 client = v4("198.18.202.40"), stranger = v4("198.18.202.41"), old = v4("198.18.202.42");
+	__u64 drops;
+	struct frame f;
+
+	reset_stages();
+	stage.unknown_pps = 1;
+	stage.unknown_burst = 2;
+	push_stage(STAGE_FLAG_TCP_STATE);
+	drops = stat_total(PRESET_TCP_STATE);
+	/* The budget lets the kernel reset a few. */
+	CHECK(client_ack(stranger, 8443, 1, TCP_ACK) == XDP_PASS_RESULT);
+	CHECK(client_ack(stranger, 8443, 1, TCP_RST) == XDP_PASS_RESULT);
+	CHECK(client_ack(stranger, 8443, 1, TCP_ACK) == XDP_DROP_RESULT);
+	CHECK(client_ack(stranger, 8443, 1, TCP_RST) == XDP_DROP_RESULT);
+	CHECK(client_ack(stranger, 8443, 1, TCP_FIN | TCP_ACK) == XDP_DROP_RESULT);
+	CHECK(stat_total(PRESET_TCP_STATE) == drops + 3);
+	CHECK(syn_from(stranger, 8443) == XDP_PASS_RESULT);
+
+	/* A forwarded handshake: only the ACK of the server's number opens it. */
+	server_segment(&f, client, 8443, TCP_SYN | TCP_ACK, 5000);
+	CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+	CHECK(client_ack(client, 8443, 4999, TCP_ACK) == XDP_DROP_RESULT);
+	CHECK(client_ack(client, 8443, 5001, TCP_ACK) == XDP_PASS_RESULT);
+	CHECK(client_ack(client, 8443, 9999, TCP_ACK) == XDP_PASS_RESULT);
+	CHECK(client_ack(client, 8444, 5001, TCP_ACK) == XDP_DROP_RESULT);
+
+	/* One from before the filter started, learned from what the server sends. */
+	CHECK(client_ack(old, 8443, 1, TCP_ACK) == XDP_DROP_RESULT);
+	server_segment(&f, old, 8443, TCP_RST, 1);
+	CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+	CHECK(client_ack(old, 8443, 1, TCP_ACK) == XDP_DROP_RESULT);
+	server_segment(&f, old, 8443, TCP_ACK, 1);
+	CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+	CHECK(client_ack(old, 8443, 1, TCP_ACK) == XDP_PASS_RESULT);
+
+	set_preset(PRESET_TCP_STATE, PRESET_OBSERVE);
+	drops = per_cpu_total(observed_map, PRESET_TCP_STATE);
+	CHECK(client_ack(stranger, 8443, 1, TCP_ACK) == XDP_PASS_RESULT);
+	CHECK(per_cpu_total(observed_map, PRESET_TCP_STATE) == drops + 1);
+	set_preset(PRESET_TCP_STATE, 0);
+	CHECK(client_ack(stranger, 8443, 1, TCP_ACK) == XDP_PASS_RESULT);
+	reset_stages();
+}
+
+static void test_tcp_state_knows_the_sockets_of_this_host(void)
+{
+	struct sockaddr_in address = { .sin_family = AF_INET, .sin_port = htons(8555) };
+	struct sockaddr_in peer;
+	socklen_t size = sizeof(peer);
+	int server = socket(AF_INET, SOCK_STREAM, 0), client = socket(AF_INET, SOCK_STREAM, 0), on = 1;
+	struct iphdr ip = { .version = 4, .ihl = 5, .ttl = 64, .protocol = IPPROTO_TCP };
+	__u8 l4[64];
+	struct frame f;
+	__u32 length;
+
+	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+	if (bind(server, (struct sockaddr *)&address, sizeof(address)) || listen(server, 4) ||
+	    connect(client, (struct sockaddr *)&address, sizeof(address)) ||
+	    getsockname(client, (struct sockaddr *)&peer, &size)) {
+		perror("loopback connection");
+		exit(1);
+	}
+	reset_stages();
+	push_stage(STAGE_FLAG_TCP_STATE); /* no budget at all */
+	length = l4_tcp(l4, 8555, TCP_ACK, NULL, 0);
+	memcpy(l4, &peer.sin_port, 2);
+	ip.tot_len = htons((__u16)(sizeof(ip) + length));
+	ip.saddr = ip.daddr = htonl(INADDR_LOOPBACK);
+	frame_ether(&f, ETH_P_IP);
+	frame_put(&f, &ip, sizeof(ip));
+	frame_put(&f, l4, length);
+	CHECK(run(f.bytes, f.size) == XDP_PASS_RESULT);
+	f.bytes[sizeof(struct ethhdr) + sizeof(ip)] ^= 0x10; /* another source port: no such socket */
+	CHECK(run(f.bytes, f.size) == XDP_DROP_RESULT);
+	close(client);
+	close(server);
+	reset_stages();
+}
+
+static void test_the_proxy_never_touches_forwarded_addresses(void)
+{
+	struct syn_spec spec = linux_syn(v4("198.18.202.50"));
+	int local = listener(AF_INET);
+	struct frame in, out;
+
+	reset_stages();
+	reset_synproxy();
+	put_local("198.18.203.1");
+	build_segment(&in, &spec);
+	/* An incomplete list means everything is local, as in an older L7. */
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	push_stage(STAGE_FLAG_LOCAL_ADDRS);
+	CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
+	spec.ack = 0x1234567;
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
+	if (kernel_completes_cookies()) {
+		CHECK(run_tc(tc_ingress, &in) == TC_OK_RESULT);
+		put_local(HOST_ADDRESS);
+		CHECK(run_out(&in, &out) == XDP_DROP_RESULT);
+		CHECK(run_tc(tc_ingress, &in) == TC_SHOT_RESULT);
+	}
+	put_local(HOST_ADDRESS);
+	spec.ack = 0;
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	close(local);
+	reset_synproxy();
+	reset_stages();
+}
+
+static void test_a_forwarded_target_proves_sources_by_a_reset(void)
+{
+	for (int v6_spec = 0; v6_spec < 2; v6_spec++) {
+		struct syn_spec spec = linux_syn(v4("198.18.202.51"));
+		struct target_rule rule = { .proto = IPPROTO_TCP, .profile = 1, .port_high = 65535 };
+		struct in6_addr host6 = v6("2001:db8:ffff::1");
+		struct target_key key6 = { .prefixlen = 128 };
+		struct target_entry entry6 = { .rules = { rule } };
+		const struct tcphdr *th;
+		struct frame in, out;
+		struct synack reply;
+		__u32 l3 = sizeof(struct ethhdr), l4 = l3 + (v6_spec ? 40 : 20), sum;
+
+		reset_stages();
+		reset_synproxy();
+		synproxy.handshake_ready = 0; /* not needed: no socket of this host is involved */
+		push_synproxy();
+		spec.v6 = v6_spec;
+		spec.source6 = v6("2001:db8:51::1");
+		put_local("198.18.203.1");
+		put_target(HOST_ADDRESS, 32, &rule, 1);
+		memcpy(key6.addr, &host6, 16);
+		if (bpf_map_update_elem(targets_map, &key6, &entry6, BPF_ANY))
+			abort();
+		profile_one.flags = PROFILE_SYN_RESET;
+		push_profile();
+		push_stage(STAGE_FLAG_TARGETS | STAGE_FLAG_LOCAL_ADDRS);
+
+		build_segment(&in, &spec);
+		CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+		reply = check_synack(&out, &spec);
+		CHECK(reply.ok && cookie_matches(&spec, reply.seq));
+
+		/* The ACK of a connection from before the flood is none of its business. */
+		spec.ack = (reply.seq ^ 0x100) + 1;
+		build_segment(&in, &spec);
+		CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
+
+		spec.ack = reply.seq + 1;
+		build_segment(&in, &spec);
+		CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+		th = (const void *)(out.bytes + l4);
+		CHECK(th->rst && !th->syn && !th->ack && th->doff == 5);
+		CHECK(ntohl(th->seq) == spec.ack);
+		CHECK(ntohs(th->source) == SYN_PORT && ntohs(th->dest) == spec.sport);
+		CHECK(!memcmp(out.bytes, client_mac, ETH_ALEN));
+		if (v6_spec) {
+			sum = sum_bytes(out.bytes + l3 + 8, 32);
+			CHECK(!memcmp(out.bytes + l3 + 24, &spec.source6, 16));
+		} else {
+			sum = sum_bytes(out.bytes + l3 + 12, 8);
+			CHECK(!memcmp(out.bytes + l3 + 16, &spec.source, 4));
+			CHECK(fold(sum_bytes(out.bytes + l3, 20)) == 0xffff);
+		}
+		CHECK(fold(sum + htons(6) + htons(20) + sum_bytes((const __u8 *)th, 20)) == 0xffff);
+
+		spec.ack = 0;
+		build_segment(&in, &spec);
+		CHECK(run_out(&in, &out) == XDP_PASS_RESULT); /* proven: straight to the server */
+	}
+	reset_synproxy();
+	reset_stages();
+}
+
+static struct packet_sample last_sample;
+static int samples_seen;
+
+static int on_sample(void *ctx, void *data, size_t size)
+{
+	(void)ctx;
+	if (size >= sizeof(last_sample))
+		memcpy(&last_sample, data, sizeof(last_sample));
+	samples_seen++;
+	return 0;
+}
+
+static void test_signatures_match_what_samples_show(void)
+{
+	struct ring_buffer *ring = ring_buffer__new(samples_ring, on_sample, NULL, NULL);
+	struct xdp_signature signature = { .action = SIGNATURE_DROP };
+	__u32 slot = 3, source = v4("198.18.202.60");
+	const __u8 *words = (const __u8 *)last_sample.words;
+
+	if (!ring)
+		abort();
+	reset_stages();
+	stage.sample_one_in = 1;
+	stage.sample_max_pps = 1000;
+	stage.sample_until_ns = monotonic_ns() + 60 * NSEC_PER_SEC;
+	push_stage(STAGE_FLAG_SAMPLES);
+	CHECK(udp_v4(source, 1234, 4321, "abcdefghij", 10) == XDP_PASS_RESULT);
+	ring_buffer__consume(ring);
+	CHECK(samples_seen == 1);
+	CHECK(words[0] == IPPROTO_UDP && words[2] == 64 && words[4] == 0 && words[5] == 38);
+	CHECK(((words[8] << 8) | words[9]) == 1234 && ((words[10] << 8) | words[11]) == 4321);
+	CHECK(!memcmp(words + 16, "abcdefgh", 8));
+	CHECK(!memcmp(&last_sample.source[12], &source, 4));
+
+	/* Everything but the source port. */
+	memcpy(signature.value, last_sample.words, sizeof(signature.value));
+	signature.mask[0] = signature.mask[2] = ~0ULL;
+	((__u8 *)&signature.mask[1])[2] = ((__u8 *)&signature.mask[1])[3] = 0xff;
+	if (bpf_map_update_elem(signatures_map, &slot, &signature, BPF_ANY))
+		abort();
+	push_stage(STAGE_FLAG_SIGNATURES);
+	CHECK(udp_v4(source, 999, 4321, "abcdefghij", 10) == XDP_DROP_RESULT);
+	CHECK(udp_v4(source, 999, 4322, "abcdefghij", 10) == XDP_PASS_RESULT);
+	CHECK(udp_v4(source, 999, 4321, "abcdefgxij", 10) == XDP_PASS_RESULT);
+	CHECK(udp_v4(source, 999, 4321, "abcdefghijk", 11) == XDP_PASS_RESULT);
+	CHECK(per_cpu_total(signature_stats_map, slot) == 1);
+
+	signature.action = SIGNATURE_OBSERVE;
+	bpf_map_update_elem(signatures_map, &slot, &signature, BPF_ANY);
+	CHECK(udp_v4(source, 999, 4321, "abcdefghij", 10) == XDP_PASS_RESULT);
+	CHECK(per_cpu_total(signature_stats_map, slot) == 2);
+	signature.action = SIGNATURE_DROP;
+	signature.until_ns = 1;
+	bpf_map_update_elem(signatures_map, &slot, &signature, BPF_ANY);
+	CHECK(udp_v4(source, 999, 4321, "abcdefghij", 10) == XDP_PASS_RESULT);
+	/* A signature without any mask would match everything, so it matches nothing. */
+	memset(signature.mask, 0, sizeof(signature.mask));
+	signature.until_ns = 0;
+	bpf_map_update_elem(signatures_map, &slot, &signature, BPF_ANY);
+	CHECK(udp_v4(source, 999, 4321, "abcdefghij", 10) == XDP_PASS_RESULT);
+	ring_buffer__free(ring);
+	reset_stages();
+}
+
+static void test_stages(struct bpf_object *object)
+{
+	stage_map = map_fd(object, "xdp_stage_config");
+	targets_map = map_fd(object, "xdp_targets");
+	profiles_map = map_fd(object, "xdp_profiles");
+	target_lists_map = map_fd(object, "xdp_target_lists");
+	target_stats_map = map_fd(object, "xdp_target_stats");
+	observed_map = map_fd(object, "xdp_observed");
+	local_addrs_map = map_fd(object, "xdp_local_addrs");
+	tcp_flows_map = map_fd(object, "xdp_tcp_flows");
+	tcp_half_map = map_fd(object, "xdp_tcp_half");
+	service_config_map = map_fd(object, "xdp_service_config");
+	service_stats_map = map_fd(object, "xdp_service_stats");
+	service_pending_map = map_fd(object, "xdp_service_pending");
+	signatures_map = map_fd(object, "xdp_signatures");
+	signature_stats_map = map_fd(object, "xdp_signature_stats");
+	samples_ring = map_fd(object, "xdp_samples");
+	programs_map = map_fd(object, "xdp_programs");
+	unknown_budget_map = map_fd(object, "xdp_unknown_budget");
+	synproxy.active = 0;
+	push_synproxy();
+	reset_limits();
+	reset_guard();
+
+	test_a_target_has_limits_of_its_own();
+	test_a_target_never_shares_a_bucket_with_the_host();
+	test_the_longest_prefix_and_first_rule_pick_the_profile();
+	test_a_target_decides_presets_for_itself();
+	test_a_target_has_source_lists_of_its_own();
+	test_observing_counts_what_it_would_drop();
+	test_source_queries_are_metered_and_game_traffic_is_not();
+	test_fivem_meters_queries_packets_and_connections();
+	test_raknet_checks_the_magic_where_each_message_has_it();
+	test_webrtc_takes_stun_and_dtls();
+	test_teamspeak_openvpn_mumble_and_sip_shapes();
+	test_minecraft_opens_with_a_handshake();
+	test_segments_of_no_connection_drop();
+	test_tcp_state_knows_the_sockets_of_this_host();
+	test_the_proxy_never_touches_forwarded_addresses();
+	test_a_forwarded_target_proves_sources_by_a_reset();
+	test_signatures_match_what_samples_show();
+	/* Last: it takes the programs out of the array. */
+	test_a_missing_stage_leaves_the_verdict();
+}

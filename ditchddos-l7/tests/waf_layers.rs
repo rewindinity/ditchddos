@@ -87,6 +87,7 @@ impl Backend {
 
 fn domain_named(name: &str, backend: &Backend) -> DomainConfig {
     DomainConfig {
+        access: Default::default(),
         domain: name.to_string(),
         mode: DomainMode::proxy(format!("http://{}", backend.addr)),
         protocols: ProtocolConfig::default(),
@@ -683,6 +684,7 @@ async fn path_rules_can_allow_an_as_or_a_group() {
 #[test]
 fn an_asn_rule_must_name_an_as_or_a_group() {
     let backend_free = DomainConfig {
+        access: Default::default(),
         domain: HOST_NAME.to_string(),
         mode: DomainMode::proxy("http://127.0.0.1:1".to_string()),
         protocols: ProtocolConfig::default(),
@@ -1238,6 +1240,7 @@ async fn path_rules_are_limited_separately_from_the_domain() {
     let backend = Backend::spawn().await;
     let mut domain = domain(&backend);
     domain.waf.rate_limit.path_rules = vec![PathRateLimitRule {
+        key: ditchddos_l7::config::RateLimitKey::ClientIp,
         id: "login".to_string(),
         match_type: PathMatchType::Exact,
         pattern: "/login".to_string(),
@@ -1270,6 +1273,7 @@ async fn disabling_rate_limiting_also_disables_path_limits() {
     limited(&mut domain, 1, WafAction::Drop, 1, 60);
     domain.waf.rate_limit.enabled = false;
     domain.waf.rate_limit.path_rules = vec![PathRateLimitRule {
+        key: ditchddos_l7::config::RateLimitKey::ClientIp,
         id: "all".to_string(),
         match_type: PathMatchType::Prefix,
         pattern: "/".to_string(),

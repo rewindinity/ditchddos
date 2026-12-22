@@ -1,6 +1,7 @@
 use crate::config::{DitchConfig, DomainConfig, OfferedChallenges};
 use crate::metrics::DomainMetrics;
 use crate::optimization::CacheRules;
+use crate::server::h2_fingerprint::Http2Fingerprint;
 use crate::server::runtime::{ConfigRuntime, DomainRuntime};
 use crate::tls::{Ja4Fingerprint, NegotiatedAlpn, TlsProtocolVersion};
 use std::net::{IpAddr, SocketAddr};
@@ -32,6 +33,10 @@ pub struct ConnectionMetadata {
     pub proxied_client: Option<SocketAddr>,
     /// The key exchange the TLS handshake used, when it is known.
     pub key_exchange: Option<crate::metrics::KeyExchange>,
+    /// Written by the connection when it reads the first HTTP/2 request.
+    pub http2_fingerprint: Option<Arc<Http2Fingerprint>>,
+    /// Checked in the handshake against the authorities of the domain it names.
+    pub client_certificate: Option<Arc<crate::access::ClientIdentity>>,
 }
 
 impl ConnectionMetadata {
@@ -43,6 +48,8 @@ impl ConnectionMetadata {
             security: TransportSecurity::Plaintext,
             proxied_client: None,
             key_exchange: None,
+            http2_fingerprint: None,
+            client_certificate: None,
         }
     }
 
@@ -66,6 +73,8 @@ impl ConnectionMetadata {
             },
             proxied_client: None,
             key_exchange: None,
+            http2_fingerprint: None,
+            client_certificate: None,
         }
     }
 
@@ -83,6 +92,8 @@ impl ConnectionMetadata {
             security: TransportSecurity::Quic { sni, alpn, ja4 },
             proxied_client: None,
             key_exchange: None,
+            http2_fingerprint: None,
+            client_certificate: None,
         }
     }
 
@@ -99,6 +110,27 @@ impl ConnectionMetadata {
     ) -> Self {
         self.key_exchange = key_exchange;
         self
+    }
+
+    #[must_use]
+    pub fn with_http2_fingerprint(mut self, slot: Arc<Http2Fingerprint>) -> Self {
+        self.http2_fingerprint = Some(slot);
+        self
+    }
+
+    #[must_use]
+    pub fn with_client_certificate(
+        mut self,
+        identity: Option<crate::access::ClientIdentity>,
+    ) -> Self {
+        self.client_certificate = identity.map(Arc::new);
+        self
+    }
+
+    /// `None` outside HTTP/2 over TCP.
+    #[must_use]
+    pub fn http2_fingerprint(&self) -> Option<&str> {
+        self.http2_fingerprint.as_ref()?.get().map(String::as_str)
     }
 
     /// Whether the connection's key exchange holds up against a quantum computer.

@@ -261,6 +261,11 @@ impl Panel {
             .challenge
             .turnstile_secret_key
             .filter(|key| !key.is_empty());
+        domain.access.oidc.client_secret = domain
+            .access
+            .oidc
+            .client_secret
+            .filter(|secret| !secret.is_empty());
 
         if !may_set_certificate(grant) {
             if update.certificate.is_some() {
@@ -347,6 +352,22 @@ impl Panel {
                     Some("") => *hs256_secret = None,
                     Some(_) => {}
                 }
+            }
+
+            let (oidc, stored) = (&mut replacement.access.oidc, &current.access.oidc);
+            match oidc.client_secret.as_deref() {
+                // Kept for another issuer, it would be sent to whoever the form named.
+                None if stored.client_secret.is_some()
+                    && !oidc.issuer.is_empty()
+                    && oidc.issuer != stored.issuer =>
+                {
+                    return Err(Refusal::bad_request(
+                        "enter the client secret again, since the issuer changed",
+                    ));
+                }
+                None => oidc.client_secret.clone_from(&stored.client_secret),
+                Some("") => oidc.client_secret = None,
+                Some(_) => {}
             }
 
             place_domain(config, Some(index), replacement, rights)?;

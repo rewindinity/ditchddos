@@ -907,6 +907,7 @@ mod tests {
         std::fs::write(dir.path().join("site.css"), b"body{}").expect("write");
         std::fs::write(dir.path().join("logo.svg"), b"<svg/>").expect("write");
         let domain = DomainConfig {
+            access: Default::default(),
             domain: "static.example".to_string(),
             mode: DomainMode::Static {
                 root_dir: dir.path().to_path_buf(),
@@ -1012,6 +1013,7 @@ mod tests {
         std::fs::write(dir.path().join("tiny.css"), b"a{}").expect("write");
         std::fs::write(dir.path().join("logo.png"), css.as_bytes()).expect("write");
         let domain = DomainConfig {
+            access: Default::default(),
             domain: "gzip.example".to_string(),
             mode: DomainMode::Static {
                 root_dir: dir.path().to_path_buf(),

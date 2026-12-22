@@ -116,6 +116,9 @@ scenario_standalone() {
 		xdp_synproxy_stats xdp_syn_validated xdp_syn_validated_v4 xdp_syn_validated_nets \
 		xdp_autoban_v4 xdp_autoban_v6 xdp_bucket_synproxy xdp_quic_config xdp_quic_keys \
 		xdp_icmp_budget xdp_fw_config xdp_fw_ports xdp_fw_src_rules xdp_fw_flows \
+		xdp_stage_config xdp_observed xdp_targets xdp_profiles xdp_target_lists \
+		xdp_target_stats xdp_service_config xdp_service_stats xdp_local_addrs xdp_tcp_flows \
+		xdp_tcp_half xdp_service_pending xdp_signatures xdp_signature_stats xdp_samples \
 		xdp_proto_config xdp_proto_stats xdp_bucket_proto xdp_capture_config xdp_capture \
 		xdp_capture_budget xdp_capture_scratch prog_xdp_filter; do
 		check "$map is pinned" test -e "$PINS/$map"
@@ -401,6 +404,96 @@ scenario_synproxy() {
 	kill "$peer"
 	wait "$peer" 2>/dev/null
 	client ip addr del 10.99.0.3/24 dev v1
+	peer_xdp off
+}
+
+forwarded() { client curl -s -o /dev/null --max-time "${1:-2}" http://10.98.0.2:9090/; }
+observed() { [ "$(xdp status | awk -v n="$1" '$1 == "observed" && $2 == n { print $3 }')" -ge "$2" ] 2>/dev/null; }
+drops() { xdp status | awk -v n="$1" '$1 == "packets" && $2 == n { print $3 }'; }
+
+# A server behind this host, which routes to it and terminates nothing.
+scenario_forward() {
+	ip netns add server
+	ip link add s0 type veth peer name s1
+	ip link set s1 netns server
+	ip addr add 10.98.0.1/24 dev s0
+	ip link set s0 up
+	ip netns exec server ip addr add 10.98.0.2/24 dev s1
+	ip netns exec server ip link set s1 up
+	ip netns exec server ip link set lo up
+	ip netns exec server ip route add default via 10.98.0.1
+	client ip route add 10.98.0.0/24 via 10.99.0.1
+	sysctl -qw net.ipv4.ip_forward=1
+	peer_xdp on
+	ip netns exec server "$BIN/synproxy_peer" serve 9090 >/tmp/forward.log 2>&1 &
+	local server=$!
+	# A wildcard listener on the same port of this host, which the proxy once took for the target.
+	"$BIN/synproxy_peer" serve 9090 >/tmp/forward-local.log 2>&1 &
+	local local_peer=$!
+	xdp attach -B -o "$OBJECT" v0 >/tmp/attach.log 2>&1
+	check "a forwarded connection passes the fresh filter" eventually forwarded
+	check "the host knows its own addresses" output_has 'any other is forwarded' xdp status
+	xdp synproxy port add 9090
+	xdp synproxy on >/dev/null
+	check "the SYN proxy leaves forwarded connections alone" forwarded
+	since 6009 "and still answers for this host" peer_answers http://10.99.0.1:9090/
+	xdp synproxy off >/dev/null
+
+	xdp tcpstate budget 0
+	xdp tcpstate on >/dev/null
+	check "a forwarded connection opens under TCP state" forwarded
+	check "and so does one to this host" peer_answers http://10.99.0.1:9090/
+	client "$BIN/synproxy_peer" ack random 10.98.0.2 9090 50
+	sleep 0.3
+	check "forwarded ACKs of no connection drop" [ "$(drops drop_tcp_state)" -ge 50 ]
+	client "$BIN/synproxy_peer" ack random 10.99.0.1 9090 50
+	sleep 0.3
+	# Shortly after a flood the SYN proxy still judges cookies, and takes these first.
+	check "and so do those to a listener here" \
+		[ $(($(drops drop_tcp_state) + $(drops drop_synproxy))) -ge 100 ]
+	xdp tcpstate observe >/dev/null
+	client "$BIN/synproxy_peer" ack random 10.98.0.2 9090 50
+	sleep 0.3
+	check "observing only counts them" observed tcp_state 50
+	xdp tcpstate off >/dev/null
+
+	xdp target add 1 10.98.0.2 tcp 9090
+	xdp target profile 1 syn_reset on
+	xdp synproxy on >/dev/null
+	# An address that no cookie has proven yet.
+	client ip addr add 10.99.0.4/24 dev v1
+	client curl -s -o /dev/null --max-time 3 --interface 10.99.0.4 http://10.98.0.2:9090/
+	check "the first connection to a target under flood is reset" [ $? -ne 0 ]
+	check "and the next one reaches the server" \
+		client curl -s -o /dev/null --max-time 3 --interface 10.99.0.4 http://10.98.0.2:9090/
+	client ip addr del 10.99.0.4/24 dev v1
+	xdp synproxy off >/dev/null
+	xdp target profile 1 syn_reset off
+	xdp target deny 1 10.99.0.0/24
+	check "a target's own list refuses a source" eval '! forwarded 1'
+	check "which this host still serves" peer_answers http://10.99.0.1:9090/
+	xdp target profile 1 observe on
+	check "an observing target lets it through" forwarded
+	check "and counts it" observed target 1
+	check "the target has counters of its own" output_has 'profile 1: passed [1-9]' xdp target list
+	xdp target del 10.98.0.2
+
+	xdp service port add minecraft 9090
+	check "a filter for another protocol keeps HTTP out" eval '! forwarded 1'
+	xdp preset protocol observe
+	check "the filter works on services too" output_has 'minecraft .*dropped [1-9]' xdp service list
+	xdp preset protocol on
+	xdp service port del tcp 9090
+	check "and lets it in once the port has no service" forwarded
+
+	xdp synproxy port del 9090
+	xdp synproxy auto >/dev/null
+	kill "$server" "$local_peer"
+	wait "$server" "$local_peer" 2>/dev/null
+	sysctl -qw net.ipv4.ip_forward=0
+	client ip route del 10.98.0.0/24
+	ip link del s0
+	ip netns del server
 	peer_xdp off
 }
 
@@ -1172,6 +1265,7 @@ run standalone
 run firewall
 run rust_maps
 run synproxy
+run forward
 run quic_rust
 run l7
 run set_sync

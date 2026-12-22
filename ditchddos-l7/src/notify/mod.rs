@@ -183,6 +183,9 @@ pub struct DomainCounters {
     pub cache: Vec<crate::metrics::CacheRuleStats>,
     /// By LFI rule ID.
     pub lfi: std::collections::BTreeMap<String, u64>,
+    /// What each rule in observe mode would have stopped, by rule ID.
+    #[serde(default)]
+    pub observed: std::collections::BTreeMap<String, u64>,
 }
 
 pub const LFI_RULE_IDS: [&str; 4] = ["lfi-traversal", "lfi-target", "lfi-wrapper", "lfi-nul"];
@@ -198,12 +201,16 @@ impl DomainCounters {
                 .iter()
                 .map(|rule| ((*rule).to_string(), metrics.rule_hits(domain, rule)))
                 .collect(),
+            observed: metrics.observed_requests(domain),
         }
     }
 
     pub fn add(&mut self, other: &Self) {
         for (rule, count) in &other.lfi {
             *self.lfi.entry(rule.clone()).or_default() += count;
+        }
+        for (rule, count) in &other.observed {
+            *self.observed.entry(rule.clone()).or_default() += count;
         }
         for stats in &other.cache {
             match self.cache.iter_mut().find(|mine| mine.rule == stats.rule) {
