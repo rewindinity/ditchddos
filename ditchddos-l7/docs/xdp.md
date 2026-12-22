@@ -69,9 +69,12 @@ object of the same release; without one L7 keeps the settings and the panel says
   `countries`, `asns`; the most specific entry decides and `allow` wins a tie), `allow_only`,
   `ignore_host_lists`, `observe`, `syn_reset` and `skip_tcp_state`.
 - `xdp.services` holds `entries` of `service` and `ports`, and `rates` (`fivem_tcp` for FiveM's TCP
-  side) to replace the published ones. It opens the ports in the firewall. Presets:
-  `source`, `fivem`, `minecraft` (Java), `raknet` (Bedrock before 26.60), `webrtc` (Bedrock from
-  26.60), `teamspeak`, `openvpn`, `mumble` and `sip`. Each comes from a published filter or protocol:
+  side) to replace the published ones. It opens the ports in the firewall. Presets: `cs2`,
+  `csgo`, `source` (other A2S games), `scpsl`, `fivem`, `minecraft` (Java), `raknet` (Bedrock before
+  26.60), `webrtc` (Bedrock from 26.60), `teamspeak` and `mumble`; over TCP `dns_tcp`, `tls`, `http`,
+  `redis`, `rdp` and `tcp` (any service); over UDP `dns`, `wireguard`, `openvpn`, `quic`, `rdp_udp`,
+  `sip` and `udp` (any service). Each comes from a published filter or
+  protocol:
   [sources of the presets](../../ditchddos-l3/docs/services.md#sources-of-the-presets).
 - `xdp.tcp_state` has `mode` (`off`, `observe`, `on`), `unknown_pps` (100), `unknown_burst` (200),
   `flow_idle_secs` (7200) and `learn_secs` (300).

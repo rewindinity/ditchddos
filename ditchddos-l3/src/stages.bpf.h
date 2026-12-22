@@ -8,6 +8,15 @@
 #define OOB_HEADER 0xffffffffU
 #define TS3_CLIENT_HEADER 18
 #define TS3_COMMAND_OFFSET 17
+#define LITENETLIB_PROPERTIES 19
+#define LITENETLIB_CHANNEL_HEADER 4
+#define LITENETLIB_FRAGMENT_HEADER 10
+#define QUIC_INITIAL_MIN 1200
+#define RDPUDP_SYN 0x1
+#define RDPUDP_ACK 0x4
+/* A SYN is padded to the smaller of its two MTU fields, each from 1132 to 1232. */
+#define RDPUDP_SYN_MIN 1132
+#define RDPUDP_SYN_MAX 1232
 #define MUMBLE_MIN 5
 #define MUMBLE_MAX 1024
 #define STUN_HEADER 20
@@ -156,13 +165,52 @@ static __always_inline int raknet_magic(const __u8 *at, const void *data_end)
 	       m[2] == bpf_htonl(0xfdfdfdfd) && m[3] == bpf_htonl(0x12345678);
 }
 
+/* Packet types moved between LiteNetLib versions, so only what holds in all of them is checked. */
+static __always_inline int litenetlib_shape_ok(const __u8 *p, __u32 length, const void *data_end)
+{
+	__u32 property;
+
+	if ((const void *)(p + 1) > data_end)
+		return 0;
+	property = p[0] & 0x1f;
+	if (property >= LITENETLIB_PROPERTIES)
+		return 0;
+	if (p[0] & 0x80)
+		return length >= LITENETLIB_FRAGMENT_HEADER;
+	return (property != 1 && property != 2) || length >= LITENETLIB_CHANNEL_HEADER;
+}
+
+static __always_inline int quic_shape(const __u8 *p, __u32 length, const void *data_end)
+{
+	__u32 version;
+
+	if (!(p[0] & 0x80))
+		return 0;
+	if (length < 7 || (const void *)(p + 5) > data_end)
+		return 1;
+	__builtin_memcpy(&version, p + 1, 4);
+	/* Version negotiation comes from servers alone. */
+	if (!version)
+		return 1;
+	if (!(version == bpf_htonl(1) && !(p[0] & 0x30)) &&
+	    !(version == bpf_htonl(0x6b3343cf) && (p[0] & 0x30) == 0x10))
+		return 0;
+	return length < QUIC_INITIAL_MIN ? 1 : 2;
+}
+
 /* 1 = a shape the server would refuse, 0 = fine, 2 = fine and metered as a query or handshake. */
 static __always_inline int service_shape(__u32 kind, const __u8 *p, __u32 length, const void *data_end)
 {
 	__u32 head;
 
+	if (kind == SERVICE_UDP)
+		return 0;
+	if (kind == SERVICE_CS2 || kind == SERVICE_CSGO)
+		kind = SERVICE_SOURCE;
 	if (!length)
 		return kind != SERVICE_SOURCE && kind != SERVICE_FIVEM;
+	if (kind == SERVICE_SCPSL)
+		return !litenetlib_shape_ok(p, length, data_end);
 	if ((const void *)(p + 4) > data_end || length < 4)
 		return kind == SERVICE_SIP || kind == SERVICE_SOURCE || kind == SERVICE_FIVEM ? 0 : 1;
 	__builtin_memcpy(&head, p, 4);
@@ -216,6 +264,25 @@ static __always_inline int service_shape(__u32 kind, const __u8 *p, __u32 length
 			return 0;
 		return length >= 14 && !(p[0] & 7) ? 2 : 1;
 	}
+	case SERVICE_DNS:
+		/* One question, no answers. A response at a server's port is reflection. */
+		if (length < DNS_HEADER || (const void *)(p + DNS_HEADER) > data_end)
+			return 1;
+		return (p[2] & 0xf8) || p[4] || p[5] != 1 || p[6] || p[7] ? 1 : 2;
+	case SERVICE_WIREGUARD:
+		if (!wireguard_shape_ok(p, length, (void *)data_end))
+			return 1;
+		return p[0] == 1 ? 2 : 0;
+	case SERVICE_QUIC:
+		return quic_shape(p, length, data_end);
+	case SERVICE_RDP_UDP:
+		/* Only the SYN has a fixed form: RDP-UDP 2 replaces the header after the handshake. */
+		if (head != OOB_HEADER || (const void *)(p + 8) > data_end || !(p[7] & RDPUDP_SYN))
+			return 0;
+		return (p[7] & RDPUDP_ACK) || length < RDPUDP_SYN_MIN ||
+				       length > RDPUDP_SYN_MAX ?
+			       1 :
+			       2;
 	case SERVICE_MUMBLE:
 		return length < MUMBLE_MIN || length > MUMBLE_MAX;
 	case SERVICE_SIP:
@@ -241,6 +308,51 @@ static __always_inline int service_shape(__u32 kind, const __u8 *p, __u32 length
 		return 1;
 	}
 	return 0;
+}
+
+static __always_inline int method_byte(__u8 byte)
+{
+	return (byte >= 'A' && byte <= 'Z') || byte == '-';
+}
+
+static __always_inline int first_data_judged(__u32 kind)
+{
+	return kind == SERVICE_MINECRAFT || kind == SERVICE_DNS_TCP || kind == SERVICE_TLS ||
+	       kind == SERVICE_HTTP || kind == SERVICE_REDIS || kind == SERVICE_RDP;
+}
+
+/* Whether a client of the service could open with these bytes. Too few of them pass. */
+__noinline int first_data(struct xdp_md *ctx, __u32 payload_offset, __u32 length, __u32 kind)
+{
+	void *data = (void *)(long)ctx->data, *data_end = (void *)(long)ctx->data_end;
+	const __u8 *p = data + (payload_offset & 2047);
+	__u32 size;
+
+	if ((const void *)(p + 6) > data_end || length < 6)
+		return 1;
+	switch (kind) {
+	case SERVICE_DNS_TCP:
+		size = ((__u32)p[0] << 8) | p[1];
+		return size >= DNS_HEADER && !(p[4] & 0x80);
+	case SERVICE_TLS:
+		size = ((__u32)p[3] << 8) | p[4];
+		return p[0] == TLS_CONTENT_HANDSHAKE && p[1] == 3 && p[2] >= 1 && p[2] <= 3 && size &&
+		       size <= TLS_MAX_RECORD && p[5] == TLS_HANDSHAKE_CLIENT_HELLO;
+	case SERVICE_HTTP:
+		/* An empty line may come first, and so does the binary PROXY header. */
+		if (p[0] == 0x0d && p[1] == 0x0a)
+			return 1;
+		return method_byte(p[0]) && method_byte(p[1]) && method_byte(p[2]) &&
+		       (method_byte(p[3]) || p[3] == ' ');
+	case SERVICE_REDIS:
+		if (p[0] == '*')
+			return p[1] >= '1' && p[1] <= '9';
+		return (p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z'; /* an inline command */
+	case SERVICE_RDP:
+		size = ((__u32)p[2] << 8) | p[3];
+		return p[0] == 3 && !p[1] && size >= 11 && (p[5] & 0xf0) == 0xe0;
+	}
+	return 1;
 }
 
 /* Reads one VarInt of at most five bytes at *offset past p, or returns -1. */
@@ -385,18 +497,23 @@ __noinline int judge_service(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offse
 
 	{
 		struct tcphdr *th = (void *)l4;
-		__u32 payload, sequence, *expected;
+		__u32 payload, sequence, *expected, payload_offset;
+		int judged;
 
 		scratch = stage_scratch();
 		if (!scratch || (void *)(th + 1) > data_end)
 			return NOT_DROPPED;
 		payload = tcp_payload(l3, is_v4, th, l3_offset & 31, l4_offset & L4_OFFSET_MASK, data_end);
 		sequence = bpf_ntohl(th->seq);
-		if (kind == SERVICE_MINECRAFT)
+		judged = first_data_judged(kind);
+		payload_offset = (l4_offset & L4_OFFSET_MASK) + (__u32)th->doff * 4;
+		if (judged)
 			flow_key(&scratch->flow, l3, is_v4, th, 1, data_end);
 		if (th->syn && !th->ack) {
-			/* Data in the SYN would reach the server unread. */
-			if (kind == SERVICE_MINECRAFT && payload) {
+			/* Minecraft has no Fast Open; with the others it carries the same first bytes. */
+			if (judged && payload &&
+			    (kind == SERVICE_MINECRAFT ||
+			     !first_data(ctx, payload_offset, payload, kind))) {
 				service_count(kind, PROTO_REASON_SHAPE);
 				return PRESET_PROTOCOL;
 			}
@@ -404,21 +521,22 @@ __noinline int judge_service(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offse
 				service_count(kind, PROTO_REASON_RATE);
 				return PRESET_PROTOCOL;
 			}
-			if (kind == SERVICE_MINECRAFT) {
+			if (judged && !payload) {
 				sequence++;
 				bpf_map_update_elem(&xdp_service_pending, &scratch->flow, &sequence,
 						    BPF_ANY);
 			}
 			return NOT_DROPPED;
 		}
-		if (kind != SERVICE_MINECRAFT || !payload)
+		if (!judged || !payload)
 			return NOT_DROPPED;
 		expected = bpf_map_lookup_elem(&xdp_service_pending, &scratch->flow);
 		if (!expected)
 			return NOT_DROPPED;
-		/* Out of order before the handshake: the client sends it again behind the first bytes. */
+		/* Out of order before the first bytes: the client sends it again behind them. */
 		if (*expected != sequence ||
-		    !minecraft_handshake(ctx, (l4_offset & L4_OFFSET_MASK) + (__u32)th->doff * 4)) {
+		    !(kind == SERVICE_MINECRAFT ? minecraft_handshake(ctx, payload_offset) :
+						  first_data(ctx, payload_offset, payload, kind))) {
 			service_count(kind, PROTO_REASON_SHAPE);
 			return PRESET_PROTOCOL;
 		}

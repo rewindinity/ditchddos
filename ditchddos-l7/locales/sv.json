@@ -50,7 +50,6 @@
     "Deleted the target": "Målet har tagits bort",
     "Drop automatically": "Släpp automatiskt",
     "Drops ACK, RST and FIN floods: segments of connections nobody opened, to this host or through it.": "Släpper ACK-, RST- och FIN-flöden: segment av anslutningar som ingen har öppnat, till den här värden eller genom den.",
-    "Drops packets the service would never accept and limits its queries. Shapes and rates come from published filters.": "Släpper paket som tjänsten aldrig skulle godta och begränsar dess frågor. Former och takter kommer från publicerade filter.",
     "E-mail addresses": "E-postadresser",
     "Empty uses the host's value.": "Tomt använder värdens värde.",
     "Every port": "Alla portar",
@@ -65,7 +64,6 @@
     "Form or JSON field": "Formulär- eller JSON-fält",
     "Forwarded connections are not recorded": "Vidarebefordrade anslutningar registreras inte",
     "From any address. 0 switches this off.": "Från vilken adress som helst. 0 stänger av detta.",
-    "Game and voice servers": "Spel- och röstservrar",
     "HTTP Basic user": "HTTP Basic-användare",
     "HTTP version": "HTTP-version",
     "HTTP/2 fingerprint": "HTTP/2-fingeravtryck",
@@ -128,7 +126,6 @@
     "Queries or connections per second, in total": "Frågor eller anslutningar per sekund, totalt",
     "Queries or connections per second, one source": "Frågor eller anslutningar per sekund, en källa",
     "Query": "Query",
-    "RakNet (Bedrock before 26.60)": "RakNet (Bedrock före 26.60)",
     "Rates": "Takter",
     "Redirect URL to register": "Omdirigerings-URL att registrera",
     "Refused": "Avvisade",
@@ -151,7 +148,6 @@
     "Sign-in with OpenID Connect": "Inloggning med OpenID Connect",
     "Silent connections stay known for (seconds)": "Tysta anslutningar förblir kända i (sekunder)",
     "Skip the TCP state filter": "Hoppa över TCP-tillståndsfiltret",
-    "Source engine, A2S queries": "Source-motorn, A2S-frågor",
     "Source not allowed": "Källan tillåts inte",
     "Source port": "Källport",
     "Sources and nodes": "Källor och noder",
@@ -180,7 +176,6 @@
     "Version 2 (binary)": "Version 2 (binär)",
     "Version 2, on every datagram": "Version 2, i varje datagram",
     "Wait for a backend (seconds)": "Vänta på en backend (sekunder)",
-    "WebRTC (Bedrock from 26.60)": "WebRTC (Bedrock från 26.60)",
     "While a flood lasts, what its packets share and normal ones lack becomes a signature here.": "Medan en flod pågår blir det som dess paket delar och normala saknar en signatur här.",
     "Who gets in": "Vem släpps in",
     "Who may open this site": "Vem får öppna webbplatsen",
@@ -211,15 +206,27 @@
     " · XDP only while XDP enforces it": " · endast i XDP så länge XDP upprätthåller det",
     " · already an ASN set": " · redan en ASN-uppsättning",
     " · from source {source}": " · från källan {source}",
-    " · {n} left out for matching browsers": {"one": " · {n} utelämnad eftersom den matchar webbläsare", "other": " · {n} utelämnade eftersom de matchar webbläsare"},
-    " · {n} patterns": {"one": " · {n} mönster", "other": " · {n} mönster"},
-    " · {n} unreadable": {"one": " · {n} oläsbar", "other": " · {n} oläsbara"},
+    " · {n} left out for matching browsers": {
+      "one": " · {n} utelämnad eftersom den matchar webbläsare",
+      "other": " · {n} utelämnade eftersom de matchar webbläsare"
+    },
+    " · {n} patterns": {
+      "one": " · {n} mönster",
+      "other": " · {n} mönster"
+    },
+    " · {n} unreadable": {
+      "one": " · {n} oläsbar",
+      "other": " · {n} oläsbara"
+    },
     "\"{line}\" is not code=source.": "\"{line}\" har inte formen kod=källa.",
     "(no name)": "(inget namn)",
     ", also on {nodes}": ", även på {nodes}",
     ", largest {shown} shown": ", de {shown} största visas",
     ", now {current}": ", nu {current}",
-    ", plus {n} packets dropped by XDP": {"one": ", plus {n} paket släppt av XDP", "other": ", plus {n} paket släppta av XDP"},
+    ", plus {n} packets dropped by XDP": {
+      "one": ", plus {n} paket släppt av XDP",
+      "other": ", plus {n} paket släppta av XDP"
+    },
     ", skipped as unreadable: {skipped}": ", hoppades över som oläsbara: {skipped}",
     ", two-factor": ", tvåfaktor",
     ", unreadable rows: {rows}": ", oläsbara rader: {rows}",
@@ -900,7 +907,10 @@
     "Every visitor without a clearance is challenged, and rate limits are tighter, on this domain.": "Varje besökare utan behörighet utmanas på denna domän, och hastighetsgränserna är strängare.",
     "Every week": "Varje vecka",
     "Every {choice}": "Var {choice}",
-    "Every {n} hours": {"one": "Varje timme", "other": "Var {n}:e timme"},
+    "Every {n} hours": {
+      "one": "Varje timme",
+      "other": "Var {n}:e timme"
+    },
     "Everyone else": "Alla andra",
     "Everyone else without a clearance": "Alla andra utan behörighet",
     "Everything": "Allt",
@@ -911,10 +921,16 @@
     "Exemptions": "Undantag",
     "Expired": "Utgånget",
     "Expired or missing": "Utgånget eller saknas",
-    "Expired {n} days ago": {"one": "Gick ut för {n} dag sedan", "other": "Gick ut för {n} dagar sedan"},
+    "Expired {n} days ago": {
+      "one": "Gick ut för {n} dag sedan",
+      "other": "Gick ut för {n} dagar sedan"
+    },
     "Expires": "Går ut",
     "Expiring soon": "Går snart ut",
-    "Expiring soon, {n} days left": {"one": "Går snart ut, {n} dag kvar", "other": "Går snart ut, {n} dagar kvar"},
+    "Expiring soon, {n} days left": {
+      "one": "Går snart ut, {n} dag kvar",
+      "other": "Går snart ut, {n} dagar kvar"
+    },
     "Expiring within 14 days": "Går ut inom 14 dagar",
     "Export": "Exportera",
     "Export .csv": "Exportera .csv",
@@ -1039,7 +1055,10 @@
     "Health check failing": "Hälsokontrollen misslyckas",
     "Health check path": "Sökväg för hälsokontroll",
     "Healthy": "Frisk",
-    "Healthy, {n} days left": {"one": "Frisk, {n} dag kvar", "other": "Frisk, {n} dagar kvar"},
+    "Healthy, {n} days left": {
+      "one": "Frisk, {n} dag kvar",
+      "other": "Frisk, {n} dagar kvar"
+    },
     "Held": "Kvarhållen",
     "Held for review": "Kvarhållen för granskning",
     "Hide secrets": "Dölj hemligheter",
@@ -1701,7 +1720,10 @@
     "Remove {name}?": "Ta bort {name}?",
     "Removed {listed} and {removed}": "Tog bort {listed} och {removed}",
     "Removed {name}": "{name} borttagen",
-    "Removed {n} bans": {"one": "Tog bort {n} spärr", "other": "Tog bort {n} spärrar"},
+    "Removed {n} bans": {
+      "one": "Tog bort {n} spärr",
+      "other": "Tog bort {n} spärrar"
+    },
     "Renaming moves every rule with it. Point the new name's DNS at the cluster first.": "Namnbyte flyttar med alla regler. Peka först det nya namnets DNS mot klustret.",
     "Renew": "Förnya",
     "Renew automatically": "Förnya automatiskt",
@@ -1799,7 +1821,10 @@
     "SYN packets per source": "SYN-paket per källa",
     "SYN proxy": "SYN-proxy",
     "SYN proxy: budget and bad cookies": "SYN-proxy: budget och ogiltiga cookies",
-    "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} and /{v6_prefix}, {n} reflector ports": {"one": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} och /{v6_prefix}, {n} reflektorport", "other": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} och /{v6_prefix}, {n} reflektorportar"},
+    "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} and /{v6_prefix}, {n} reflector ports": {
+      "one": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} och /{v6_prefix}, {n} reflektorport",
+      "other": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} och /{v6_prefix}, {n} reflektorportar"
+    },
     "SYN-ACK budget (per second)": "SYN-ACK-budget (per sekund)",
     "SYN-ACK burst": "SYN-ACK-burst",
     "SYN-ACKs sent": "Skickade SYN-ACK",
@@ -1842,7 +1867,10 @@
     "Saved trusted networks": "Betrodda nätverk sparade",
     "Saved with your account, so another browser looks the same after you sign in. The page width stays in this browser.": "Sparas med ditt konto, så att en annan webbläsare ser likadan ut efter inloggning. Sidbredden stannar i denna webbläsare.",
     "Saved {name}": "{name} sparad",
-    "Saved {name} with {n} entries": {"one": "{name} sparad med {n} post", "other": "{name} sparad med {n} poster"},
+    "Saved {name} with {n} entries": {
+      "one": "{name} sparad med {n} post",
+      "other": "{name} sparad med {n} poster"
+    },
     "Saved. Leave empty to keep it.": "Sparat. Lämna tomt för att behålla det.",
     "Scan the code, or type the key by hand, then enter the six digits it shows.": "Skanna koden, eller skriv nyckeln för hand, och ange sedan de sex siffror den visar.",
     "Scan with your authenticator": "Skanna med din autentiseringsapp",
@@ -2176,11 +2204,17 @@
     "Under Attack on every domain": "Under Attack på varje domän",
     "Under Attack on {domain}": "Under Attack på {domain}",
     "Under Attack on {nodes}": "Under Attack på {nodes}",
-    "Under Attack on {n} domains": {"one": "Under Attack på {n} domän", "other": "Under Attack på {n} domäner"},
+    "Under Attack on {n} domains": {
+      "one": "Under Attack på {n} domän",
+      "other": "Under Attack på {n} domäner"
+    },
     "Under Attack settings": "Under Attack-inställningar",
     "Under Attack, {how}, {until}{others}": "Under Attack, {how}, {until}{others}",
     "Under Attack: {domain}": "Under Attack: {domain}",
-    "Under Attack: {n} domains": {"one": "Under Attack: {n} domän", "other": "Under Attack: {n} domäner"},
+    "Under Attack: {n} domains": {
+      "one": "Under Attack: {n} domän",
+      "other": "Under Attack: {n} domäner"
+    },
     "Undersized Initial packets on UDP port 443.": "För små Initial-paket på UDP-port 443.",
     "Unit": "Enhet",
     "Unknown": "Okänd",
@@ -2348,7 +2382,10 @@
     "attached to an interface": "anslutet till ett gränssnitt",
     "attached to no interface": "inte anslutet till något gränssnitt",
     "attached to {interfaces}": "anslutet till {interfaces}",
-    "authenticator app, {n} recovery codes left": {"one": "autentiseringsapp, {n} återställningskod kvar", "other": "autentiseringsapp, {n} återställningskoder kvar"},
+    "authenticator app, {n} recovery codes left": {
+      "one": "autentiseringsapp, {n} återställningskod kvar",
+      "other": "autentiseringsapp, {n} återställningskoder kvar"
+    },
     "automatic": "automatiskt",
     "bans": "spärrar",
     "bans enforced at L7": "spärrar upprätthålls på L7",
@@ -2379,8 +2416,14 @@
     "guards removed {bogons} non-global, {kept} protected, {broad} too broad": "skydden tog bort {bogons} icke-globala, {kept} skyddade, {broad} för breda",
     "holds one of": "innehåller någon av",
     "hours": "timmar",
-    "in the last {n} days": {"one": "under den senaste {n} dagen", "other": "under de senaste {n} dagarna"},
-    "in the last {n} hours": {"one": "under den senaste {n} timmen", "other": "under de senaste {n} timmarna"},
+    "in the last {n} days": {
+      "one": "under den senaste {n} dagen",
+      "other": "under de senaste {n} dagarna"
+    },
+    "in the last {n} hours": {
+      "one": "under den senaste {n} timmen",
+      "other": "under de senaste {n} timmarna"
+    },
     "ipinfo.io token": "ipinfo.io-token",
     "ipinfo.io token removed": "ipinfo.io-token borttagen",
     "is": "är",
@@ -2388,8 +2431,14 @@
     "is not one of": "är ingen av",
     "is one of": "är en av",
     "just now": "just nu",
-    "last {n} days": {"one": "senaste {n} dagen", "other": "senaste {n} dagarna"},
-    "last {n} hours": {"one": "senaste {n} timmen", "other": "senaste {n} timmarna"},
+    "last {n} days": {
+      "one": "senaste {n} dagen",
+      "other": "senaste {n} dagarna"
+    },
+    "last {n} hours": {
+      "one": "senaste {n} timmen",
+      "other": "senaste {n} timmarna"
+    },
     "lasted {duration}": "varade {duration}",
     "let through": "släppt igenom",
     "matches regex": "matchar regex",
@@ -2481,7 +2530,10 @@
     "{label}: challenge type": "{label}: typ av utmaning",
     "{label}: {requests} requests, {stopped} stopped": "{label}: {requests} begäranden, {stopped} stoppade",
     "{layer}, on {nodes}": "{layer}, på {nodes}",
-    "{mode}, {n} days before expiry": {"one": "{mode}, {n} dag före utgång", "other": "{mode}, {n} dagar före utgång"},
+    "{mode}, {n} days before expiry": {
+      "one": "{mode}, {n} dag före utgång",
+      "other": "{mode}, {n} dagar före utgång"
+    },
     "{name} added; its set is being fetched": "{name} tillagd; dess uppsättning hämtas",
     "{name} is no longer configured.": "{name} är inte längre konfigurerad.",
     "{name}, threat feed": "{name}, hotflöde",
@@ -2492,28 +2544,94 @@
     "{node} uses the shared limits": "{node} använder de delade gränserna",
     "{node}: {dropped} since its maps were created, on {where}": "{node}: {dropped} sedan dess mappar skapades, på {where}",
     "{not_loaded} did not fit in the map": "{not_loaded} fick inte plats i mappen",
-    "{n} active bans": {"one": "{n} aktiv spärr", "other": "{n} aktiva spärrar"},
-    "{n} addresses": {"one": "{n} adress", "other": "{n} adresser"},
-    "{n} addresses added to {set}": {"one": "{n} adress tillagd i {set}", "other": "{n} adresser tillagda i {set}"},
-    "{n} backends": {"one": "{n} backend", "other": "{n} backends"},
-    "{n} bans are recorded, but no XDP program is attached to an interface.": {"one": "{n} spärr är registrerad, men inget XDP-program är anslutet till ett gränssnitt.", "other": "{n} spärrar är registrerade, men inget XDP-program är anslutet till ett gränssnitt."},
-    "{n} changes": {"one": "{n} ändring", "other": "{n} ändringar"},
-    "{n} countries": {"one": "{n} land", "other": "{n} länder"},
-    "{n} days left": {"one": "{n} dag kvar", "other": "{n} dagar kvar"},
-    "{n} entries": {"one": "{n} post", "other": "{n} poster"},
-    "{n} failures in a row": {"one": "{n} fel i rad", "other": "{n} fel i rad"},
-    "{n} files": {"one": "{n} fil", "other": "{n} filer"},
-    "{n} listed bans": {"one": "{n} listad spärr", "other": "{n} listade spärrar"},
-    "{n} objects, {size}": {"one": "{n} objekt, {size}", "other": "{n} objekt, {size}"},
-    "{n} packets": {"one": "{n} paket", "other": "{n} paket"},
-    "{n} packets dropped": {"one": "{n} paket släppt", "other": "{n} paket släppta"},
-    "{n} packets dropped {range}.{started}": {"one": "{n} paket släppt {range}.{started}", "other": "{n} paket släppta {range}.{started}"},
-    "{n} passkeys": {"one": "{n} passkey", "other": "{n} passkeys"},
-    "{n} requests {range}": {"one": "{n} begäran {range}", "other": "{n} begäranden {range}"},
-    "{n} rows": {"one": "{n} rad", "other": "{n} rader"},
-    "{n} sets": {"one": "{n} uppsättning", "other": "{n} uppsättningar"},
-    "{n} settings": {"one": "{n} inställning", "other": "{n} inställningar"},
-    "{n} patterns match ordinary browsers": {"one": "{n} mönster matchar vanliga webbläsare", "other": "{n} mönster matchar vanliga webbläsare"},
+    "{n} active bans": {
+      "one": "{n} aktiv spärr",
+      "other": "{n} aktiva spärrar"
+    },
+    "{n} addresses": {
+      "one": "{n} adress",
+      "other": "{n} adresser"
+    },
+    "{n} addresses added to {set}": {
+      "one": "{n} adress tillagd i {set}",
+      "other": "{n} adresser tillagda i {set}"
+    },
+    "{n} backends": {
+      "one": "{n} backend",
+      "other": "{n} backends"
+    },
+    "{n} bans are recorded, but no XDP program is attached to an interface.": {
+      "one": "{n} spärr är registrerad, men inget XDP-program är anslutet till ett gränssnitt.",
+      "other": "{n} spärrar är registrerade, men inget XDP-program är anslutet till ett gränssnitt."
+    },
+    "{n} changes": {
+      "one": "{n} ändring",
+      "other": "{n} ändringar"
+    },
+    "{n} countries": {
+      "one": "{n} land",
+      "other": "{n} länder"
+    },
+    "{n} days left": {
+      "one": "{n} dag kvar",
+      "other": "{n} dagar kvar"
+    },
+    "{n} entries": {
+      "one": "{n} post",
+      "other": "{n} poster"
+    },
+    "{n} failures in a row": {
+      "one": "{n} fel i rad",
+      "other": "{n} fel i rad"
+    },
+    "{n} files": {
+      "one": "{n} fil",
+      "other": "{n} filer"
+    },
+    "{n} listed bans": {
+      "one": "{n} listad spärr",
+      "other": "{n} listade spärrar"
+    },
+    "{n} objects, {size}": {
+      "one": "{n} objekt, {size}",
+      "other": "{n} objekt, {size}"
+    },
+    "{n} packets": {
+      "one": "{n} paket",
+      "other": "{n} paket"
+    },
+    "{n} packets dropped": {
+      "one": "{n} paket släppt",
+      "other": "{n} paket släppta"
+    },
+    "{n} packets dropped {range}.{started}": {
+      "one": "{n} paket släppt {range}.{started}",
+      "other": "{n} paket släppta {range}.{started}"
+    },
+    "{n} passkeys": {
+      "one": "{n} passkey",
+      "other": "{n} passkeys"
+    },
+    "{n} requests {range}": {
+      "one": "{n} begäran {range}",
+      "other": "{n} begäranden {range}"
+    },
+    "{n} rows": {
+      "one": "{n} rad",
+      "other": "{n} rader"
+    },
+    "{n} sets": {
+      "one": "{n} uppsättning",
+      "other": "{n} uppsättningar"
+    },
+    "{n} settings": {
+      "one": "{n} inställning",
+      "other": "{n} inställningar"
+    },
+    "{n} patterns match ordinary browsers": {
+      "one": "{n} mönster matchar vanliga webbläsare",
+      "other": "{n} mönster matchar vanliga webbläsare"
+    },
     "{rate} packets/s": "{rate} paket/s",
     "{rate} req/s": "{rate} beg./s",
     "{rate} req/s, {blocked} blocked": "{rate} beg./s, {blocked} blockerade",
@@ -2562,10 +2680,22 @@
     "Accept only from": "Acceptera bara från",
     "Addresses or subnets, one per line. Empty accepts any address the panel lets in.": "Adresser eller undernät, en per rad. Tomt accepterar alla adresser som panelen släpper in.",
     "The secret stays the same; only what the token may do changes.": "Hemligheten förblir densamma; bara vad token får göra ändras.",
-    "Changes {n} areas": {"one": "Ändrar {n} område", "other": "Ändrar {n} områden"},
-    "Reads {n} areas": {"one": "Läser {n} område", "other": "Läser {n} områden"},
-    "{n} domains": {"one": "{n} domän", "other": "{n} domäner"},
-    "{n} networks": {"one": "{n} nätverk", "other": "{n} nätverk"},
+    "Changes {n} areas": {
+      "one": "Ändrar {n} område",
+      "other": "Ändrar {n} områden"
+    },
+    "Reads {n} areas": {
+      "one": "Läser {n} område",
+      "other": "Läser {n} områden"
+    },
+    "{n} domains": {
+      "one": "{n} domän",
+      "other": "{n} domäner"
+    },
+    "{n} networks": {
+      "one": "{n} nätverk",
+      "other": "{n} nätverk"
+    },
     "Host firewall": "Värdbrandvägg",
     "Service filters": "Tjänstfilter",
     "Which inbound ports are open, and the filters of services besides the web stack.": "Vilka inkommande portar som är öppna, och filtren för tjänster utöver webbstacken.",
@@ -2761,8 +2891,14 @@
     "Path prefixes": "Sökvägsprefix",
     "Largest body checked (bytes)": "Största kontrollerade kropp (byte)",
     "The contract of this domain's API, who may call it and how often per caller.": "Kontraktet för domänens API, vem som får anropa det och hur ofta per anropare.",
-    "{n} endpoints": {"one": "{n} slutpunkt", "other": "{n} slutpunkter"},
-    "Imported {n} endpoints": {"one": "Importerade {n} slutpunkt", "other": "Importerade {n} slutpunkter"},
+    "{n} endpoints": {
+      "one": "{n} slutpunkt",
+      "other": "{n} slutpunkter"
+    },
+    "Imported {n} endpoints": {
+      "one": "Importerade {n} slutpunkt",
+      "other": "Importerade {n} slutpunkter"
+    },
     "OWASP CRS rules": "OWASP CRS-regler",
     "A subset of the OWASP Core Rule Set with anomaly scoring: each matching rule adds to a score, and a request that reaches the threshold is refused.": "En delmängd av OWASP Core Rule Set med anomalipoäng: varje matchande regel lägger till poäng, och en begäran som når tröskeln nekas.",
     "Paranoia level": "Paranoianivå",
@@ -2849,7 +2985,10 @@
     "Add an AS by number, here or from a request log row, or make a group.": "Lägg till ett AS efter nummer, här eller från en rad i förfrågningsloggen, eller skapa en grupp.",
     "Add as a group": "Lägg till som grupp",
     "Added group:{name}; its AS are being fetched": "group:{name} tillagd; dess AS hämtas",
-    "Added {n} rules": {"one": "{n} regel tillagd", "other": "{n} regler tillagda"},
+    "Added {n} rules": {
+      "one": "{n} regel tillagd",
+      "other": "{n} regler tillagda"
+    },
     "Add rules": "Lägg till regler",
     "A group name is letters, digits, - and _.": "Ett gruppnamn består av bokstäver, siffror, - och _.",
     "Any separators: one per line, comma lists, or rows pasted from a CSV file.": "Valfria avgränsare: en per rad, kommaseparerade listor eller rader inklistrade från en CSV-fil.",
@@ -2872,14 +3011,23 @@
     "Members": "Medlemmar",
     "Members that no other group or the AS list names are no longer fetched. WAF rules and XDP lists that name the group stop matching.": "Medlemmar som ingen annan grupp eller AS-listan nämner hämtas inte längre. WAF-regler och XDP-listor som nämner gruppen slutar matcha.",
     "Name at least one AS.": "Ange minst ett AS.",
-    "{n} AS": {"one": "{n} AS", "other": "{n} AS"},
-    "{n} AS that only groups name are hidden.": {"one": "{n} AS som bara en grupp nämner är dold.", "other": "{n} AS som bara grupper nämner är dolda."},
+    "{n} AS": {
+      "one": "{n} AS",
+      "other": "{n} AS"
+    },
+    "{n} AS that only groups name are hidden.": {
+      "one": "{n} AS som bara en grupp nämner är dold.",
+      "other": "{n} AS som bara grupper nämner är dolda."
+    },
     "New group": "Ny grupp",
     "No certificate: the domain answers over plain HTTP only.": "Inget certifikat: domänen svarar bara över okrypterad HTTP.",
     "No certificate yet": "Inget certifikat ännu",
     "None (HTTP only)": "Inget (bara HTTP)",
     "Nothing matches": "Inget matchar",
-    "{n} rules read": {"one": "{n} regel läst", "other": "{n} regler lästa"},
+    "{n} rules read": {
+      "one": "{n} regel läst",
+      "other": "{n} regler lästa"
+    },
     "Paste rules": "Klistra in regler",
     "Paste rules copied from another domain or panel, as text or as the JSON of config.json. They are added below the rules you have; save the domain to apply them.": "Klistra in regler kopierade från en annan domän eller panel, som text eller som JSON från config.json. De läggs till under dina regler; spara domänen för att tillämpa dem.",
     "Referer header": "Referer-huvud",
@@ -3146,7 +3294,10 @@
     "Busiest addresses": "Mest aktiva adresser",
     "Refresh every 5 seconds": "Uppdatera var 5:e sekund",
     "Also carries {domains}": "Bär även {domains}",
-    "{n} connections": {"one": "{n} anslutning", "other": "{n} anslutningar"},
+    "{n} connections": {
+      "one": "{n} anslutning",
+      "other": "{n} anslutningar"
+    },
     "{shown} of {matching} shown": "{shown} av {matching} visas",
     "No open connections for this domain.": "Inga öppna anslutningar för den här domänen.",
     "No connection matches.": "Ingen anslutning matchar.",
@@ -3343,7 +3494,15 @@
     "Every domain on every node": "Varje domän på varje nod",
     "{node} (takes the whole configuration)": "{node} (tar hela konfigurationen)",
     "Nodes that get it": "Noder som får den",
-    "Ticked are the nodes set to get domains added later. You can change this later in Clusters, under Synchronization.": "Ikryssade är noderna som är inställda på att få domäner som läggs till senare. Du kan ändra det senare under Kluster, Synkronisering."
+    "Ticked are the nodes set to get domains added later. You can change this later in Clusters, under Synchronization.": "Ikryssade är noderna som är inställda på att få domäner som läggs till senare. Du kan ändra det senare under Kluster, Synkronisering.",
+    "Other Source games, A2S queries": "Andra Source-spel, A2S-frågor",
+    "Minecraft Bedrock before 26.60 (RakNet)": "Minecraft Bedrock före 26.60 (RakNet)",
+    "Minecraft Bedrock from 26.60 (WebRTC)": "Minecraft Bedrock från 26.60 (WebRTC)",
+    "Any TCP service": "Valfri TCP-tjänst",
+    "Any UDP service": "Valfri UDP-tjänst",
+    "Games and voice": "Spel och röst",
+    "Service presets": "Förinställningar för tjänster",
+    "Drops packets the service would never accept and limits its queries. Shapes and rates come from published filters and protocol documents.": "Kastar paket som tjänsten aldrig skulle ta emot och begränsar frågorna till den. Former och gränser kommer från publicerade filter och protokolldokument."
   },
   "server": {
     "Access is limited": "Åtkomsten är begränsad",
@@ -3427,7 +3586,10 @@
     "The XDP program drops banned addresses again.": "XDP-programmet släpper spärrade adresser igen.",
     "The node has not taken the panel's configuration for {duration}: {reason}": "Noden har inte tagit panelens konfiguration på {duration}: {reason}",
     "The node runs the panel's configuration again.": "Noden kör panelens konfiguration igen.",
-    "The panel has not reached this node for {n} polls: {error}": {"one": "Panelen har inte nått denna nod på {n} förfrågan: {error}", "other": "Panelen har inte nått denna nod på {n} förfrågningar: {error}"},
+    "The panel has not reached this node for {n} polls: {error}": {
+      "one": "Panelen har inte nått denna nod på {n} förfrågan: {error}",
+      "other": "Panelen har inte nått denna nod på {n} förfrågningar: {error}"
+    },
     "The panel reaches this node again.": "Panelen når denna nod igen.",
     "The request could not be completed.": "Begäran kunde inte slutföras.",
     "The upstream origin server is currently unreachable.": "Uppströms originserver kan inte nås just nu.",
@@ -3458,7 +3620,10 @@
     "blocked/s": "blockerade/s",
     "challenged/s": "utmanade/s",
     "challenges": "utmaningar",
-    "failed {n} times in a row": {"one": "misslyckades {n} gång i rad", "other": "misslyckades {n} gånger i rad"},
+    "failed {n} times in a row": {
+      "one": "misslyckades {n} gång i rad",
+      "other": "misslyckades {n} gånger i rad"
+    },
     "has not updated for three of its intervals": "har inte uppdaterats på tre av sina intervall",
     "network lists": "nätverkslistor",
     "none: requests reached the backend": "ingen: begäranden nådde backend",
@@ -3477,7 +3642,10 @@
     "Solve a puzzle": "Lös ett pussel",
     "XDP does not cover every interface on {node}": "XDP täcker inte alla gränssnitt på {node}",
     "XDP filters, but {interfaces} has an address and no XDP program, so L7 also checks bans for traffic arriving there. Attach XDP to it, or list it under Internal interfaces on the XDP filtering page if no outside traffic arrives on it.": "XDP filtrerar, men {interfaces} har en adress och inget XDP-program, så L7 kontrollerar även avstängningar för trafik som kommer dit. Koppla XDP dit, eller lägg det under Interna gränssnitt på sidan XDP-filtrering om ingen trafik utifrån kommer dit.",
-    "About {n} visitors are ahead of you.": {"one": "Ungefär {n} besökare står före dig.", "other": "Ungefär {n} besökare står före dig."},
+    "About {n} visitors are ahead of you.": {
+      "one": "Ungefär {n} besökare står före dig.",
+      "other": "Ungefär {n} besökare står före dig."
+    },
     "Next check in {seconds} seconds.": "Nästa kontroll om {seconds} sekunder.",
     "The site has more visitors than it can serve right now, so you wait your turn here. This page checks again by itself; keep it open.": "Webbplatsen har fler besökare än den kan ta emot just nu, så du väntar på din tur här. Sidan kontrollerar själv igen; låt den vara öppen.",
     "The site is busy. Try again in {seconds} seconds.": "Webbplatsen är upptagen. Försök igen om {seconds} sekunder.",

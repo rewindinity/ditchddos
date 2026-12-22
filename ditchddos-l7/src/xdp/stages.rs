@@ -42,7 +42,7 @@ const LIST_KEY_SIZE: usize = 24;
 const LIST_FIXED_BITS: u32 = 32;
 const TARGET_STATS_SIZE: usize = 32;
 const SERVICE_CONFIG_SIZE: usize = 64;
-const SERVICE_KINDS: usize = 32;
+const SERVICE_KINDS: usize = 64;
 const SERVICE_REASONS: usize = 4;
 const LOCAL_ADDR_MAX: usize = 4_096;
 
@@ -71,7 +71,7 @@ const PRESET_ON: u32 = 1;
 const PRESET_OBSERVE: u32 = 2;
 
 const SERVICE_FIVEM_TCP: u8 = 17;
-const SERVICE_NAMES: [(u8, &str); 10] = [
+const SERVICE_NAMES: [(u8, &str); 24] = [
     (8, "source"),
     (9, "fivem"),
     (10, "minecraft"),
@@ -82,6 +82,20 @@ const SERVICE_NAMES: [(u8, &str); 10] = [
     (15, "mumble"),
     (16, "sip"),
     (SERVICE_FIVEM_TCP, "fivem_tcp"),
+    (18, "dns"),
+    (19, "dns_tcp"),
+    (20, "tls"),
+    (21, "http"),
+    (22, "tcp"),
+    (23, "redis"),
+    (24, "rdp"),
+    (25, "rdp_udp"),
+    (26, "cs2"),
+    (27, "csgo"),
+    (28, "scpsl"),
+    (29, "wireguard"),
+    (30, "quic"),
+    (31, "udp"),
 ];
 
 const TICK: Duration = Duration::from_secs(2);
@@ -102,6 +116,20 @@ pub(super) const fn service_cell(kind: ServiceKind, tcp: bool) -> u8 {
         ServiceKind::Openvpn => 14,
         ServiceKind::Mumble => 15,
         ServiceKind::Sip => 16,
+        ServiceKind::Dns => 18,
+        ServiceKind::DnsTcp => 19,
+        ServiceKind::Tls => 20,
+        ServiceKind::Http => 21,
+        ServiceKind::Tcp => 22,
+        ServiceKind::Redis => 23,
+        ServiceKind::Rdp => 24,
+        ServiceKind::RdpUdp => 25,
+        ServiceKind::Cs2 => 26,
+        ServiceKind::Csgo => 27,
+        ServiceKind::Scpsl => 28,
+        ServiceKind::Wireguard => 29,
+        ServiceKind::Quic => 30,
+        ServiceKind::Udp => 31,
     }
 }
 

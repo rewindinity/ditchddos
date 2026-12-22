@@ -169,6 +169,25 @@ pub enum ServiceKind {
     Openvpn,
     Mumble,
     Sip,
+    /// Counter-Strike 2, with the queries of `Source`.
+    Cs2,
+    Csgo,
+    /// SCP: Secret Laboratory, which speaks LiteNetLib.
+    Scpsl,
+    /// Queries over UDP. `xdp.protocols` has resolvers with a client list.
+    Dns,
+    DnsTcp,
+    Tls,
+    Http,
+    Redis,
+    Rdp,
+    RdpUdp,
+    Wireguard,
+    Quic,
+    /// Any TCP service.
+    Tcp,
+    /// Any UDP service.
+    Udp,
 }
 
 /// Limits of one service, `0` being off.
@@ -206,10 +225,18 @@ impl ServiceRates {
             ..Self::NONE
         }
     }
+
+    const fn packets(packets: u64, packets_burst: u64) -> Self {
+        Self {
+            packets,
+            packets_burst,
+            ..Self::NONE
+        }
+    }
 }
 
 impl ServiceKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 23] = [
         Self::Source,
         Self::Fivem,
         Self::Minecraft,
@@ -219,6 +246,20 @@ impl ServiceKind {
         Self::Openvpn,
         Self::Mumble,
         Self::Sip,
+        Self::Cs2,
+        Self::Csgo,
+        Self::Scpsl,
+        Self::Dns,
+        Self::DnsTcp,
+        Self::Tls,
+        Self::Http,
+        Self::Redis,
+        Self::Rdp,
+        Self::RdpUdp,
+        Self::Wireguard,
+        Self::Quic,
+        Self::Tcp,
+        Self::Udp,
     ];
 
     #[must_use]
@@ -233,24 +274,51 @@ impl ServiceKind {
             Self::Openvpn => "openvpn",
             Self::Mumble => "mumble",
             Self::Sip => "sip",
+            Self::Cs2 => "cs2",
+            Self::Csgo => "csgo",
+            Self::Scpsl => "scpsl",
+            Self::Dns => "dns",
+            Self::DnsTcp => "dns_tcp",
+            Self::Tls => "tls",
+            Self::Http => "http",
+            Self::Redis => "redis",
+            Self::Rdp => "rdp",
+            Self::RdpUdp => "rdp_udp",
+            Self::Wireguard => "wireguard",
+            Self::Quic => "quic",
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
         }
     }
 
     #[must_use]
     pub const fn tcp(self) -> bool {
-        matches!(self, Self::Minecraft | Self::Fivem)
+        self.tcp_only() || matches!(self, Self::Fivem)
     }
 
     #[must_use]
     pub const fn udp(self) -> bool {
-        !matches!(self, Self::Minecraft)
+        !self.tcp_only()
+    }
+
+    const fn tcp_only(self) -> bool {
+        matches!(
+            self,
+            Self::Minecraft
+                | Self::DnsTcp
+                | Self::Tls
+                | Self::Http
+                | Self::Redis
+                | Self::Rdp
+                | Self::Tcp
+        )
     }
 
     /// The published rates, as `ditchddos-xdp` seeds them. `tcp` is `Fivem`'s second half.
     #[must_use]
     pub const fn default_rates(self, tcp: bool) -> ServiceRates {
         match (self, tcp) {
-            (Self::Source, _) => ServiceRates::per_source(10.0, 20),
+            (Self::Source | Self::Cs2 | Self::Csgo, _) => ServiceRates::per_source(10.0, 20),
             (Self::Fivem, false) => ServiceRates {
                 rate: 1.0,
                 burst: 3,
@@ -267,14 +335,26 @@ impl ServiceKind {
                 ..ServiceRates::NONE
             },
             (Self::Minecraft, _) => ServiceRates::per_source(3.334, 10),
-            (Self::Raknet, _) => ServiceRates {
-                packets: 300,
-                packets_burst: 600,
-                ..ServiceRates::NONE
-            },
+            (Self::Raknet, _) => ServiceRates::packets(400, 600),
+            (Self::Teamspeak, _) => ServiceRates::packets(400, 800),
+            (Self::Mumble | Self::Udp, _) => ServiceRates::packets(300, 600),
+            (Self::Dns, _) => ServiceRates::per_source(100.0, 200),
+            (Self::Wireguard, _) => ServiceRates::per_source(2.0, 10),
+            (Self::Tcp, _) => ServiceRates::per_source(60.0, 20),
             (Self::Openvpn, _) => ServiceRates::per_source(10.0, 100),
             (Self::Sip, _) => ServiceRates::per_source(8.0, 16),
-            (Self::Webrtc | Self::Teamspeak | Self::Mumble, _) => ServiceRates::NONE,
+            (
+                Self::Webrtc
+                | Self::Scpsl
+                | Self::DnsTcp
+                | Self::Tls
+                | Self::Http
+                | Self::Redis
+                | Self::Rdp
+                | Self::RdpUdp
+                | Self::Quic,
+                _,
+            ) => ServiceRates::NONE,
         }
     }
 }
@@ -595,6 +675,35 @@ mod tests {
             serde_json::from_str::<TargetProfile>(&text).unwrap(),
             parsed
         );
+    }
+
+    #[test]
+    fn one_port_takes_one_preset_per_protocol() {
+        let read = |text: &str| serde_json::from_str::<ServicesConfig>(text).expect("services");
+        let free = (Vec::new(), Vec::new());
+        let dns = read(
+            r#"{"entries": [{"service": "dns", "ports": [53]}, {"service": "dns_tcp", "ports": [53]}]}"#,
+        );
+        assert_eq!(validate_services(&dns, &free), Ok(()));
+        assert_eq!(dns.open_ports(), (vec![53], vec![53]));
+        // The DNS filter of `xdp.protocols` reads the same UDP port.
+        assert!(validate_services(&dns, &(Vec::new(), vec![53])).is_err());
+        let twice = read(
+            r#"{"entries": [{"service": "tls", "ports": [443]}, {"service": "tcp", "ports": [443]}]}"#,
+        );
+        assert!(validate_services(&twice, &free).is_err());
+    }
+
+    #[test]
+    fn every_preset_is_listed_once_under_the_name_it_is_saved_with() {
+        let names: BTreeSet<_> = ServiceKind::ALL.iter().map(|kind| kind.name()).collect();
+        assert_eq!(names.len(), ServiceKind::ALL.len());
+        for kind in ServiceKind::ALL {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.name());
+            assert!(kind.tcp() || kind.udp());
+            let rates = kind.default_rates(!kind.udp());
+            assert_eq!(check_rates(kind.name(), &rates), Ok(()));
+        }
     }
 
     #[test]

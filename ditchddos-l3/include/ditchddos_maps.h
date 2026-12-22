@@ -585,7 +585,21 @@ struct tcp_half {
 #define SERVICE_MUMBLE 15
 #define SERVICE_SIP 16
 #define SERVICE_FIVEM_TCP 17
-#define SERVICE_KINDS 32
+#define SERVICE_DNS 18
+#define SERVICE_DNS_TCP 19
+#define SERVICE_TLS 20
+#define SERVICE_HTTP 21
+#define SERVICE_TCP 22 /* any TCP service: new connections are metered */
+#define SERVICE_REDIS 23
+#define SERVICE_RDP 24
+#define SERVICE_RDP_UDP 25
+#define SERVICE_CS2 26
+#define SERVICE_CSGO 27
+#define SERVICE_SCPSL 28 /* SCP: Secret Laboratory, LiteNetLib */
+#define SERVICE_WIREGUARD 29
+#define SERVICE_QUIC 30
+#define SERVICE_UDP 31 /* any UDP service: every packet is metered */
+#define SERVICE_KINDS 64
 
 struct xdp_service_config {
 	/* Queries, handshakes or new connections of one source, in thousandths a second. 0 = off. */

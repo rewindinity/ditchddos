@@ -51,27 +51,48 @@ it forwards. A packet whose shape the server would refuse is dropped, and what a
 (queries, handshakes, new connections) is metered per source and for all sources together.
 `ditchddos-xdp service NAME rate|packets|total PER_SECOND [BURST]` changes a rate, and `0` turns it
 off. Shapes and rates are taken from published filters or from the protocol itself. Where nobody has
-published a rate, there is none.
+published a rate, there is none, except for `dns`, which has the rate of the older DNS filter.
 
 | Service | Shape that passes | Metered by default | Source |
 | --- | --- | --- | --- |
-| `source` (UDP) | Any packet, except an A2S_INFO query shorter than its fixed text | Queries (`FF FF FF FF`): 10/s, burst 20 per source | [KernelHost, CS2 and Source servers](https://www.kernelhost.com/en/blog/protect-a-cs2-or-source-server-from-ddos) |
+| `cs2`, `csgo`, `source` (UDP) | Any packet, except an A2S_INFO query shorter than its fixed text. `source` is for the other games with A2S queries; each has counters and rates of its own | Queries (`FF FF FF FF`): 10/s, burst 20 per source | [KernelHost, CS2 and Source servers](https://www.kernelhost.com/en/blog/protect-a-cs2-or-source-server-from-ddos) |
+| `scpsl` (UDP, SCP: Secret Laboratory) | LiteNetLib datagrams: a known packet type, and room for the header it needs | — | [LiteNetLib4Mirror](https://github.com/MichalPetryka/LiteNetLib4Mirror), [LiteNetLib](https://github.com/RevenantX/LiteNetLib) (`NetPacket.cs`) |
 | `fivem` (UDP and TCP) | Any packet; out-of-band packets are metered, never refused, since the server list needs them | UDP out-of-band 1/s, burst 3; all UDP 600/s, burst 900; out-of-band in total 2000/s. TCP connections 5/s, burst 16; 20 000/s in total | [fivem-filter-v3](https://github.com/valerisn/fivem-filter-v3), [KernelHost, FiveM](https://www.kernelhost.com/en/blog/protect-a-fivem-server-from-ddos) |
 | `minecraft` (TCP, Java Edition) | A connection whose first data is a valid handshake: length, packet 0, host length, intent 1 to 3 | New connections: 10 in 3 seconds per source | [Minecraft-XDP-eBPF](https://github.com/Outfluencer/Minecraft-XDP-eBPF) |
-| `raknet` (UDP) | Offline messages with the RakNet magic, and connected datagrams | All packets: 300/s, burst 600 per source | [RakNet](https://github.com/facebookarchive/RakNet) (shape), [minecraft-bedrock-xdp-ebpf](https://github.com/upioti/minecraft-bedrock-xdp-ebpf) (rate) |
-| `webrtc` (UDP) | STUN with its cookie and exact length, and DTLS records | — | [RFC 8489](https://www.rfc-editor.org/rfc/rfc8489), [RFC 7983](https://www.rfc-editor.org/rfc/rfc7983), [NetherNet specification](https://github.com/df-mc/nethernet-spec) |
-| `teamspeak` (UDP) | `TS3INIT1` packets only as a client sends them; everything else | — | [ts3init](https://github.com/X4BNet/ts3init_linux_netfilter_module) |
+| `raknet` (UDP, Minecraft Bedrock before 26.60) | Offline messages with the RakNet magic, and connected datagrams | All packets: 400/s, burst 600 per source | [RakNet](https://github.com/facebookarchive/RakNet) (shape), [KernelHost, Bedrock](https://www.kernelhost.com/en/blog/protect-a-minecraft-bedrock-server-from-ddos) (rate) |
+| `webrtc` (UDP, Minecraft Bedrock from 26.60) | STUN with its cookie and exact length, and DTLS records | — | [RFC 8489](https://www.rfc-editor.org/rfc/rfc8489), [RFC 7983](https://www.rfc-editor.org/rfc/rfc7983), [NetherNet specification](https://github.com/df-mc/nethernet-spec) |
+| `teamspeak` (UDP, TeamSpeak 3) | `TS3INIT1` packets only as a client sends them; everything else | All packets: 400/s, burst 800 per source | [ts3init](https://github.com/X4BNet/ts3init_linux_netfilter_module) (shape), [KernelHost, TeamSpeak](https://www.kernelhost.com/en/blog/protect-a-teamspeak-server-from-ddos) (rate) |
 | `openvpn` (UDP) | The opcodes a client sends, with a full first packet | New sessions: 100 in 10 seconds per source | [ssl_pkt.h](https://github.com/OpenVPN/openvpn), [protocol](https://openvpn.net/community-docs/openvpn-protocol) (`connect-freq-initial`) |
-| `mumble` (UDP) | 5 to 1024 bytes | — | [Mumble](https://github.com/mumble-voip/mumble) |
+| `mumble` (UDP) | 5 to 1024 bytes | All packets: 300/s, burst 600 per source | [Mumble](https://github.com/mumble-voip/mumble) (shape), [KernelHost, Mumble](https://www.kernelhost.com/en/blog/protect-a-mumble-server-from-ddos) (rate) |
 | `sip` (UDP) | SIP requests, replies and keepalives | Requests: 16 in 2 seconds per source | [Kamailio](https://github.com/kamailio/kamailio) (`pike` in `etc/kamailio.cfg`) |
+| `wireguard` (UDP) | The four message types with their exact sizes | Handshakes: 2/s, burst 10 per source | [WireGuard](https://www.wireguard.com/protocol/) (shape), [KernelHost, VPN servers](https://www.kernelhost.com/en/blog/protect-a-vpn-server-from-ddos) (rate) |
+| `dns` (UDP) | One question, no answers, opcode QUERY; a response is reflection | Queries: 100/s, burst 200 per source | [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035); the rate is the one of `xdp.protocols` |
+| `quic` (UDP) | Initial packets of at least 1200 bytes, no version negotiation; later packets pass | — | [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000), [RFC 9369](https://www.rfc-editor.org/rfc/rfc9369) |
+| `rdp_udp` (UDP) | An RDP-UDP SYN padded to 1132 to 1232 bytes, never a server's SYN+ACK; later packets pass | — | [MS-RDPEUDP](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/066f9acf-fd57-4f95-ab3f-334e748bab10) |
+| `udp` (UDP) | Everything | All packets: 300/s, burst 600 per source | [KernelHost, Mumble](https://www.kernelhost.com/en/blog/protect-a-mumble-server-from-ddos), the lowest rate it publishes for a UDP service |
+| `dns_tcp` (TCP) | Opens with the length and header of a query | — | [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035), [RFC 7766](https://www.rfc-editor.org/rfc/rfc7766) |
+| `tls` (TCP) | Opens with a TLS record that holds a ClientHello | — | [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446) |
+| `http` (TCP) | Opens with a method in capitals (HTTP/2 with `PRI`), or a PROXY header | — | [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112), [RFC 9113](https://www.rfc-editor.org/rfc/rfc9113) |
+| `redis` (TCP) | Opens with a RESP array or an inline command | — | [Redis protocol](https://redis.io/docs/latest/develop/reference/protocol-spec/) |
+| `rdp` (TCP) | Opens with a TPKT header and an X.224 connection request | — | [MS-RDPBCGR](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/18a27ef9-6f9a-4501-b000-94b1fe3c2c10) |
+| `tcp` (TCP) | Everything | New connections: 60/s, burst 20 per source | [iptables guide](https://kb.mochahost.com/docs/iptables-ddos-protection), whose rule counts all sources together |
 
 - **Minecraft Bedrock.** Clients from version 26.60 connect through NetherNet, which is WebRTC, and no
   longer speak RakNet ([RakNet](https://wiki.bedrock.dev/servers/raknet),
   [NetherNet](https://wiki.bedrock.dev/servers/nethernet)). Use `webrtc` for such a server. `raknet`
   is for older Bedrock servers and for other RakNet games, and drops every NetherNet packet.
-- **RakNet rates.** The published filter this rate comes from looks for the magic at offsets that do
-  not match RakNet's own source; the shape here follows RakNet.
 - **OpenVPN with a static key** has no opcodes. Do not declare such a port.
+- **First bytes over TCP.** `dns_tcp`, `tls`, `http`, `redis`, `rdp` and `minecraft` judge only the
+  first data of a connection whose SYN they saw, so connections from before the filter go on. A SYN
+  that the SYN proxy answers itself is not seen, and neither is that connection. TLS on a Redis port
+  needs `tls`, not `redis`.
+- **DNS and WireGuard** also have filters in `xdp.protocols`, which know the clients of a resolver and
+  the peers of a tunnel. One UDP port takes one of the two.
+- **RDP** has no connection rate on purpose: KernelHost points out that
+  [password guessing stays under any rate](https://www.kernelhost.com/en/blog/protect-rdp-from-ddos-attacks)
+  a real user could live with. Limit the sources that reach it instead.
+- **`tcp` and `udp`** know nothing about the service. Use them where no other preset fits, and raise
+  `udp` for a service that sends more than 300 packets a second per client.
 - **Rates count one address.** Players behind one CGNAT address share them. Run a new service with
   `ditchddos-xdp preset protocol observe` first and compare `ditchddos-xdp service list` over a busy
   evening.
@@ -81,21 +102,23 @@ does for `xdp.protocols`.
 
 ### Sources of the presets
 
-No shape or rate was guessed. What each game and voice preset takes from its source, and where it
+What each game and voice preset takes from its source, and where it
 departs from it:
 
 | Preset | Taken from the source | Set by DitchDDoS |
 | --- | --- | --- |
-| `source` | [KernelHost, CS2 and Source servers](https://www.kernelhost.com/en/blog/protect-a-cs2-or-source-server-from-ddos): 10 queries per second and burst 20 per source | An A2S_INFO query shorter than its fixed text is refused |
+| `cs2`, `csgo`, `source` | [KernelHost, CS2 and Source servers](https://www.kernelhost.com/en/blog/protect-a-cs2-or-source-server-from-ddos): 10 queries per second and burst 20 per source | An A2S_INFO query shorter than its fixed text is refused |
 | `fivem` (UDP) | [fivem-filter-v3](https://github.com/valerisn/fivem-filter-v3) (`packaging/fivem-filter.conf`): `oob-rate` 1, `oob-burst` 3, `global-oob-pps` 2000. [KernelHost, FiveM](https://www.kernelhost.com/en/blog/protect-a-fivem-server-from-ddos): 600 packets per second and burst 900 per source | Burst of the total: 4000 |
 | `fivem_tcp` | [fivem-filter-v3](https://github.com/valerisn/fivem-filter-v3): `syn-rate` 5, `syn-burst` 16, `global-syn-pps` 20000 | Burst of the total: 40 000 |
 | `minecraft` | [Minecraft-XDP-eBPF](https://github.com/Outfluencer/Minecraft-XDP-eBPF): the handshake check, `hit_count` 10 in `hit_count_reset_secs` 3 | A bucket that refills steadily instead of a fixed window |
-| `raknet` | [RakNet](https://github.com/facebookarchive/RakNet): message numbers and the 16-byte magic. [minecraft-bedrock-xdp-ebpf](https://github.com/upioti/minecraft-bedrock-xdp-ebpf) (`config/init.go`): `limit` 300 packets per second per source | Burst: 600 |
+| `raknet` | [RakNet](https://github.com/facebookarchive/RakNet): message numbers and the 16-byte magic. [KernelHost, Bedrock](https://www.kernelhost.com/en/blog/protect-a-minecraft-bedrock-server-from-ddos): 400 packets per second and burst 600 per source. [minecraft-bedrock-xdp-ebpf](https://github.com/upioti/minecraft-bedrock-xdp-ebpf) uses 300 | — |
+| `scpsl` | [LiteNetLib4Mirror](https://github.com/MichalPetryka/LiteNetLib4Mirror) and [LiteNetLib](https://github.com/RevenantX/LiteNetLib): 19 packet types, header lengths of channel and fragment packets | No rate: nobody publishes one. Packet types are numbered differently between versions, so connection requests are not metered |
 | `webrtc` | [NetherNet specification](https://github.com/df-mc/nethernet-spec), [RFC 8489](https://www.rfc-editor.org/rfc/rfc8489) (STUN), [RFC 7983](https://www.rfc-editor.org/rfc/rfc7983) (telling STUN from DTLS) | No rate |
-| `teamspeak` | [ts3init](https://github.com/X4BNet/ts3init_linux_netfilter_module): header and commands of a client's `TS3INIT1` packets | No rate |
-| `mumble` | [Mumble](https://github.com/mumble-voip/mumble) (`MumbleProtocol.h`): `MAX_UDP_PACKET_SIZE` 1024 | No rate |
+| `teamspeak` | [ts3init](https://github.com/X4BNet/ts3init_linux_netfilter_module): header and commands of a client's `TS3INIT1` packets. [KernelHost, TeamSpeak](https://www.kernelhost.com/en/blog/protect-a-teamspeak-server-from-ddos): 400 packets per second and burst 800 per source | — |
+| `mumble` | [Mumble](https://github.com/mumble-voip/mumble) (`MumbleProtocol.h`): `MAX_UDP_PACKET_SIZE` 1024. [KernelHost, Mumble](https://www.kernelhost.com/en/blog/protect-a-mumble-server-from-ddos): 300 packets per second and burst 600 per source | — |
 
-The rates are starting points of other operators, not measurements of your server. Change them with
+The table under [Service filters](#service-filters) links the sources of the TCP and UDP presets. The
+rates are starting points of other operators, not measurements of your server. Change them with
 `ditchddos-xdp service` or `xdp.services.rates`.
 
 ## TCP state

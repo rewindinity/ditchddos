@@ -50,7 +50,6 @@
     "Deleted the target": "Objetivo eliminado",
     "Drop automatically": "Descartar automáticamente",
     "Drops ACK, RST and FIN floods: segments of connections nobody opened, to this host or through it.": "Descarta inundaciones ACK, RST y FIN: segmentos de conexiones que nadie abrió, hacia este host o a través de él.",
-    "Drops packets the service would never accept and limits its queries. Shapes and rates come from published filters.": "Descarta paquetes que el servicio nunca aceptaría y limita sus consultas. Las formas y tasas proceden de filtros publicados.",
     "E-mail addresses": "Direcciones de correo",
     "Empty uses the host's value.": "Vacío usa el valor del host.",
     "Every port": "Todos los puertos",
@@ -65,7 +64,6 @@
     "Form or JSON field": "Campo de formulario o JSON",
     "Forwarded connections are not recorded": "Las conexiones reenviadas no se registran",
     "From any address. 0 switches this off.": "Desde cualquier dirección. 0 lo desactiva.",
-    "Game and voice servers": "Servidores de juegos y voz",
     "HTTP Basic user": "Usuario de HTTP Basic",
     "HTTP version": "Versión de HTTP",
     "HTTP/2 fingerprint": "Huella HTTP/2",
@@ -128,7 +126,6 @@
     "Queries or connections per second, in total": "Consultas o conexiones por segundo, en total",
     "Queries or connections per second, one source": "Consultas o conexiones por segundo, un origen",
     "Query": "Query",
-    "RakNet (Bedrock before 26.60)": "RakNet (Bedrock antes de 26.60)",
     "Rates": "Tasas",
     "Redirect URL to register": "URL de redirección que registrar",
     "Refused": "Rechazadas",
@@ -151,7 +148,6 @@
     "Sign-in with OpenID Connect": "Inicio de sesión con OpenID Connect",
     "Silent connections stay known for (seconds)": "Las conexiones silenciosas se recuerdan durante (segundos)",
     "Skip the TCP state filter": "Omitir el filtro de estado TCP",
-    "Source engine, A2S queries": "Motor Source, consultas A2S",
     "Source not allowed": "Origen no permitido",
     "Source port": "Puerto de origen",
     "Sources and nodes": "Orígenes y nodos",
@@ -180,7 +176,6 @@
     "Version 2 (binary)": "Versión 2 (binaria)",
     "Version 2, on every datagram": "Versión 2, en cada datagrama",
     "Wait for a backend (seconds)": "Esperar a un backend (segundos)",
-    "WebRTC (Bedrock from 26.60)": "WebRTC (Bedrock desde 26.60)",
     "While a flood lasts, what its packets share and normal ones lack becomes a signature here.": "Mientras dura una inundación, lo que comparten sus paquetes y falta en los normales se convierte aquí en una firma.",
     "Who gets in": "Quién entra",
     "Who may open this site": "Quién puede abrir este sitio",
@@ -211,15 +206,27 @@
     " · XDP only while XDP enforces it": " · solo en XDP mientras XDP lo aplique",
     " · already an ASN set": " · ya es un conjunto ASN",
     " · from source {source}": " · de la fuente {source}",
-    " · {n} left out for matching browsers": {"one": " · {n} omitido por coincidir con navegadores", "other": " · {n} omitidos por coincidir con navegadores"},
-    " · {n} patterns": {"one": " · {n} patrón", "other": " · {n} patrones"},
-    " · {n} unreadable": {"one": " · {n} ilegible", "other": " · {n} ilegibles"},
+    " · {n} left out for matching browsers": {
+      "one": " · {n} omitido por coincidir con navegadores",
+      "other": " · {n} omitidos por coincidir con navegadores"
+    },
+    " · {n} patterns": {
+      "one": " · {n} patrón",
+      "other": " · {n} patrones"
+    },
+    " · {n} unreadable": {
+      "one": " · {n} ilegible",
+      "other": " · {n} ilegibles"
+    },
     "\"{line}\" is not code=source.": "«{line}» no tiene la forma código=fuente.",
     "(no name)": "(sin nombre)",
     ", also on {nodes}": ", también en {nodes}",
     ", largest {shown} shown": ", se muestran los {shown} mayores",
     ", now {current}": ", ahora {current}",
-    ", plus {n} packets dropped by XDP": {"one": ", más {n} paquete descartado por XDP", "other": ", más {n} paquetes descartados por XDP"},
+    ", plus {n} packets dropped by XDP": {
+      "one": ", más {n} paquete descartado por XDP",
+      "other": ", más {n} paquetes descartados por XDP"
+    },
     ", skipped as unreadable: {skipped}": ", omitidos por ilegibles: {skipped}",
     ", two-factor": ", dos factores",
     ", unreadable rows: {rows}": ", filas ilegibles: {rows}",
@@ -900,7 +907,10 @@
     "Every visitor without a clearance is challenged, and rate limits are tighter, on this domain.": "Se desafía a todo visitante sin autorización en este dominio, y los límites de tasa son más estrictos.",
     "Every week": "Cada semana",
     "Every {choice}": "Cada {choice}",
-    "Every {n} hours": {"one": "Cada hora", "other": "Cada {n} horas"},
+    "Every {n} hours": {
+      "one": "Cada hora",
+      "other": "Cada {n} horas"
+    },
     "Everyone else": "Todos los demás",
     "Everyone else without a clearance": "Todos los demás sin autorización",
     "Everything": "Todo",
@@ -911,10 +921,16 @@
     "Exemptions": "Exenciones",
     "Expired": "Caducado",
     "Expired or missing": "Caducado o ausente",
-    "Expired {n} days ago": {"one": "Caducó hace {n} día", "other": "Caducó hace {n} días"},
+    "Expired {n} days ago": {
+      "one": "Caducó hace {n} día",
+      "other": "Caducó hace {n} días"
+    },
     "Expires": "Caduca",
     "Expiring soon": "Caduca pronto",
-    "Expiring soon, {n} days left": {"one": "Caduca pronto, queda {n} día", "other": "Caduca pronto, quedan {n} días"},
+    "Expiring soon, {n} days left": {
+      "one": "Caduca pronto, queda {n} día",
+      "other": "Caduca pronto, quedan {n} días"
+    },
     "Expiring within 14 days": "Caduca en 14 días o menos",
     "Export": "Exportar",
     "Export .csv": "Exportar .csv",
@@ -1039,7 +1055,10 @@
     "Health check failing": "La comprobación de estado falla",
     "Health check path": "Ruta de la comprobación de estado",
     "Healthy": "Correcto",
-    "Healthy, {n} days left": {"one": "Correcto, queda {n} día", "other": "Correcto, quedan {n} días"},
+    "Healthy, {n} days left": {
+      "one": "Correcto, queda {n} día",
+      "other": "Correcto, quedan {n} días"
+    },
     "Held": "Retenido",
     "Held for review": "Retenido para revisión",
     "Hide secrets": "Ocultar secretos",
@@ -1701,7 +1720,10 @@
     "Remove {name}?": "¿Quitar {name}?",
     "Removed {listed} and {removed}": "Quitados {listed} y {removed}",
     "Removed {name}": "{name} quitado",
-    "Removed {n} bans": {"one": "Quitado {n} baneo", "other": "Quitados {n} baneos"},
+    "Removed {n} bans": {
+      "one": "Quitado {n} baneo",
+      "other": "Quitados {n} baneos"
+    },
     "Renaming moves every rule with it. Point the new name's DNS at the cluster first.": "Renombrar mueve todas las reglas con él. Apunte primero el DNS del nuevo nombre al clúster.",
     "Renew": "Renovar",
     "Renew automatically": "Renovar automáticamente",
@@ -1799,7 +1821,10 @@
     "SYN packets per source": "Paquetes SYN por fuente",
     "SYN proxy": "Proxy SYN",
     "SYN proxy: budget and bad cookies": "Proxy SYN: presupuesto y cookies inválidas",
-    "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} and /{v6_prefix}, {n} reflector ports": {"one": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} y /{v6_prefix}, {n} puerto reflector", "other": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} y /{v6_prefix}, {n} puertos reflectores"},
+    "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} and /{v6_prefix}, {n} reflector ports": {
+      "one": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} y /{v6_prefix}, {n} puerto reflector",
+      "other": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} y /{v6_prefix}, {n} puertos reflectores"
+    },
     "SYN-ACK budget (per second)": "Presupuesto de SYN-ACK (por segundo)",
     "SYN-ACK burst": "Ráfaga de SYN-ACK",
     "SYN-ACKs sent": "SYN-ACK enviados",
@@ -1842,7 +1867,10 @@
     "Saved trusted networks": "Redes de confianza guardadas",
     "Saved with your account, so another browser looks the same after you sign in. The page width stays in this browser.": "Se guarda con su cuenta, así que otro navegador se ve igual tras iniciar sesión. El ancho de página se queda en este navegador.",
     "Saved {name}": "{name} guardado",
-    "Saved {name} with {n} entries": {"one": "{name} guardado con {n} entrada", "other": "{name} guardado con {n} entradas"},
+    "Saved {name} with {n} entries": {
+      "one": "{name} guardado con {n} entrada",
+      "other": "{name} guardado con {n} entradas"
+    },
     "Saved. Leave empty to keep it.": "Guardado. Déjelo vacío para conservarlo.",
     "Scan the code, or type the key by hand, then enter the six digits it shows.": "Escanee el código o escriba la clave a mano y luego introduzca los seis dígitos que muestre.",
     "Scan with your authenticator": "Escanee con su autenticador",
@@ -2176,11 +2204,17 @@
     "Under Attack on every domain": "Under Attack en todos los dominios",
     "Under Attack on {domain}": "Under Attack en {domain}",
     "Under Attack on {nodes}": "Under Attack en {nodes}",
-    "Under Attack on {n} domains": {"one": "Under Attack en {n} dominio", "other": "Under Attack en {n} dominios"},
+    "Under Attack on {n} domains": {
+      "one": "Under Attack en {n} dominio",
+      "other": "Under Attack en {n} dominios"
+    },
     "Under Attack settings": "Ajustes de Under Attack",
     "Under Attack, {how}, {until}{others}": "Under Attack, {how}, {until}{others}",
     "Under Attack: {domain}": "Under Attack: {domain}",
-    "Under Attack: {n} domains": {"one": "Under Attack: {n} dominio", "other": "Under Attack: {n} dominios"},
+    "Under Attack: {n} domains": {
+      "one": "Under Attack: {n} dominio",
+      "other": "Under Attack: {n} dominios"
+    },
     "Undersized Initial packets on UDP port 443.": "Paquetes Initial demasiado pequeños en el puerto UDP 443.",
     "Unit": "Unidad",
     "Unknown": "Desconocido",
@@ -2348,7 +2382,10 @@
     "attached to an interface": "conectado a una interfaz",
     "attached to no interface": "sin conectar a ninguna interfaz",
     "attached to {interfaces}": "conectado a {interfaces}",
-    "authenticator app, {n} recovery codes left": {"one": "app de autenticación, queda {n} código de recuperación", "other": "app de autenticación, quedan {n} códigos de recuperación"},
+    "authenticator app, {n} recovery codes left": {
+      "one": "app de autenticación, queda {n} código de recuperación",
+      "other": "app de autenticación, quedan {n} códigos de recuperación"
+    },
     "automatic": "automático",
     "bans": "baneos",
     "bans enforced at L7": "baneos aplicados en L7",
@@ -2379,8 +2416,14 @@
     "guards removed {bogons} non-global, {kept} protected, {broad} too broad": "las salvaguardas quitaron {bogons} no globales, {kept} protegidas, {broad} demasiado amplias",
     "holds one of": "contiene uno de",
     "hours": "horas",
-    "in the last {n} days": {"one": "en el último {n} día", "other": "en los últimos {n} días"},
-    "in the last {n} hours": {"one": "en la última {n} hora", "other": "en las últimas {n} horas"},
+    "in the last {n} days": {
+      "one": "en el último {n} día",
+      "other": "en los últimos {n} días"
+    },
+    "in the last {n} hours": {
+      "one": "en la última {n} hora",
+      "other": "en las últimas {n} horas"
+    },
     "ipinfo.io token": "Token de ipinfo.io",
     "ipinfo.io token removed": "Token de ipinfo.io eliminado",
     "is": "es",
@@ -2388,8 +2431,14 @@
     "is not one of": "no es ninguno de",
     "is one of": "es uno de",
     "just now": "ahora mismo",
-    "last {n} days": {"one": "último {n} día", "other": "últimos {n} días"},
-    "last {n} hours": {"one": "última {n} hora", "other": "últimas {n} horas"},
+    "last {n} days": {
+      "one": "último {n} día",
+      "other": "últimos {n} días"
+    },
+    "last {n} hours": {
+      "one": "última {n} hora",
+      "other": "últimas {n} horas"
+    },
     "lasted {duration}": "duró {duration}",
     "let through": "dejado pasar",
     "matches regex": "coincide con regex",
@@ -2481,7 +2530,10 @@
     "{label}: challenge type": "{label}: tipo de desafío",
     "{label}: {requests} requests, {stopped} stopped": "{label}: {requests} solicitudes, {stopped} detenidas",
     "{layer}, on {nodes}": "{layer}, en {nodes}",
-    "{mode}, {n} days before expiry": {"one": "{mode}, {n} día antes de caducar", "other": "{mode}, {n} días antes de caducar"},
+    "{mode}, {n} days before expiry": {
+      "one": "{mode}, {n} día antes de caducar",
+      "other": "{mode}, {n} días antes de caducar"
+    },
     "{name} added; its set is being fetched": "{name} añadido; se está descargando su conjunto",
     "{name} is no longer configured.": "{name} ya no está configurado.",
     "{name}, threat feed": "{name}, feed de amenazas",
@@ -2492,28 +2544,94 @@
     "{node} uses the shared limits": "{node} usa los límites compartidos",
     "{node}: {dropped} since its maps were created, on {where}": "{node}: {dropped} desde que se crearon sus mapas, en {where}",
     "{not_loaded} did not fit in the map": "{not_loaded} no cupo en el mapa",
-    "{n} active bans": {"one": "{n} baneo activo", "other": "{n} baneos activos"},
-    "{n} addresses": {"one": "{n} dirección", "other": "{n} direcciones"},
-    "{n} addresses added to {set}": {"one": "{n} dirección añadida a {set}", "other": "{n} direcciones añadidas a {set}"},
-    "{n} backends": {"one": "{n} backend", "other": "{n} backends"},
-    "{n} bans are recorded, but no XDP program is attached to an interface.": {"one": "Hay {n} baneo registrado, pero ningún programa XDP está conectado a una interfaz.", "other": "Hay {n} baneos registrados, pero ningún programa XDP está conectado a una interfaz."},
-    "{n} changes": {"one": "{n} cambio", "other": "{n} cambios"},
-    "{n} countries": {"one": "{n} país", "other": "{n} países"},
-    "{n} days left": {"one": "queda {n} día", "other": "quedan {n} días"},
-    "{n} entries": {"one": "{n} entrada", "other": "{n} entradas"},
-    "{n} failures in a row": {"one": "{n} fallo seguido", "other": "{n} fallos seguidos"},
-    "{n} files": {"one": "{n} archivo", "other": "{n} archivos"},
-    "{n} listed bans": {"one": "{n} baneo listado", "other": "{n} baneos listados"},
-    "{n} objects, {size}": {"one": "{n} objeto, {size}", "other": "{n} objetos, {size}"},
-    "{n} packets": {"one": "{n} paquete", "other": "{n} paquetes"},
-    "{n} packets dropped": {"one": "{n} paquete descartado", "other": "{n} paquetes descartados"},
-    "{n} packets dropped {range}.{started}": {"one": "{n} paquete descartado {range}.{started}", "other": "{n} paquetes descartados {range}.{started}"},
-    "{n} passkeys": {"one": "{n} passkey", "other": "{n} passkeys"},
-    "{n} requests {range}": {"one": "{n} solicitud {range}", "other": "{n} solicitudes {range}"},
-    "{n} rows": {"one": "{n} fila", "other": "{n} filas"},
-    "{n} sets": {"one": "{n} conjunto", "other": "{n} conjuntos"},
-    "{n} settings": {"one": "{n} ajuste", "other": "{n} ajustes"},
-    "{n} patterns match ordinary browsers": {"one": "{n} patrón coincide con navegadores normales", "other": "{n} patrones coinciden con navegadores normales"},
+    "{n} active bans": {
+      "one": "{n} baneo activo",
+      "other": "{n} baneos activos"
+    },
+    "{n} addresses": {
+      "one": "{n} dirección",
+      "other": "{n} direcciones"
+    },
+    "{n} addresses added to {set}": {
+      "one": "{n} dirección añadida a {set}",
+      "other": "{n} direcciones añadidas a {set}"
+    },
+    "{n} backends": {
+      "one": "{n} backend",
+      "other": "{n} backends"
+    },
+    "{n} bans are recorded, but no XDP program is attached to an interface.": {
+      "one": "Hay {n} baneo registrado, pero ningún programa XDP está conectado a una interfaz.",
+      "other": "Hay {n} baneos registrados, pero ningún programa XDP está conectado a una interfaz."
+    },
+    "{n} changes": {
+      "one": "{n} cambio",
+      "other": "{n} cambios"
+    },
+    "{n} countries": {
+      "one": "{n} país",
+      "other": "{n} países"
+    },
+    "{n} days left": {
+      "one": "queda {n} día",
+      "other": "quedan {n} días"
+    },
+    "{n} entries": {
+      "one": "{n} entrada",
+      "other": "{n} entradas"
+    },
+    "{n} failures in a row": {
+      "one": "{n} fallo seguido",
+      "other": "{n} fallos seguidos"
+    },
+    "{n} files": {
+      "one": "{n} archivo",
+      "other": "{n} archivos"
+    },
+    "{n} listed bans": {
+      "one": "{n} baneo listado",
+      "other": "{n} baneos listados"
+    },
+    "{n} objects, {size}": {
+      "one": "{n} objeto, {size}",
+      "other": "{n} objetos, {size}"
+    },
+    "{n} packets": {
+      "one": "{n} paquete",
+      "other": "{n} paquetes"
+    },
+    "{n} packets dropped": {
+      "one": "{n} paquete descartado",
+      "other": "{n} paquetes descartados"
+    },
+    "{n} packets dropped {range}.{started}": {
+      "one": "{n} paquete descartado {range}.{started}",
+      "other": "{n} paquetes descartados {range}.{started}"
+    },
+    "{n} passkeys": {
+      "one": "{n} passkey",
+      "other": "{n} passkeys"
+    },
+    "{n} requests {range}": {
+      "one": "{n} solicitud {range}",
+      "other": "{n} solicitudes {range}"
+    },
+    "{n} rows": {
+      "one": "{n} fila",
+      "other": "{n} filas"
+    },
+    "{n} sets": {
+      "one": "{n} conjunto",
+      "other": "{n} conjuntos"
+    },
+    "{n} settings": {
+      "one": "{n} ajuste",
+      "other": "{n} ajustes"
+    },
+    "{n} patterns match ordinary browsers": {
+      "one": "{n} patrón coincide con navegadores normales",
+      "other": "{n} patrones coinciden con navegadores normales"
+    },
     "{rate} packets/s": "{rate} paquetes/s",
     "{rate} req/s": "{rate} sol./s",
     "{rate} req/s, {blocked} blocked": "{rate} sol./s, {blocked} bloqueadas",
@@ -2562,10 +2680,22 @@
     "Accept only from": "Aceptar solo desde",
     "Addresses or subnets, one per line. Empty accepts any address the panel lets in.": "Direcciones o subredes, una por línea. Vacío acepta cualquier dirección que el panel admita.",
     "The secret stays the same; only what the token may do changes.": "El secreto sigue siendo el mismo; solo cambia lo que el token puede hacer.",
-    "Changes {n} areas": {"one": "Cambia {n} área", "other": "Cambia {n} áreas"},
-    "Reads {n} areas": {"one": "Lee {n} área", "other": "Lee {n} áreas"},
-    "{n} domains": {"one": "{n} dominio", "other": "{n} dominios"},
-    "{n} networks": {"one": "{n} red", "other": "{n} redes"},
+    "Changes {n} areas": {
+      "one": "Cambia {n} área",
+      "other": "Cambia {n} áreas"
+    },
+    "Reads {n} areas": {
+      "one": "Lee {n} área",
+      "other": "Lee {n} áreas"
+    },
+    "{n} domains": {
+      "one": "{n} dominio",
+      "other": "{n} dominios"
+    },
+    "{n} networks": {
+      "one": "{n} red",
+      "other": "{n} redes"
+    },
     "Host firewall": "Cortafuegos del host",
     "Service filters": "Filtros de servicios",
     "Which inbound ports are open, and the filters of services besides the web stack.": "Qué puertos de entrada están abiertos y los filtros de servicios aparte de la pila web.",
@@ -2761,8 +2891,14 @@
     "Path prefixes": "Prefijos de ruta",
     "Largest body checked (bytes)": "Cuerpo más grande comprobado (bytes)",
     "The contract of this domain's API, who may call it and how often per caller.": "El contrato de la API de este dominio, quién puede llamarla y con qué frecuencia por llamante.",
-    "{n} endpoints": {"one": "{n} endpoint", "other": "{n} endpoints"},
-    "Imported {n} endpoints": {"one": "Importado {n} endpoint", "other": "Importados {n} endpoints"},
+    "{n} endpoints": {
+      "one": "{n} endpoint",
+      "other": "{n} endpoints"
+    },
+    "Imported {n} endpoints": {
+      "one": "Importado {n} endpoint",
+      "other": "Importados {n} endpoints"
+    },
     "OWASP CRS rules": "Reglas OWASP CRS",
     "A subset of the OWASP Core Rule Set with anomaly scoring: each matching rule adds to a score, and a request that reaches the threshold is refused.": "Un subconjunto del OWASP Core Rule Set con puntuación de anomalías: cada regla que coincide suma a una puntuación y se rechaza la petición que alcanza el umbral.",
     "Paranoia level": "Nivel de paranoia",
@@ -2849,7 +2985,10 @@
     "Add an AS by number, here or from a request log row, or make a group.": "Añade un AS por su número, aquí o desde una fila del registro de solicitudes, o crea un grupo.",
     "Add as a group": "Añadir como grupo",
     "Added group:{name}; its AS are being fetched": "group:{name} añadido; se están obteniendo sus AS",
-    "Added {n} rules": {"one": "{n} regla añadida", "other": "{n} reglas añadidas"},
+    "Added {n} rules": {
+      "one": "{n} regla añadida",
+      "other": "{n} reglas añadidas"
+    },
     "Add rules": "Añadir reglas",
     "A group name is letters, digits, - and _.": "Un nombre de grupo lleva letras, dígitos, - y _.",
     "Any separators: one per line, comma lists, or rows pasted from a CSV file.": "Cualquier separador: uno por línea, listas con comas o filas pegadas desde un archivo CSV.",
@@ -2872,14 +3011,23 @@
     "Members": "Miembros",
     "Members that no other group or the AS list names are no longer fetched. WAF rules and XDP lists that name the group stop matching.": "Los miembros que no nombra ningún otro grupo ni la lista de AS dejan de obtenerse. Las reglas WAF y las listas XDP que nombran el grupo dejan de coincidir.",
     "Name at least one AS.": "Indica al menos un AS.",
-    "{n} AS": {"one": "{n} AS", "other": "{n} AS"},
-    "{n} AS that only groups name are hidden.": {"one": "{n} AS que solo nombra un grupo está oculto.", "other": "{n} AS que solo nombran grupos están ocultos."},
+    "{n} AS": {
+      "one": "{n} AS",
+      "other": "{n} AS"
+    },
+    "{n} AS that only groups name are hidden.": {
+      "one": "{n} AS que solo nombra un grupo está oculto.",
+      "other": "{n} AS que solo nombran grupos están ocultos."
+    },
     "New group": "Grupo nuevo",
     "No certificate: the domain answers over plain HTTP only.": "Sin certificado: el dominio solo responde por HTTP sin cifrar.",
     "No certificate yet": "Aún sin certificado",
     "None (HTTP only)": "Ninguno (solo HTTP)",
     "Nothing matches": "Nada coincide",
-    "{n} rules read": {"one": "{n} regla leída", "other": "{n} reglas leídas"},
+    "{n} rules read": {
+      "one": "{n} regla leída",
+      "other": "{n} reglas leídas"
+    },
     "Paste rules": "Pegar reglas",
     "Paste rules copied from another domain or panel, as text or as the JSON of config.json. They are added below the rules you have; save the domain to apply them.": "Pega reglas copiadas de otro dominio o panel, como texto o como el JSON de config.json. Se añaden debajo de tus reglas; guarda el dominio para aplicarlas.",
     "Referer header": "Cabecera Referer",
@@ -3146,7 +3294,10 @@
     "Busiest addresses": "Direcciones más activas",
     "Refresh every 5 seconds": "Actualizar cada 5 segundos",
     "Also carries {domains}": "También lleva {domains}",
-    "{n} connections": {"one": "{n} conexión", "other": "{n} conexiones"},
+    "{n} connections": {
+      "one": "{n} conexión",
+      "other": "{n} conexiones"
+    },
     "{shown} of {matching} shown": "{shown} de {matching} mostradas",
     "No open connections for this domain.": "No hay conexiones abiertas para este dominio.",
     "No connection matches.": "Ninguna conexión coincide.",
@@ -3343,7 +3494,15 @@
     "Every domain on every node": "Cada dominio en cada nodo",
     "{node} (takes the whole configuration)": "{node} (toma toda la configuración)",
     "Nodes that get it": "Nodos que lo reciben",
-    "Ticked are the nodes set to get domains added later. You can change this later in Clusters, under Synchronization.": "Están marcados los nodos configurados para recibir los dominios añadidos después. Puede cambiarlo más tarde en Clústeres, en Sincronización."
+    "Ticked are the nodes set to get domains added later. You can change this later in Clusters, under Synchronization.": "Están marcados los nodos configurados para recibir los dominios añadidos después. Puede cambiarlo más tarde en Clústeres, en Sincronización.",
+    "Other Source games, A2S queries": "Otros juegos Source, consultas A2S",
+    "Minecraft Bedrock before 26.60 (RakNet)": "Minecraft Bedrock anterior a 26.60 (RakNet)",
+    "Minecraft Bedrock from 26.60 (WebRTC)": "Minecraft Bedrock desde 26.60 (WebRTC)",
+    "Any TCP service": "Cualquier servicio TCP",
+    "Any UDP service": "Cualquier servicio UDP",
+    "Games and voice": "Juegos y voz",
+    "Service presets": "Ajustes predefinidos de servicios",
+    "Drops packets the service would never accept and limits its queries. Shapes and rates come from published filters and protocol documents.": "Descarta los paquetes que el servicio nunca aceptaría y limita sus consultas. Las formas y los límites proceden de filtros publicados y documentos de protocolo."
   },
   "server": {
     "Access is limited": "El acceso está limitado",
@@ -3427,7 +3586,10 @@
     "The XDP program drops banned addresses again.": "El programa XDP vuelve a descartar las direcciones baneadas.",
     "The node has not taken the panel's configuration for {duration}: {reason}": "El nodo no ha tomado la configuración del panel durante {duration}: {reason}",
     "The node runs the panel's configuration again.": "El nodo vuelve a usar la configuración del panel.",
-    "The panel has not reached this node for {n} polls: {error}": {"one": "El panel no ha alcanzado este nodo en {n} sondeo: {error}", "other": "El panel no ha alcanzado este nodo en {n} sondeos: {error}"},
+    "The panel has not reached this node for {n} polls: {error}": {
+      "one": "El panel no ha alcanzado este nodo en {n} sondeo: {error}",
+      "other": "El panel no ha alcanzado este nodo en {n} sondeos: {error}"
+    },
     "The panel reaches this node again.": "El panel vuelve a alcanzar este nodo.",
     "The request could not be completed.": "No se pudo completar la solicitud.",
     "The upstream origin server is currently unreachable.": "El servidor de origen está inaccesible en este momento.",
@@ -3458,7 +3620,10 @@
     "blocked/s": "bloqueadas/s",
     "challenged/s": "desafiadas/s",
     "challenges": "desafíos",
-    "failed {n} times in a row": {"one": "falló {n} vez seguida", "other": "falló {n} veces seguidas"},
+    "failed {n} times in a row": {
+      "one": "falló {n} vez seguida",
+      "other": "falló {n} veces seguidas"
+    },
     "has not updated for three of its intervals": "no se ha actualizado en tres de sus intervalos",
     "network lists": "listas de redes",
     "none: requests reached the backend": "ninguno: las solicitudes llegaron al backend",
@@ -3477,7 +3642,10 @@
     "Solve a puzzle": "Resolver un rompecabezas",
     "XDP does not cover every interface on {node}": "XDP no cubre todas las interfaces de {node}",
     "XDP filters, but {interfaces} has an address and no XDP program, so L7 also checks bans for traffic arriving there. Attach XDP to it, or list it under Internal interfaces on the XDP filtering page if no outside traffic arrives on it.": "XDP filtra, pero {interfaces} tiene una dirección y ningún programa XDP, así que L7 también comprueba los bloqueos del tráfico que llega allí. Conecte XDP a ella o añádala en Interfaces internas en la página de filtrado XDP si no le llega tráfico exterior.",
-    "About {n} visitors are ahead of you.": {"one": "Hay unas {n} persona delante de usted.", "other": "Hay unas {n} personas delante de usted."},
+    "About {n} visitors are ahead of you.": {
+      "one": "Hay unas {n} persona delante de usted.",
+      "other": "Hay unas {n} personas delante de usted."
+    },
     "Next check in {seconds} seconds.": "Próxima comprobación en {seconds} segundos.",
     "The site has more visitors than it can serve right now, so you wait your turn here. This page checks again by itself; keep it open.": "El sitio tiene ahora más visitantes de los que puede atender, así que espere aquí su turno. Esta página vuelve a comprobar sola; manténgala abierta.",
     "The site is busy. Try again in {seconds} seconds.": "El sitio está ocupado. Inténtelo de nuevo en {seconds} segundos.",

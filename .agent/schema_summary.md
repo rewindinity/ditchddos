@@ -475,12 +475,12 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct TargetProfile (L89): {name: String, matches: Vec<TargetMatch>, observe: bool, limits: XdpLimitsOverride, presets: BTreeMap<String, bool>, ignore_host_lists: bool, deny: TargetSources, allow: TargetSources, allow_only: bool, syn_reset: bool, skip_tcp_state: bool}
 - enum ObservableMode [rename_all=snake_case] (L117): Off | Observe | On
 - struct TcpStateConfig (L127): {mode: ObservableMode, unknown_pps: u64, unknown_burst: u64, flow_idle_secs: u64, learn_secs: u64}
-- enum ServiceKind [rename_all=snake_case] (L155): Source | Fivem | Minecraft | Raknet | Webrtc | Teamspeak | Openvpn | Mumble | Sip
-- struct ServiceRates (L175): {rate: f64, burst: u64, packets: u64, packets_burst: u64, total: u64, total_burst: u64}
-- struct ServiceEntry (L282): {service: ServiceKind, ports: Vec<PortRange>}
-- struct ServicesConfig (L291): {entries: Vec<ServiceEntry>, rates: BTreeMap<ServiceKind, ServiceRates>, fivem_tcp: Option<ServiceRates>}
-- enum L3SignatureMode [rename_all=snake_case] (L333): Off | Suggest | Enforce
-- struct L3SignatureConfig (L345): {mode: L3SignatureMode, linger_secs: u64}
+- enum ServiceKind [rename_all=snake_case] (L155): Source | Fivem | Minecraft | Raknet | Webrtc | Teamspeak | Openvpn | Mumble | Sip | Cs2 | Csgo | Scpsl | Dns | DnsTcp | Tls | Http | Redis | Rdp | RdpUdp | Wireguard | Quic | Tcp | Udp
+- struct ServiceRates (L194): {rate: f64, burst: u64, packets: u64, packets_burst: u64, total: u64, total_burst: u64}
+- struct ServiceEntry (L362): {service: ServiceKind, ports: Vec<PortRange>}
+- struct ServicesConfig (L371): {entries: Vec<ServiceEntry>, rates: BTreeMap<ServiceKind, ServiceRates>, fivem_tcp: Option<ServiceRates>}
+- enum L3SignatureMode [rename_all=snake_case] (L413): Off | Suggest | Enforce
+- struct L3SignatureConfig (L425): {mode: L3SignatureMode, linger_secs: u64}
 
 ### ditchddos-l7/src/config/streams.rs
 - enum StreamProtocol [rename_all=lowercase] (L14): Tcp | Udp

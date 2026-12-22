@@ -50,7 +50,6 @@
     "Deleted the target": "Cíl smazán",
     "Drop automatically": "Zahazovat automaticky",
     "Drops ACK, RST and FIN floods: segments of connections nobody opened, to this host or through it.": "Zahazuje záplavy ACK, RST a FIN: segmenty spojení, která nikdo neotevřel, k tomuto hostiteli nebo skrz něj.",
-    "Drops packets the service would never accept and limits its queries. Shapes and rates come from published filters.": "Zahazuje pakety, které by služba nikdy nepřijala, a omezuje její dotazy. Tvary a limity pocházejí z publikovaných filtrů.",
     "E-mail addresses": "E-mailové adresy",
     "Empty uses the host's value.": "Prázdné pole použije hodnotu hostitele.",
     "Every port": "Každý port",
@@ -65,7 +64,6 @@
     "Form or JSON field": "Pole formuláře nebo JSON",
     "Forwarded connections are not recorded": "Přeposílaná spojení se nezaznamenávají",
     "From any address. 0 switches this off.": "Z libovolné adresy. 0 to vypne.",
-    "Game and voice servers": "Herní a hlasové servery",
     "HTTP Basic user": "Uživatel HTTP Basic",
     "HTTP version": "Verze HTTP",
     "HTTP/2 fingerprint": "Otisk HTTP/2",
@@ -128,7 +126,6 @@
     "Queries or connections per second, in total": "Dotazy nebo spojení za sekundu, celkem",
     "Queries or connections per second, one source": "Dotazy nebo spojení za sekundu z jednoho zdroje",
     "Query": "Query",
-    "RakNet (Bedrock before 26.60)": "RakNet (Bedrock před 26.60)",
     "Rates": "Limity",
     "Redirect URL to register": "Adresa přesměrování k registraci",
     "Refused": "Odmítnuto",
@@ -151,7 +148,6 @@
     "Sign-in with OpenID Connect": "Přihlášení přes OpenID Connect",
     "Silent connections stay known for (seconds)": "Tichá spojení zůstávají známá (sekundy)",
     "Skip the TCP state filter": "Přeskočit filtr stavu TCP",
-    "Source engine, A2S queries": "Engine Source, dotazy A2S",
     "Source not allowed": "Zdroj není povolen",
     "Source port": "Zdrojový port",
     "Sources and nodes": "Zdroje a uzly",
@@ -180,7 +176,6 @@
     "Version 2 (binary)": "Verze 2 (binární)",
     "Version 2, on every datagram": "Verze 2, v každém datagramu",
     "Wait for a backend (seconds)": "Čekat na backend (sekundy)",
-    "WebRTC (Bedrock from 26.60)": "WebRTC (Bedrock od 26.60)",
     "While a flood lasts, what its packets share and normal ones lack becomes a signature here.": "Během záplavy se zde signaturou stane to, co její pakety sdílejí a běžným chybí.",
     "Who gets in": "Kdo se dostane dovnitř",
     "Who may open this site": "Kdo smí otevřít tento web",
@@ -211,15 +206,31 @@
     " · XDP only while XDP enforces it": " · pouze v XDP, dokud jej XDP vynucuje",
     " · already an ASN set": " · již je sadou ASN",
     " · from source {source}": " · ze zdroje {source}",
-    " · {n} left out for matching browsers": {"one": " · {n} vynechán, protože odpovídá prohlížečům", "few": " · {n} vynechány, protože odpovídají prohlížečům", "other": " · {n} vynecháno, protože odpovídají prohlížečům"},
-    " · {n} patterns": {"one": " · {n} vzor", "few": " · {n} vzory", "other": " · {n} vzorů"},
-    " · {n} unreadable": {"one": " · {n} nečitelný", "few": " · {n} nečitelné", "other": " · {n} nečitelných"},
+    " · {n} left out for matching browsers": {
+      "one": " · {n} vynechán, protože odpovídá prohlížečům",
+      "few": " · {n} vynechány, protože odpovídají prohlížečům",
+      "other": " · {n} vynecháno, protože odpovídají prohlížečům"
+    },
+    " · {n} patterns": {
+      "one": " · {n} vzor",
+      "few": " · {n} vzory",
+      "other": " · {n} vzorů"
+    },
+    " · {n} unreadable": {
+      "one": " · {n} nečitelný",
+      "few": " · {n} nečitelné",
+      "other": " · {n} nečitelných"
+    },
     "\"{line}\" is not code=source.": "„{line}“ nemá tvar kód=zdroj.",
     "(no name)": "(bez názvu)",
     ", also on {nodes}": ", také na {nodes}",
     ", largest {shown} shown": ", zobrazeno {shown} největších",
     ", now {current}": ", nyní {current}",
-    ", plus {n} packets dropped by XDP": {"one": ", plus {n} paket zahozený XDP", "few": ", plus {n} pakety zahozené XDP", "other": ", plus {n} paketů zahozených XDP"},
+    ", plus {n} packets dropped by XDP": {
+      "one": ", plus {n} paket zahozený XDP",
+      "few": ", plus {n} pakety zahozené XDP",
+      "other": ", plus {n} paketů zahozených XDP"
+    },
     ", skipped as unreadable: {skipped}": ", přeskočeno jako nečitelné: {skipped}",
     ", two-factor": ", dvoufázové ověření",
     ", unreadable rows: {rows}": ", nečitelné řádky: {rows}",
@@ -900,7 +911,11 @@
     "Every visitor without a clearance is challenged, and rate limits are tighter, on this domain.": "Každý návštěvník bez propustky je na této doméně vyzván a limity jsou přísnější.",
     "Every week": "Každý týden",
     "Every {choice}": "Každých {choice}",
-    "Every {n} hours": {"one": "Každou {n} hodinu", "few": "Každé {n} hodiny", "other": "Každých {n} hodin"},
+    "Every {n} hours": {
+      "one": "Každou {n} hodinu",
+      "few": "Každé {n} hodiny",
+      "other": "Každých {n} hodin"
+    },
     "Everyone else": "Všichni ostatní",
     "Everyone else without a clearance": "Všichni ostatní bez propustky",
     "Everything": "Vše",
@@ -911,10 +926,18 @@
     "Exemptions": "Výjimky",
     "Expired": "Vypršel",
     "Expired or missing": "Vypršel nebo chybí",
-    "Expired {n} days ago": {"one": "Vypršel před {n} dnem", "few": "Vypršel před {n} dny", "other": "Vypršel před {n} dny"},
+    "Expired {n} days ago": {
+      "one": "Vypršel před {n} dnem",
+      "few": "Vypršel před {n} dny",
+      "other": "Vypršel před {n} dny"
+    },
     "Expires": "Vyprší",
     "Expiring soon": "Brzy vyprší",
-    "Expiring soon, {n} days left": {"one": "Brzy vyprší, zbývá {n} den", "few": "Brzy vyprší, zbývají {n} dny", "other": "Brzy vyprší, zbývá {n} dní"},
+    "Expiring soon, {n} days left": {
+      "one": "Brzy vyprší, zbývá {n} den",
+      "few": "Brzy vyprší, zbývají {n} dny",
+      "other": "Brzy vyprší, zbývá {n} dní"
+    },
     "Expiring within 14 days": "Vyprší do 14 dní",
     "Export": "Exportovat",
     "Export .csv": "Exportovat .csv",
@@ -1039,7 +1062,11 @@
     "Health check failing": "Kontrola stavu selhává",
     "Health check path": "Cesta kontroly stavu",
     "Healthy": "V pořádku",
-    "Healthy, {n} days left": {"one": "V pořádku, zbývá {n} den", "few": "V pořádku, zbývají {n} dny", "other": "V pořádku, zbývá {n} dní"},
+    "Healthy, {n} days left": {
+      "one": "V pořádku, zbývá {n} den",
+      "few": "V pořádku, zbývají {n} dny",
+      "other": "V pořádku, zbývá {n} dní"
+    },
     "Held": "Zadrženo",
     "Held for review": "Zadrženo ke kontrole",
     "Hide secrets": "Skrýt tajné údaje",
@@ -1701,7 +1728,11 @@
     "Remove {name}?": "Odebrat {name}?",
     "Removed {listed} and {removed}": "Odebráno {listed} a {removed}",
     "Removed {name}": "Odebráno: {name}",
-    "Removed {n} bans": {"one": "Odebrán {n} zákaz", "few": "Odebrány {n} zákazy", "other": "Odebráno {n} zákazů"},
+    "Removed {n} bans": {
+      "one": "Odebrán {n} zákaz",
+      "few": "Odebrány {n} zákazy",
+      "other": "Odebráno {n} zákazů"
+    },
     "Renaming moves every rule with it. Point the new name's DNS at the cluster first.": "Přejmenování přesune s sebou všechna pravidla. Nejprve nasměrujte DNS nového názvu na cluster.",
     "Renew": "Obnovit",
     "Renew automatically": "Obnovovat automaticky",
@@ -1799,7 +1830,11 @@
     "SYN packets per source": "SYN pakety na zdroj",
     "SYN proxy": "SYN proxy",
     "SYN proxy: budget and bad cookies": "SYN proxy: rozpočet a chybné cookies",
-    "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} and /{v6_prefix}, {n} reflector ports": {"one": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} a /{v6_prefix}, {n} port reflektoru", "few": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} a /{v6_prefix}, {n} porty reflektorů", "other": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} a /{v6_prefix}, {n} portů reflektorů"},
+    "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} and /{v6_prefix}, {n} reflector ports": {
+      "one": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} a /{v6_prefix}, {n} port reflektoru",
+      "few": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} a /{v6_prefix}, {n} porty reflektorů",
+      "other": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} a /{v6_prefix}, {n} portů reflektorů"
+    },
     "SYN-ACK budget (per second)": "Rozpočet SYN-ACK (za sekundu)",
     "SYN-ACK burst": "Špička SYN-ACK",
     "SYN-ACKs sent": "Odeslané SYN-ACK",
@@ -1842,7 +1877,11 @@
     "Saved trusted networks": "Důvěryhodné sítě uloženy",
     "Saved with your account, so another browser looks the same after you sign in. The page width stays in this browser.": "Ukládá se s vaším účtem, takže jiný prohlížeč bude po přihlášení vypadat stejně. Šířka stránky zůstává v tomto prohlížeči.",
     "Saved {name}": "Uloženo: {name}",
-    "Saved {name} with {n} entries": {"one": "Uloženo: {name} s {n} položkou", "few": "Uloženo: {name} s {n} položkami", "other": "Uloženo: {name} s {n} položkami"},
+    "Saved {name} with {n} entries": {
+      "one": "Uloženo: {name} s {n} položkou",
+      "few": "Uloženo: {name} s {n} položkami",
+      "other": "Uloženo: {name} s {n} položkami"
+    },
     "Saved. Leave empty to keep it.": "Uloženo. Nechte prázdné pro zachování.",
     "Scan the code, or type the key by hand, then enter the six digits it shows.": "Naskenujte kód nebo klíč zadejte ručně a pak zadejte šest číslic, které ukáže.",
     "Scan with your authenticator": "Naskenujte autentizátorem",
@@ -2176,11 +2215,19 @@
     "Under Attack on every domain": "Under Attack na všech doménách",
     "Under Attack on {domain}": "Under Attack na {domain}",
     "Under Attack on {nodes}": "Under Attack na {nodes}",
-    "Under Attack on {n} domains": {"one": "Under Attack na {n} doméně", "few": "Under Attack na {n} doménách", "other": "Under Attack na {n} doménách"},
+    "Under Attack on {n} domains": {
+      "one": "Under Attack na {n} doméně",
+      "few": "Under Attack na {n} doménách",
+      "other": "Under Attack na {n} doménách"
+    },
     "Under Attack settings": "Nastavení Under Attack",
     "Under Attack, {how}, {until}{others}": "Under Attack, {how}, {until}{others}",
     "Under Attack: {domain}": "Under Attack: {domain}",
-    "Under Attack: {n} domains": {"one": "Under Attack: {n} doména", "few": "Under Attack: {n} domény", "other": "Under Attack: {n} domén"},
+    "Under Attack: {n} domains": {
+      "one": "Under Attack: {n} doména",
+      "few": "Under Attack: {n} domény",
+      "other": "Under Attack: {n} domén"
+    },
     "Undersized Initial packets on UDP port 443.": "Příliš malé pakety Initial na portu UDP 443.",
     "Unit": "Jednotka",
     "Unknown": "Neznámé",
@@ -2348,7 +2395,11 @@
     "attached to an interface": "připojeno k rozhraní",
     "attached to no interface": "nepřipojeno k žádnému rozhraní",
     "attached to {interfaces}": "připojeno k {interfaces}",
-    "authenticator app, {n} recovery codes left": {"one": "aplikace autentizátoru, zbývá {n} obnovovací kód", "few": "aplikace autentizátoru, zbývají {n} obnovovací kódy", "other": "aplikace autentizátoru, zbývá {n} obnovovacích kódů"},
+    "authenticator app, {n} recovery codes left": {
+      "one": "aplikace autentizátoru, zbývá {n} obnovovací kód",
+      "few": "aplikace autentizátoru, zbývají {n} obnovovací kódy",
+      "other": "aplikace autentizátoru, zbývá {n} obnovovacích kódů"
+    },
     "automatic": "automaticky",
     "bans": "zákazy",
     "bans enforced at L7": "zákazy vynucované na L7",
@@ -2379,8 +2430,16 @@
     "guards removed {bogons} non-global, {kept} protected, {broad} too broad": "ochrany odebraly {bogons} neglobálních, {kept} chráněných, {broad} příliš širokých",
     "holds one of": "obsahuje jeden z",
     "hours": "hodin",
-    "in the last {n} days": {"one": "za poslední {n} den", "few": "za poslední {n} dny", "other": "za posledních {n} dní"},
-    "in the last {n} hours": {"one": "za poslední {n} hodinu", "few": "za poslední {n} hodiny", "other": "za posledních {n} hodin"},
+    "in the last {n} days": {
+      "one": "za poslední {n} den",
+      "few": "za poslední {n} dny",
+      "other": "za posledních {n} dní"
+    },
+    "in the last {n} hours": {
+      "one": "za poslední {n} hodinu",
+      "few": "za poslední {n} hodiny",
+      "other": "za posledních {n} hodin"
+    },
     "ipinfo.io token": "Token ipinfo.io",
     "ipinfo.io token removed": "Token ipinfo.io odebrán",
     "is": "je",
@@ -2388,8 +2447,16 @@
     "is not one of": "není jedním z",
     "is one of": "je jedním z",
     "just now": "právě teď",
-    "last {n} days": {"one": "poslední {n} den", "few": "poslední {n} dny", "other": "posledních {n} dní"},
-    "last {n} hours": {"one": "poslední {n} hodina", "few": "poslední {n} hodiny", "other": "posledních {n} hodin"},
+    "last {n} days": {
+      "one": "poslední {n} den",
+      "few": "poslední {n} dny",
+      "other": "posledních {n} dní"
+    },
+    "last {n} hours": {
+      "one": "poslední {n} hodina",
+      "few": "poslední {n} hodiny",
+      "other": "posledních {n} hodin"
+    },
     "lasted {duration}": "trvalo {duration}",
     "let through": "propuštěno",
     "matches regex": "odpovídá regexu",
@@ -2481,7 +2548,11 @@
     "{label}: challenge type": "{label}: typ výzvy",
     "{label}: {requests} requests, {stopped} stopped": "{label}: {requests} požadavků, {stopped} zastaveno",
     "{layer}, on {nodes}": "{layer}, na {nodes}",
-    "{mode}, {n} days before expiry": {"one": "{mode}, {n} den před vypršením", "few": "{mode}, {n} dny před vypršením", "other": "{mode}, {n} dní před vypršením"},
+    "{mode}, {n} days before expiry": {
+      "one": "{mode}, {n} den před vypršením",
+      "few": "{mode}, {n} dny před vypršením",
+      "other": "{mode}, {n} dní před vypršením"
+    },
     "{name} added; its set is being fetched": "{name} přidáno; jeho sada se stahuje",
     "{name} is no longer configured.": "{name} již není nakonfigurováno.",
     "{name}, threat feed": "{name}, zdroj hrozeb",
@@ -2492,28 +2563,116 @@
     "{node} uses the shared limits": "{node} používá sdílené limity",
     "{node}: {dropped} since its maps were created, on {where}": "{node}: {dropped} od vytvoření map, na {where}",
     "{not_loaded} did not fit in the map": "{not_loaded} se nevešlo do mapy",
-    "{n} active bans": {"one": "{n} aktivní zákaz", "few": "{n} aktivní zákazy", "other": "{n} aktivních zákazů"},
-    "{n} addresses": {"one": "{n} adresa", "few": "{n} adresy", "other": "{n} adres"},
-    "{n} addresses added to {set}": {"one": "{n} adresa přidána do {set}", "few": "{n} adresy přidány do {set}", "other": "{n} adres přidáno do {set}"},
-    "{n} backends": {"one": "{n} backend", "few": "{n} backendy", "other": "{n} backendů"},
-    "{n} bans are recorded, but no XDP program is attached to an interface.": {"one": "Je zaznamenán {n} zákaz, ale k žádnému rozhraní není připojen program XDP.", "few": "Jsou zaznamenány {n} zákazy, ale k žádnému rozhraní není připojen program XDP.", "other": "Je zaznamenáno {n} zákazů, ale k žádnému rozhraní není připojen program XDP."},
-    "{n} changes": {"one": "{n} změna", "few": "{n} změny", "other": "{n} změn"},
-    "{n} countries": {"one": "{n} země", "few": "{n} země", "other": "{n} zemí"},
-    "{n} days left": {"one": "zbývá {n} den", "few": "zbývají {n} dny", "other": "zbývá {n} dní"},
-    "{n} entries": {"one": "{n} položka", "few": "{n} položky", "other": "{n} položek"},
-    "{n} failures in a row": {"one": "{n} selhání za sebou", "few": "{n} selhání za sebou", "other": "{n} selhání za sebou"},
-    "{n} files": {"one": "{n} soubor", "few": "{n} soubory", "other": "{n} souborů"},
-    "{n} listed bans": {"one": "{n} uvedený zákaz", "few": "{n} uvedené zákazy", "other": "{n} uvedených zákazů"},
-    "{n} objects, {size}": {"one": "{n} objekt, {size}", "few": "{n} objekty, {size}", "other": "{n} objektů, {size}"},
-    "{n} packets": {"one": "{n} paket", "few": "{n} pakety", "other": "{n} paketů"},
-    "{n} packets dropped": {"one": "{n} paket zahozen", "few": "{n} pakety zahozeny", "other": "{n} paketů zahozeno"},
-    "{n} packets dropped {range}.{started}": {"one": "{n} paket zahozen {range}.{started}", "few": "{n} pakety zahozeny {range}.{started}", "other": "{n} paketů zahozeno {range}.{started}"},
-    "{n} passkeys": {"one": "{n} passkey", "few": "{n} passkeys", "other": "{n} passkeys"},
-    "{n} requests {range}": {"one": "{n} požadavek {range}", "few": "{n} požadavky {range}", "other": "{n} požadavků {range}"},
-    "{n} rows": {"one": "{n} řádek", "few": "{n} řádky", "other": "{n} řádků"},
-    "{n} sets": {"one": "{n} sada", "few": "{n} sady", "other": "{n} sad"},
-    "{n} settings": {"one": "{n} nastavení", "few": "{n} nastavení", "other": "{n} nastavení"},
-    "{n} patterns match ordinary browsers": {"one": "{n} vzor odpovídá běžným prohlížečům", "few": "{n} vzory odpovídají běžným prohlížečům", "other": "{n} vzorů odpovídá běžným prohlížečům"},
+    "{n} active bans": {
+      "one": "{n} aktivní zákaz",
+      "few": "{n} aktivní zákazy",
+      "other": "{n} aktivních zákazů"
+    },
+    "{n} addresses": {
+      "one": "{n} adresa",
+      "few": "{n} adresy",
+      "other": "{n} adres"
+    },
+    "{n} addresses added to {set}": {
+      "one": "{n} adresa přidána do {set}",
+      "few": "{n} adresy přidány do {set}",
+      "other": "{n} adres přidáno do {set}"
+    },
+    "{n} backends": {
+      "one": "{n} backend",
+      "few": "{n} backendy",
+      "other": "{n} backendů"
+    },
+    "{n} bans are recorded, but no XDP program is attached to an interface.": {
+      "one": "Je zaznamenán {n} zákaz, ale k žádnému rozhraní není připojen program XDP.",
+      "few": "Jsou zaznamenány {n} zákazy, ale k žádnému rozhraní není připojen program XDP.",
+      "other": "Je zaznamenáno {n} zákazů, ale k žádnému rozhraní není připojen program XDP."
+    },
+    "{n} changes": {
+      "one": "{n} změna",
+      "few": "{n} změny",
+      "other": "{n} změn"
+    },
+    "{n} countries": {
+      "one": "{n} země",
+      "few": "{n} země",
+      "other": "{n} zemí"
+    },
+    "{n} days left": {
+      "one": "zbývá {n} den",
+      "few": "zbývají {n} dny",
+      "other": "zbývá {n} dní"
+    },
+    "{n} entries": {
+      "one": "{n} položka",
+      "few": "{n} položky",
+      "other": "{n} položek"
+    },
+    "{n} failures in a row": {
+      "one": "{n} selhání za sebou",
+      "few": "{n} selhání za sebou",
+      "other": "{n} selhání za sebou"
+    },
+    "{n} files": {
+      "one": "{n} soubor",
+      "few": "{n} soubory",
+      "other": "{n} souborů"
+    },
+    "{n} listed bans": {
+      "one": "{n} uvedený zákaz",
+      "few": "{n} uvedené zákazy",
+      "other": "{n} uvedených zákazů"
+    },
+    "{n} objects, {size}": {
+      "one": "{n} objekt, {size}",
+      "few": "{n} objekty, {size}",
+      "other": "{n} objektů, {size}"
+    },
+    "{n} packets": {
+      "one": "{n} paket",
+      "few": "{n} pakety",
+      "other": "{n} paketů"
+    },
+    "{n} packets dropped": {
+      "one": "{n} paket zahozen",
+      "few": "{n} pakety zahozeny",
+      "other": "{n} paketů zahozeno"
+    },
+    "{n} packets dropped {range}.{started}": {
+      "one": "{n} paket zahozen {range}.{started}",
+      "few": "{n} pakety zahozeny {range}.{started}",
+      "other": "{n} paketů zahozeno {range}.{started}"
+    },
+    "{n} passkeys": {
+      "one": "{n} passkey",
+      "few": "{n} passkeys",
+      "other": "{n} passkeys"
+    },
+    "{n} requests {range}": {
+      "one": "{n} požadavek {range}",
+      "few": "{n} požadavky {range}",
+      "other": "{n} požadavků {range}"
+    },
+    "{n} rows": {
+      "one": "{n} řádek",
+      "few": "{n} řádky",
+      "other": "{n} řádků"
+    },
+    "{n} sets": {
+      "one": "{n} sada",
+      "few": "{n} sady",
+      "other": "{n} sad"
+    },
+    "{n} settings": {
+      "one": "{n} nastavení",
+      "few": "{n} nastavení",
+      "other": "{n} nastavení"
+    },
+    "{n} patterns match ordinary browsers": {
+      "one": "{n} vzor odpovídá běžným prohlížečům",
+      "few": "{n} vzory odpovídají běžným prohlížečům",
+      "other": "{n} vzorů odpovídá běžným prohlížečům"
+    },
     "{rate} packets/s": "{rate} paketů/s",
     "{rate} req/s": "{rate} pož./s",
     "{rate} req/s, {blocked} blocked": "{rate} pož./s, {blocked} blokováno",
@@ -2562,10 +2721,26 @@
     "Accept only from": "Přijímat jen z",
     "Addresses or subnets, one per line. Empty accepts any address the panel lets in.": "Adresy nebo podsítě, jedna na řádek. Prázdné pole přijme jakoukoli adresu, kterou panel pustí.",
     "The secret stays the same; only what the token may do changes.": "Tajný klíč zůstává stejný; mění se jen to, co token smí.",
-    "Changes {n} areas": {"one": "Mění {n} oblast", "few": "Mění {n} oblasti", "other": "Mění {n} oblastí"},
-    "Reads {n} areas": {"one": "Čte {n} oblast", "few": "Čte {n} oblasti", "other": "Čte {n} oblastí"},
-    "{n} domains": {"one": "{n} doména", "few": "{n} domény", "other": "{n} domén"},
-    "{n} networks": {"one": "{n} síť", "few": "{n} sítě", "other": "{n} sítí"},
+    "Changes {n} areas": {
+      "one": "Mění {n} oblast",
+      "few": "Mění {n} oblasti",
+      "other": "Mění {n} oblastí"
+    },
+    "Reads {n} areas": {
+      "one": "Čte {n} oblast",
+      "few": "Čte {n} oblasti",
+      "other": "Čte {n} oblastí"
+    },
+    "{n} domains": {
+      "one": "{n} doména",
+      "few": "{n} domény",
+      "other": "{n} domén"
+    },
+    "{n} networks": {
+      "one": "{n} síť",
+      "few": "{n} sítě",
+      "other": "{n} sítí"
+    },
     "Host firewall": "Firewall hostitele",
     "Service filters": "Filtry služeb",
     "Which inbound ports are open, and the filters of services besides the web stack.": "Které příchozí porty jsou otevřené a filtry služeb mimo webový stack.",
@@ -2761,8 +2936,16 @@
     "Path prefixes": "Prefixy cest",
     "Largest body checked (bytes)": "Největší kontrolované tělo (bajty)",
     "The contract of this domain's API, who may call it and how often per caller.": "Kontrakt API této domény, kdo ji smí volat a jak často na volajícího.",
-    "{n} endpoints": {"one": "{n} koncový bod", "few": "{n} koncové body", "other": "{n} koncových bodů"},
-    "Imported {n} endpoints": {"one": "Importován {n} koncový bod", "few": "Importovány {n} koncové body", "other": "Importováno {n} koncových bodů"},
+    "{n} endpoints": {
+      "one": "{n} koncový bod",
+      "few": "{n} koncové body",
+      "other": "{n} koncových bodů"
+    },
+    "Imported {n} endpoints": {
+      "one": "Importován {n} koncový bod",
+      "few": "Importovány {n} koncové body",
+      "other": "Importováno {n} koncových bodů"
+    },
     "OWASP CRS rules": "Pravidla OWASP CRS",
     "A subset of the OWASP Core Rule Set with anomaly scoring: each matching rule adds to a score, and a request that reaches the threshold is refused.": "Podmnožina OWASP Core Rule Set s bodováním anomálií: každé shodné pravidlo přičte body a požadavek, který dosáhne prahu, je odmítnut.",
     "Paranoia level": "Úroveň paranoie",
@@ -2849,7 +3032,11 @@
     "Add an AS by number, here or from a request log row, or make a group.": "Přidejte AS podle čísla, zde nebo z řádku protokolu požadavků, nebo vytvořte skupinu.",
     "Add as a group": "Přidat jako skupinu",
     "Added group:{name}; its AS are being fetched": "Skupina group:{name} přidána; její AS se stahují",
-    "Added {n} rules": {"one": "Přidáno {n} pravidlo", "few": "Přidána {n} pravidla", "other": "Přidáno {n} pravidel"},
+    "Added {n} rules": {
+      "one": "Přidáno {n} pravidlo",
+      "few": "Přidána {n} pravidla",
+      "other": "Přidáno {n} pravidel"
+    },
     "Add rules": "Přidat pravidla",
     "A group name is letters, digits, - and _.": "Název skupiny tvoří písmena, číslice, - a _.",
     "Any separators: one per line, comma lists, or rows pasted from a CSV file.": "Libovolné oddělovače: jedno na řádek, seznamy oddělené čárkou nebo řádky vložené ze souboru CSV.",
@@ -2872,14 +3059,26 @@
     "Members": "Členové",
     "Members that no other group or the AS list names are no longer fetched. WAF rules and XDP lists that name the group stop matching.": "Členové, které neuvádí žádná jiná skupina ani seznam AS, se už nebudou stahovat. Pravidla WAF a seznamy XDP, které skupinu uvádějí, přestanou platit.",
     "Name at least one AS.": "Uveďte alespoň jeden AS.",
-    "{n} AS": {"one": "{n} AS", "few": "{n} AS", "other": "{n} AS"},
-    "{n} AS that only groups name are hidden.": {"one": "{n} AS, který uvádí jen skupina, je skrytý.", "few": "{n} AS, které uvádějí jen skupiny, jsou skryté.", "other": "{n} AS, které uvádějí jen skupiny, je skrytých."},
+    "{n} AS": {
+      "one": "{n} AS",
+      "few": "{n} AS",
+      "other": "{n} AS"
+    },
+    "{n} AS that only groups name are hidden.": {
+      "one": "{n} AS, který uvádí jen skupina, je skrytý.",
+      "few": "{n} AS, které uvádějí jen skupiny, jsou skryté.",
+      "other": "{n} AS, které uvádějí jen skupiny, je skrytých."
+    },
     "New group": "Nová skupina",
     "No certificate: the domain answers over plain HTTP only.": "Bez certifikátu: doména odpovídá jen přes čisté HTTP.",
     "No certificate yet": "Zatím bez certifikátu",
     "None (HTTP only)": "Žádný (jen HTTP)",
     "Nothing matches": "Nic neodpovídá",
-    "{n} rules read": {"one": "Načteno {n} pravidlo", "few": "Načtena {n} pravidla", "other": "Načteno {n} pravidel"},
+    "{n} rules read": {
+      "one": "Načteno {n} pravidlo",
+      "few": "Načtena {n} pravidla",
+      "other": "Načteno {n} pravidel"
+    },
     "Paste rules": "Vložit pravidla",
     "Paste rules copied from another domain or panel, as text or as the JSON of config.json. They are added below the rules you have; save the domain to apply them.": "Vložte pravidla zkopírovaná z jiné domény nebo panelu, jako text nebo jako JSON z config.json. Přidají se pod stávající pravidla; doménu uložte, aby se uplatnila.",
     "Referer header": "Hlavička Referer",
@@ -3146,7 +3345,11 @@
     "Busiest addresses": "Nejaktivnější adresy",
     "Refresh every 5 seconds": "Obnovovat každých 5 sekund",
     "Also carries {domains}": "Obsluhuje také {domains}",
-    "{n} connections": {"one": "{n} spojení", "few": "{n} spojení", "other": "{n} spojení"},
+    "{n} connections": {
+      "one": "{n} spojení",
+      "few": "{n} spojení",
+      "other": "{n} spojení"
+    },
     "{shown} of {matching} shown": "zobrazeno {shown} z {matching}",
     "No open connections for this domain.": "Žádná otevřená spojení pro tuto doménu.",
     "No connection matches.": "Žádné spojení neodpovídá.",
@@ -3343,7 +3546,15 @@
     "Every domain on every node": "Všechny domény na všech uzlech",
     "{node} (takes the whole configuration)": "{node} (bere celou konfiguraci)",
     "Nodes that get it": "Uzly, které ji dostávají",
-    "Ticked are the nodes set to get domains added later. You can change this later in Clusters, under Synchronization.": "Zaškrtnuté jsou uzly nastavené tak, aby dostávaly domény přidané později. Později to změníte v Clusterech, v části Synchronizace."
+    "Ticked are the nodes set to get domains added later. You can change this later in Clusters, under Synchronization.": "Zaškrtnuté jsou uzly nastavené tak, aby dostávaly domény přidané později. Později to změníte v Clusterech, v části Synchronizace.",
+    "Other Source games, A2S queries": "Ostatní hry na enginu Source, dotazy A2S",
+    "Minecraft Bedrock before 26.60 (RakNet)": "Minecraft Bedrock před 26.60 (RakNet)",
+    "Minecraft Bedrock from 26.60 (WebRTC)": "Minecraft Bedrock od 26.60 (WebRTC)",
+    "Any TCP service": "Libovolná služba TCP",
+    "Any UDP service": "Libovolná služba UDP",
+    "Games and voice": "Hry a hlas",
+    "Service presets": "Předvolby služeb",
+    "Drops packets the service would never accept and limits its queries. Shapes and rates come from published filters and protocol documents.": "Zahazuje pakety, které by služba nikdy nepřijala, a omezuje dotazy na ni. Tvary a limity pocházejí ze zveřejněných filtrů a dokumentace protokolů."
   },
   "server": {
     "Access is limited": "Přístup je omezen",
@@ -3427,7 +3638,11 @@
     "The XDP program drops banned addresses again.": "Program XDP opět zahazuje zakázané adresy.",
     "The node has not taken the panel's configuration for {duration}: {reason}": "Uzel nepřevzal konfiguraci panelu po dobu {duration}: {reason}",
     "The node runs the panel's configuration again.": "Uzel opět používá konfiguraci panelu.",
-    "The panel has not reached this node for {n} polls: {error}": {"one": "Panel se k tomuto uzlu nedostal {n} dotaz: {error}", "few": "Panel se k tomuto uzlu nedostal {n} dotazy: {error}", "other": "Panel se k tomuto uzlu nedostal {n} dotazů: {error}"},
+    "The panel has not reached this node for {n} polls: {error}": {
+      "one": "Panel se k tomuto uzlu nedostal {n} dotaz: {error}",
+      "few": "Panel se k tomuto uzlu nedostal {n} dotazy: {error}",
+      "other": "Panel se k tomuto uzlu nedostal {n} dotazů: {error}"
+    },
     "The panel reaches this node again.": "Panel se k tomuto uzlu opět dostane.",
     "The request could not be completed.": "Požadavek nelze dokončit.",
     "The upstream origin server is currently unreachable.": "Upstream server originu je momentálně nedostupný.",
@@ -3458,7 +3673,11 @@
     "blocked/s": "blokace/s",
     "challenged/s": "výzvy/s",
     "challenges": "výzvy",
-    "failed {n} times in a row": {"one": "selhalo {n}krát za sebou", "few": "selhalo {n}krát za sebou", "other": "selhalo {n}krát za sebou"},
+    "failed {n} times in a row": {
+      "one": "selhalo {n}krát za sebou",
+      "few": "selhalo {n}krát za sebou",
+      "other": "selhalo {n}krát za sebou"
+    },
     "has not updated for three of its intervals": "se neaktualizoval po tři své intervaly",
     "network lists": "seznamy sítí",
     "none: requests reached the backend": "žádné: požadavky dorazily na backend",
@@ -3477,7 +3696,11 @@
     "Solve a puzzle": "Vyřešit hádanku",
     "XDP does not cover every interface on {node}": "XDP nepokrývá všechna rozhraní na {node}",
     "XDP filters, but {interfaces} has an address and no XDP program, so L7 also checks bans for traffic arriving there. Attach XDP to it, or list it under Internal interfaces on the XDP filtering page if no outside traffic arrives on it.": "XDP filtruje, ale {interfaces} má adresu a žádný program XDP, takže L7 kontroluje zákazy i u provozu, který tam přichází. Připojte k němu XDP, nebo ho uveďte mezi vnitřními rozhraními na stránce filtrování XDP, pokud na něj nepřichází vnější provoz.",
-    "About {n} visitors are ahead of you.": {"one": "Před vámi je asi {n} návštěvník.", "few": "Před vámi jsou asi {n} návštěvníci.", "other": "Před vámi je asi {n} návštěvníků."},
+    "About {n} visitors are ahead of you.": {
+      "one": "Před vámi je asi {n} návštěvník.",
+      "few": "Před vámi jsou asi {n} návštěvníci.",
+      "other": "Před vámi je asi {n} návštěvníků."
+    },
     "Next check in {seconds} seconds.": "Další kontrola za {seconds} s.",
     "The site has more visitors than it can serve right now, so you wait your turn here. This page checks again by itself; keep it open.": "Stránka má teď víc návštěvníků, než dokáže obsloužit, takže tu počkejte, až na vás přijde řada. Tato stránka se sama znovu zeptá; nechte ji otevřenou.",
     "The site is busy. Try again in {seconds} seconds.": "Stránka je přetížená. Zkuste to znovu za {seconds} s.",

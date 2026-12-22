@@ -498,16 +498,21 @@ static void test_teamspeak_openvpn_mumble_and_sip_shapes(void)
 	reset_stages();
 }
 
-static int minecraft(__u16 sport, __u8 flags, __u32 seq, const void *payload, __u32 size)
+static int segment(__u16 port, __u16 sport, __u8 flags, __u32 seq, const void *payload, __u32 size)
 {
 	__u8 l4[1500];
-	__u32 length = l4_tcp(l4, 25565, flags, payload, size);
+	__u32 length = l4_tcp(l4, port, flags, payload, size);
 
 	l4[0] = (__u8)(sport >> 8);
 	l4[1] = (__u8)sport;
 	seq = htonl(seq);
 	memcpy(l4 + 4, &seq, 4);
 	return send_v4(v4("198.18.202.30"), IPPROTO_TCP, l4, length, NO_FRAGMENT);
+}
+
+static int minecraft(__u16 sport, __u8 flags, __u32 seq, const void *payload, __u32 size)
+{
+	return segment(25565, sport, flags, seq, payload, size);
 }
 
 /* Length, id 0, version 767 (1.21), "play.example" and its length, port, intent 2. */
@@ -543,6 +548,142 @@ static void test_minecraft_opens_with_a_handshake(void)
 	for (int i = 0; i < 5; i++)
 		CHECK(minecraft((__u16)(50030 + i), TCP_SYN, 7, NULL, 0) == XDP_PASS_RESULT);
 	CHECK(minecraft(50040, TCP_SYN, 7, NULL, 0) == XDP_DROP_RESULT);
+	reset_stages();
+}
+
+static void test_tcp_services_check_the_first_bytes(void)
+{
+#define OPENS(kind, text, result) { kind, sizeof(text) - 1, text, result }
+	static const struct {
+		__u32 kind, size;
+		const char *data;
+		int verdict;
+	} cases[] = {
+		OPENS(SERVICE_TLS, "\x16\x03\x01\x02\x00\x01\x00\x01\xfc", XDP_PASS_RESULT),
+		OPENS(SERVICE_TLS, "\x16\x03\x01\x02\x00\x02\x00\x01\xfc", XDP_DROP_RESULT), /* ServerHello */
+		OPENS(SERVICE_TLS, "\x16\x03\x01\xff\xff\x01\x00\x01\xfc", XDP_DROP_RESULT),
+		OPENS(SERVICE_TLS, "GET / HTTP/1.1\r\n", XDP_DROP_RESULT),
+		OPENS(SERVICE_HTTP, "GET / HTTP/1.1\r\n", XDP_PASS_RESULT),
+		OPENS(SERVICE_HTTP, "PRI * HTTP/2.0\r\n", XDP_PASS_RESULT),
+		OPENS(SERVICE_HTTP, "M-SEARCH * HTTP/1.1\r\n", XDP_PASS_RESULT),
+		OPENS(SERVICE_HTTP, "\x16\x03\x01\x02\x00\x01", XDP_DROP_RESULT),
+		OPENS(SERVICE_HTTP, "\x00\x00\x00\x00\x00\x00", XDP_DROP_RESULT),
+		OPENS(SERVICE_REDIS, "*1\r\n$4\r\nPING\r\n", XDP_PASS_RESULT),
+		OPENS(SERVICE_REDIS, "PING\r\n", XDP_PASS_RESULT),
+		OPENS(SERVICE_REDIS, "*x\r\n$4\r\n", XDP_DROP_RESULT),
+		OPENS(SERVICE_REDIS, "\x00\x01\x02\x03\x04\x05", XDP_DROP_RESULT),
+		OPENS(SERVICE_DNS_TCP, "\x00\x1d\x12\x34\x01\x00\x00\x01", XDP_PASS_RESULT),
+		OPENS(SERVICE_DNS_TCP, "\x00\x1d\x12\x34\x81\x00\x00\x01", XDP_DROP_RESULT),
+		OPENS(SERVICE_DNS_TCP, "\x00\x05\x12\x34\x01\x00\x00\x01", XDP_DROP_RESULT),
+		OPENS(SERVICE_DNS_TCP, "\x00\x1d", XDP_PASS_RESULT), /* the length on its own */
+		OPENS(SERVICE_RDP, "\x03\x00\x00\x13\x0e\xe0\x00\x00", XDP_PASS_RESULT),
+		OPENS(SERVICE_RDP, "\x03\x00\x00\x13\x0e\xd0\x00\x00", XDP_DROP_RESULT),
+		OPENS(SERVICE_RDP, "\x16\x03\x01\x02\x00\x01", XDP_DROP_RESULT),
+	};
+#undef OPENS
+	struct xdp_service_config settings = { 0 };
+
+	reset_stages();
+	for (__u32 i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		__u16 sport = (__u16)(51000 + i);
+		int first;
+
+		declare_service(8443, cases[i].kind, 0, &settings);
+		CHECK(segment(8443, sport, TCP_SYN, 100, NULL, 0) == XDP_PASS_RESULT);
+		first = segment(8443, sport, TCP_ACK | TCP_PSH, 101, cases[i].data, cases[i].size);
+		if (first != cases[i].verdict)
+			printf("first bytes case %u\n", i);
+		CHECK(first == cases[i].verdict);
+		/* Judged once: what follows is the server's business. */
+		CHECK(segment(8443, sport, TCP_ACK, 101 + cases[i].size, "\x00\x00\x00\x00\x00\x00", 6) ==
+		      cases[i].verdict);
+	}
+	/* Fast Open: the SYN's own bytes are judged, and the rest of the connection is let be. */
+	declare_service(8443, SERVICE_HTTP, 0, &settings);
+	CHECK(segment(8443, 51100, TCP_SYN, 100, "GET / HTTP/1.1", 14) == XDP_PASS_RESULT);
+	CHECK(segment(8443, 51100, TCP_ACK, 115, "more of it", 10) == XDP_PASS_RESULT);
+	CHECK(segment(8443, 51101, TCP_SYN, 100, "\x00\x00\x00\x00\x00\x00", 6) == XDP_DROP_RESULT);
+
+	settings.rate_milli = 60000;
+	settings.burst = 2;
+	declare_service(8443, SERVICE_TCP, 0, &settings);
+	CHECK(segment(8443, 51200, TCP_SYN, 1, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(segment(8443, 51200, TCP_ACK, 2, "\x00\x01", 2) == XDP_PASS_RESULT);
+	CHECK(segment(8443, 51201, TCP_SYN, 1, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(segment(8443, 51202, TCP_SYN, 1, NULL, 0) == XDP_DROP_RESULT);
+	reset_stages();
+}
+
+static void test_udp_services_check_their_shapes(void)
+{
+	struct xdp_service_config settings = { 0 };
+	static const char info[25] = "\xff\xff\xff\xffTSource Engine Query";
+	__u8 dns[29] = { 0x12, 0x34, 1, 0, 0, 1 }, wg[148] = { 1 }, big[1232] = { 0 };
+	__u32 source = v4("198.18.202.41");
+
+	reset_stages();
+	declare_service(GAME_PORT, SERVICE_CS2, 1, &settings);
+	CHECK(game(source, info, sizeof(info)) == XDP_PASS_RESULT);
+	CHECK(game(source, info, 5) == XDP_DROP_RESULT);
+	declare_service(GAME_PORT, SERVICE_CSGO, 1, &settings);
+	CHECK(game(source, info, 5) == XDP_DROP_RESULT);
+
+	declare_service(GAME_PORT, SERVICE_DNS, 1, &settings);
+	CHECK(game(source, dns, sizeof(dns)) == XDP_PASS_RESULT);
+	dns[2] = 0x81;
+	CHECK(game(source, dns, sizeof(dns)) == XDP_DROP_RESULT);
+	dns[2] = 1;
+	dns[5] = 2;
+	CHECK(game(source, dns, sizeof(dns)) == XDP_DROP_RESULT);
+	dns[5] = 1;
+	CHECK(game(source, dns, 11) == XDP_DROP_RESULT);
+
+	settings.rate_milli = 2000;
+	settings.burst = 1;
+	declare_service(GAME_PORT, SERVICE_WIREGUARD, 1, &settings);
+	CHECK(game(source, wg, 148) == XDP_PASS_RESULT);
+	CHECK(game(source, wg, 148) == XDP_DROP_RESULT);
+	CHECK(game(source, wg, 147) == XDP_DROP_RESULT);
+	wg[0] = 4;
+	CHECK(game(source, wg, 32) == XDP_PASS_RESULT);
+	CHECK(game(source, wg, 33) == XDP_DROP_RESULT);
+	settings.rate_milli = 0;
+
+	declare_service(GAME_PORT, SERVICE_SCPSL, 1, &settings);
+	CHECK(game(source, "\x03\x01\x00", 3) == XDP_PASS_RESULT);
+	CHECK(game(source, "\x01\x01\x00\x00data", 8) == XDP_PASS_RESULT);
+	CHECK(game(source, "\x01\x01\x00", 3) == XDP_DROP_RESULT); /* no channel */
+	CHECK(game(source, "\x81\x01\x00\x00\x01\x00\x00\x00\x02", 9) == XDP_DROP_RESULT);
+	CHECK(game(source, "\x13junk", 5) == XDP_DROP_RESULT);
+
+	declare_service(GAME_PORT, SERVICE_QUIC, 1, &settings);
+	big[0] = 0xc3;
+	big[4] = 1;
+	CHECK(game(source, big, 1200) == XDP_PASS_RESULT);
+	CHECK(game(source, big, 1199) == XDP_DROP_RESULT);
+	big[0] = 0xe3; /* a Handshake packet needs no padding */
+	CHECK(game(source, big, 100) == XDP_PASS_RESULT);
+	big[4] = 0;
+	CHECK(game(source, big, 1200) == XDP_DROP_RESULT); /* version negotiation */
+	CHECK(game(source, "\x41short header", 13) == XDP_PASS_RESULT);
+
+	declare_service(GAME_PORT, SERVICE_RDP_UDP, 1, &settings);
+	memset(big, 0, sizeof(big));
+	memset(big, 0xff, 4);
+	big[7] = 1;
+	CHECK(game(source, big, 1232) == XDP_PASS_RESULT);
+	CHECK(game(source, big, 1132) == XDP_PASS_RESULT);
+	CHECK(game(source, big, 100) == XDP_DROP_RESULT);
+	big[7] = 5; /* the server's answer */
+	CHECK(game(source, big, 1232) == XDP_DROP_RESULT);
+	CHECK(game(source, "\x00\x01\x02\x03\x04\x05\x06\x07\x08", 9) == XDP_PASS_RESULT);
+
+	settings.all_pps = 300;
+	settings.all_burst = 2;
+	declare_service(GAME_PORT, SERVICE_UDP, 1, &settings);
+	CHECK(game(source, "a", 1) == XDP_PASS_RESULT);
+	CHECK(game(source, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(game(source, "a", 1) == XDP_DROP_RESULT);
 	reset_stages();
 }
 
@@ -850,6 +991,8 @@ static void test_stages(struct bpf_object *object)
 	test_webrtc_takes_stun_and_dtls();
 	test_teamspeak_openvpn_mumble_and_sip_shapes();
 	test_minecraft_opens_with_a_handshake();
+	test_tcp_services_check_the_first_bytes();
+	test_udp_services_check_their_shapes();
 	test_segments_of_no_connection_drop();
 	test_tcp_state_knows_the_sockets_of_this_host();
 	test_the_proxy_never_touches_forwarded_addresses();

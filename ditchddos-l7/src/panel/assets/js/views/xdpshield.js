@@ -25,16 +25,43 @@ import {
 import { t } from "../i18n.js";
 
 const SERVICES = {
-  source: t("Source engine, A2S queries"),
+  source: t("Other Source games, A2S queries"),
+  cs2: "Counter-Strike 2",
+  csgo: "CS:GO",
+  scpsl: "SCP: Secret Laboratory",
   fivem: "FiveM",
   fivem_tcp: "FiveM (TCP)",
   minecraft: "Minecraft Java",
-  raknet: t("RakNet (Bedrock before 26.60)"),
-  webrtc: t("WebRTC (Bedrock from 26.60)"),
+  raknet: t("Minecraft Bedrock before 26.60 (RakNet)"),
+  webrtc: t("Minecraft Bedrock from 26.60 (WebRTC)"),
   teamspeak: "TeamSpeak 3",
   openvpn: "OpenVPN",
   mumble: "Mumble",
   sip: "SIP",
+  wireguard: "WireGuard",
+  quic: "QUIC",
+  dns: "DNS (UDP)",
+  dns_tcp: "DNS (TCP)",
+  tls: "TLS",
+  http: "HTTP",
+  redis: "Redis",
+  rdp: "RDP (TCP)",
+  rdp_udp: "RDP (UDP)",
+  tcp: t("Any TCP service"),
+  udp: t("Any UDP service"),
+};
+
+const SERVICE_GROUPS = [
+  [t("Games and voice"), ["cs2", "csgo", "source", "scpsl", "fivem", "minecraft", "raknet", "webrtc", "teamspeak", "mumble"]],
+  ["TCP", ["dns_tcp", "tls", "http", "redis", "rdp", "tcp"]],
+  ["UDP", ["dns", "wireguard", "openvpn", "quic", "rdp_udp", "sip", "udp"]],
+];
+
+const SERVICE_PORTS = {
+  source: "27015", cs2: "27015", csgo: "27015", scpsl: "7777", fivem: "30120", minecraft: "25565",
+  raknet: "19132", webrtc: "19132", teamspeak: "9987", mumble: "64738", dns: "53", dns_tcp: "53",
+  tls: "443", http: "80", redis: "6379", rdp: "3389", rdp_udp: "3389", wireguard: "51820",
+  openvpn: "1194", quic: "443", sip: "5060",
 };
 
 const REASONS = {
@@ -235,11 +262,11 @@ function servicesForm(view, save) {
   const drops = view.status?.service_drops ?? [];
   return el(
     "div",
-    el("div.field-groups", Object.keys(view.defaults.services).map((name) => el(
+    SERVICE_GROUPS.flatMap(([title, names]) => [el("h3.subhead", title), el("div.field-groups", names.map((name) => el(
       "div.field-stack",
       field(
         SERVICES[name] ?? name,
-        input(ports[name], (value) => { ports[name] = value; }, { class: "input mono", placeholder: t("Ports, such as {ports}", { ports: name === "minecraft" ? "25565" : "27015, 30000-30010" }) }),
+        input(ports[name], (value) => { ports[name] = value; }, { class: "input mono", placeholder: t("Ports, such as {ports}", { ports: SERVICE_PORTS[name] ?? "9000, 30000-30010" }) }),
         name === "raknet" ? t("Bedrock servers from 26.60 no longer speak RakNet: use WebRTC for them.") : null,
       ),
       advanced(
@@ -254,7 +281,7 @@ function servicesForm(view, save) {
           rateField(name, "total_burst", t("Total burst")),
         ),
       ),
-    ))),
+    )))]),
     button(t("Save service filters"), async () => {
       draft.entries = Object.entries(ports)
         .map(([service, text]) => ({ service, ports: words(text) }))
@@ -400,7 +427,7 @@ export function shieldSections() {
     nodes: [
       state,
       section(t("Protected targets"), t("Own limits, presets and source lists for an address, a network or a port, on this host or forwarded onward."), bodies.targets),
-      section(t("Game and voice servers"), t("Drops packets the service would never accept and limits its queries. Shapes and rates come from published filters."), bodies.services),
+      section(t("Service presets"), t("Drops packets the service would never accept and limits its queries. Shapes and rates come from published filters and protocol documents."), bodies.services),
       section(t("TCP state"), t("Drops ACK, RST and FIN floods: segments of connections nobody opened, to this host or through it."), bodies.tcp),
       section(t("Packet signatures"), t("Finds what the packets of a flood have in common when its sources stay under every limit."), bodies.signatures),
       section(t("Only observe"), t("These presets count what they would drop and let it pass, to try a setting before it blocks anyone."), bodies.observe),

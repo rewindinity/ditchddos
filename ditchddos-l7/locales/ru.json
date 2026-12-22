@@ -50,7 +50,6 @@
     "Deleted the target": "Цель удалена",
     "Drop automatically": "Отбрасывать автоматически",
     "Drops ACK, RST and FIN floods: segments of connections nobody opened, to this host or through it.": "Отбрасывает флуд ACK, RST и FIN: сегменты соединений, которых никто не открывал, к этому узлу или через него.",
-    "Drops packets the service would never accept and limits its queries. Shapes and rates come from published filters.": "Отбрасывает пакеты, которые служба никогда не примет, и ограничивает её запросы. Формы и частоты взяты из опубликованных фильтров.",
     "E-mail addresses": "Адреса e-mail",
     "Empty uses the host's value.": "Пустое поле использует значение узла.",
     "Every port": "Любой порт",
@@ -65,7 +64,6 @@
     "Form or JSON field": "Поле формы или JSON",
     "Forwarded connections are not recorded": "Пересылаемые соединения не записываются",
     "From any address. 0 switches this off.": "С любого адреса. 0 отключает.",
-    "Game and voice servers": "Игровые и голосовые серверы",
     "HTTP Basic user": "Пользователь HTTP Basic",
     "HTTP version": "Версия HTTP",
     "HTTP/2 fingerprint": "Отпечаток HTTP/2",
@@ -128,7 +126,6 @@
     "Queries or connections per second, in total": "Запросов или соединений в секунду, всего",
     "Queries or connections per second, one source": "Запросов или соединений в секунду, один источник",
     "Query": "Query",
-    "RakNet (Bedrock before 26.60)": "RakNet (Bedrock до 26.60)",
     "Rates": "Частоты",
     "Redirect URL to register": "URL перенаправления для регистрации",
     "Refused": "Отклонено",
@@ -151,7 +148,6 @@
     "Sign-in with OpenID Connect": "Вход через OpenID Connect",
     "Silent connections stay known for (seconds)": "Молчащие соединения помнятся (секунды)",
     "Skip the TCP state filter": "Пропустить фильтр состояния TCP",
-    "Source engine, A2S queries": "Движок Source, запросы A2S",
     "Source not allowed": "Источник не разрешён",
     "Source port": "Порт источника",
     "Sources and nodes": "Источники и узлы",
@@ -180,7 +176,6 @@
     "Version 2 (binary)": "Версия 2 (двоичная)",
     "Version 2, on every datagram": "Версия 2, в каждой датаграмме",
     "Wait for a backend (seconds)": "Ждать бэкенд (секунды)",
-    "WebRTC (Bedrock from 26.60)": "WebRTC (Bedrock с 26.60)",
     "While a flood lasts, what its packets share and normal ones lack becomes a signature here.": "Пока длится флуд, то, что есть в его пакетах и чего нет в обычных, становится здесь сигнатурой.",
     "Who gets in": "Кто допускается",
     "Who may open this site": "Кто может открыть этот сайт",
@@ -211,15 +206,35 @@
     " · XDP only while XDP enforces it": " · только в XDP, пока XDP это применяет",
     " · already an ASN set": " · уже набор ASN",
     " · from source {source}": " · из источника {source}",
-    " · {n} left out for matching browsers": {"one": " · {n} пропущен, так как совпадает с браузерами", "few": " · {n} пропущено, так как совпадают с браузерами", "many": " · {n} пропущено, так как совпадают с браузерами", "other": " · {n} пропущено, так как совпадают с браузерами"},
-    " · {n} patterns": {"one": " · {n} шаблон", "few": " · {n} шаблона", "many": " · {n} шаблонов", "other": " · {n} шаблона"},
-    " · {n} unreadable": {"one": " · {n} нечитаемый", "few": " · {n} нечитаемых", "many": " · {n} нечитаемых", "other": " · {n} нечитаемого"},
+    " · {n} left out for matching browsers": {
+      "one": " · {n} пропущен, так как совпадает с браузерами",
+      "few": " · {n} пропущено, так как совпадают с браузерами",
+      "many": " · {n} пропущено, так как совпадают с браузерами",
+      "other": " · {n} пропущено, так как совпадают с браузерами"
+    },
+    " · {n} patterns": {
+      "one": " · {n} шаблон",
+      "few": " · {n} шаблона",
+      "many": " · {n} шаблонов",
+      "other": " · {n} шаблона"
+    },
+    " · {n} unreadable": {
+      "one": " · {n} нечитаемый",
+      "few": " · {n} нечитаемых",
+      "many": " · {n} нечитаемых",
+      "other": " · {n} нечитаемого"
+    },
     "\"{line}\" is not code=source.": "«{line}» не имеет вида код=источник.",
     "(no name)": "(без имени)",
     ", also on {nodes}": ", также на {nodes}",
     ", largest {shown} shown": ", показаны {shown} крупнейших",
     ", now {current}": ", сейчас {current}",
-    ", plus {n} packets dropped by XDP": {"one": ", плюс {n} пакет, отброшенный XDP", "few": ", плюс {n} пакета, отброшенных XDP", "many": ", плюс {n} пакетов, отброшенных XDP", "other": ", плюс {n} пакета, отброшенного XDP"},
+    ", plus {n} packets dropped by XDP": {
+      "one": ", плюс {n} пакет, отброшенный XDP",
+      "few": ", плюс {n} пакета, отброшенных XDP",
+      "many": ", плюс {n} пакетов, отброшенных XDP",
+      "other": ", плюс {n} пакета, отброшенного XDP"
+    },
     ", skipped as unreadable: {skipped}": ", пропущено как нечитаемые: {skipped}",
     ", two-factor": ", двухфакторная",
     ", unreadable rows: {rows}": ", нечитаемые строки: {rows}",
@@ -900,7 +915,12 @@
     "Every visitor without a clearance is challenged, and rate limits are tighter, on this domain.": "Каждый посетитель без допуска проходит проверку на этом домене, а лимиты частоты строже.",
     "Every week": "Каждую неделю",
     "Every {choice}": "Каждые {choice}",
-    "Every {n} hours": {"one": "Каждый {n} час", "few": "Каждые {n} часа", "many": "Каждые {n} часов", "other": "Каждые {n} часа"},
+    "Every {n} hours": {
+      "one": "Каждый {n} час",
+      "few": "Каждые {n} часа",
+      "many": "Каждые {n} часов",
+      "other": "Каждые {n} часа"
+    },
     "Everyone else": "Все остальные",
     "Everyone else without a clearance": "Все остальные без допуска",
     "Everything": "Всё",
@@ -911,10 +931,20 @@
     "Exemptions": "Исключения",
     "Expired": "Истёк",
     "Expired or missing": "Истёк или отсутствует",
-    "Expired {n} days ago": {"one": "Истёк {n} день назад", "few": "Истёк {n} дня назад", "many": "Истёк {n} дней назад", "other": "Истёк {n} дня назад"},
+    "Expired {n} days ago": {
+      "one": "Истёк {n} день назад",
+      "few": "Истёк {n} дня назад",
+      "many": "Истёк {n} дней назад",
+      "other": "Истёк {n} дня назад"
+    },
     "Expires": "Истекает",
     "Expiring soon": "Скоро истекает",
-    "Expiring soon, {n} days left": {"one": "Скоро истекает, остался {n} день", "few": "Скоро истекает, осталось {n} дня", "many": "Скоро истекает, осталось {n} дней", "other": "Скоро истекает, осталось {n} дня"},
+    "Expiring soon, {n} days left": {
+      "one": "Скоро истекает, остался {n} день",
+      "few": "Скоро истекает, осталось {n} дня",
+      "many": "Скоро истекает, осталось {n} дней",
+      "other": "Скоро истекает, осталось {n} дня"
+    },
     "Expiring within 14 days": "Истекает в течение 14 дней",
     "Export": "Экспорт",
     "Export .csv": "Экспорт .csv",
@@ -1039,7 +1069,12 @@
     "Health check failing": "Проверка состояния не проходит",
     "Health check path": "Путь проверки состояния",
     "Healthy": "Исправен",
-    "Healthy, {n} days left": {"one": "Исправен, остался {n} день", "few": "Исправен, осталось {n} дня", "many": "Исправен, осталось {n} дней", "other": "Исправен, осталось {n} дня"},
+    "Healthy, {n} days left": {
+      "one": "Исправен, остался {n} день",
+      "few": "Исправен, осталось {n} дня",
+      "many": "Исправен, осталось {n} дней",
+      "other": "Исправен, осталось {n} дня"
+    },
     "Held": "Отложено",
     "Held for review": "Отложено на проверку",
     "Hide secrets": "Скрыть секреты",
@@ -1701,7 +1736,12 @@
     "Remove {name}?": "Удалить {name}?",
     "Removed {listed} and {removed}": "Удалено: {listed} и {removed}",
     "Removed {name}": "Удалено: {name}",
-    "Removed {n} bans": {"one": "Удалён {n} бан", "few": "Удалено {n} бана", "many": "Удалено {n} банов", "other": "Удалено {n} бана"},
+    "Removed {n} bans": {
+      "one": "Удалён {n} бан",
+      "few": "Удалено {n} бана",
+      "many": "Удалено {n} банов",
+      "other": "Удалено {n} бана"
+    },
     "Renaming moves every rule with it. Point the new name's DNS at the cluster first.": "При переименовании все правила переносятся. Сначала направьте DNS нового имени на кластер.",
     "Renew": "Продлить",
     "Renew automatically": "Продлевать автоматически",
@@ -1799,7 +1839,12 @@
     "SYN packets per source": "SYN-пакетов на источник",
     "SYN proxy": "SYN-прокси",
     "SYN proxy: budget and bad cookies": "SYN-прокси: бюджет и неверные cookies",
-    "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} and /{v6_prefix}, {n} reflector ports": {"one": "SYN {syn_pps}/с, {rate_bytes}/с, /{v4_prefix} и /{v6_prefix}, {n} порт рефлектора", "few": "SYN {syn_pps}/с, {rate_bytes}/с, /{v4_prefix} и /{v6_prefix}, {n} порта рефлекторов", "many": "SYN {syn_pps}/с, {rate_bytes}/с, /{v4_prefix} и /{v6_prefix}, {n} портов рефлекторов", "other": "SYN {syn_pps}/с, {rate_bytes}/с, /{v4_prefix} и /{v6_prefix}, {n} порта рефлекторов"},
+    "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} and /{v6_prefix}, {n} reflector ports": {
+      "one": "SYN {syn_pps}/с, {rate_bytes}/с, /{v4_prefix} и /{v6_prefix}, {n} порт рефлектора",
+      "few": "SYN {syn_pps}/с, {rate_bytes}/с, /{v4_prefix} и /{v6_prefix}, {n} порта рефлекторов",
+      "many": "SYN {syn_pps}/с, {rate_bytes}/с, /{v4_prefix} и /{v6_prefix}, {n} портов рефлекторов",
+      "other": "SYN {syn_pps}/с, {rate_bytes}/с, /{v4_prefix} и /{v6_prefix}, {n} порта рефлекторов"
+    },
     "SYN-ACK budget (per second)": "Бюджет SYN-ACK (в секунду)",
     "SYN-ACK burst": "Всплеск SYN-ACK",
     "SYN-ACKs sent": "Отправлено SYN-ACK",
@@ -1842,7 +1887,12 @@
     "Saved trusted networks": "Доверенные сети сохранены",
     "Saved with your account, so another browser looks the same after you sign in. The page width stays in this browser.": "Сохраняется в вашем аккаунте, поэтому другой браузер после входа выглядит так же. Ширина страницы остаётся в этом браузере.",
     "Saved {name}": "Сохранено: {name}",
-    "Saved {name} with {n} entries": {"one": "Сохранён {name}: {n} запись", "few": "Сохранён {name}: {n} записи", "many": "Сохранён {name}: {n} записей", "other": "Сохранён {name}: {n} записи"},
+    "Saved {name} with {n} entries": {
+      "one": "Сохранён {name}: {n} запись",
+      "few": "Сохранён {name}: {n} записи",
+      "many": "Сохранён {name}: {n} записей",
+      "other": "Сохранён {name}: {n} записи"
+    },
     "Saved. Leave empty to keep it.": "Сохранено. Оставьте пустым, чтобы сохранить текущее.",
     "Scan the code, or type the key by hand, then enter the six digits it shows.": "Отсканируйте код или введите ключ вручную, затем введите шесть цифр, которые он покажет.",
     "Scan with your authenticator": "Отсканируйте аутентификатором",
@@ -2176,11 +2226,21 @@
     "Under Attack on every domain": "Under Attack на всех доменах",
     "Under Attack on {domain}": "Under Attack на {domain}",
     "Under Attack on {nodes}": "Under Attack на {nodes}",
-    "Under Attack on {n} domains": {"one": "Under Attack на {n} домене", "few": "Under Attack на {n} доменах", "many": "Under Attack на {n} доменах", "other": "Under Attack на {n} домена"},
+    "Under Attack on {n} domains": {
+      "one": "Under Attack на {n} домене",
+      "few": "Under Attack на {n} доменах",
+      "many": "Under Attack на {n} доменах",
+      "other": "Under Attack на {n} домена"
+    },
     "Under Attack settings": "Настройки Under Attack",
     "Under Attack, {how}, {until}{others}": "Under Attack, {how}, {until}{others}",
     "Under Attack: {domain}": "Under Attack: {domain}",
-    "Under Attack: {n} domains": {"one": "Under Attack: {n} домен", "few": "Under Attack: {n} домена", "many": "Under Attack: {n} доменов", "other": "Under Attack: {n} домена"},
+    "Under Attack: {n} domains": {
+      "one": "Under Attack: {n} домен",
+      "few": "Under Attack: {n} домена",
+      "many": "Under Attack: {n} доменов",
+      "other": "Under Attack: {n} домена"
+    },
     "Undersized Initial packets on UDP port 443.": "Слишком маленькие пакеты Initial на UDP-порту 443.",
     "Unit": "Юнит",
     "Unknown": "Неизвестно",
@@ -2348,7 +2408,12 @@
     "attached to an interface": "подключён к интерфейсу",
     "attached to no interface": "не подключён ни к одному интерфейсу",
     "attached to {interfaces}": "подключён к {interfaces}",
-    "authenticator app, {n} recovery codes left": {"one": "приложение-аутентификатор, остался {n} код восстановления", "few": "приложение-аутентификатор, осталось {n} кода восстановления", "many": "приложение-аутентификатор, осталось {n} кодов восстановления", "other": "приложение-аутентификатор, осталось {n} кода восстановления"},
+    "authenticator app, {n} recovery codes left": {
+      "one": "приложение-аутентификатор, остался {n} код восстановления",
+      "few": "приложение-аутентификатор, осталось {n} кода восстановления",
+      "many": "приложение-аутентификатор, осталось {n} кодов восстановления",
+      "other": "приложение-аутентификатор, осталось {n} кода восстановления"
+    },
     "automatic": "автоматически",
     "bans": "баны",
     "bans enforced at L7": "баны применяются на L7",
@@ -2379,8 +2444,18 @@
     "guards removed {bogons} non-global, {kept} protected, {broad} too broad": "защиты удалили: неглобальных {bogons}, защищённых {kept}, слишком широких {broad}",
     "holds one of": "содержит одно из",
     "hours": "часы",
-    "in the last {n} days": {"one": "за последний {n} день", "few": "за последние {n} дня", "many": "за последние {n} дней", "other": "за последние {n} дня"},
-    "in the last {n} hours": {"one": "за последний {n} час", "few": "за последние {n} часа", "many": "за последние {n} часов", "other": "за последние {n} часа"},
+    "in the last {n} days": {
+      "one": "за последний {n} день",
+      "few": "за последние {n} дня",
+      "many": "за последние {n} дней",
+      "other": "за последние {n} дня"
+    },
+    "in the last {n} hours": {
+      "one": "за последний {n} час",
+      "few": "за последние {n} часа",
+      "many": "за последние {n} часов",
+      "other": "за последние {n} часа"
+    },
     "ipinfo.io token": "Токен ipinfo.io",
     "ipinfo.io token removed": "Токен ipinfo.io удалён",
     "is": "равно",
@@ -2388,8 +2463,18 @@
     "is not one of": "не входит в",
     "is one of": "входит в",
     "just now": "только что",
-    "last {n} days": {"one": "последний {n} день", "few": "последние {n} дня", "many": "последние {n} дней", "other": "последние {n} дня"},
-    "last {n} hours": {"one": "последний {n} час", "few": "последние {n} часа", "many": "последние {n} часов", "other": "последние {n} часа"},
+    "last {n} days": {
+      "one": "последний {n} день",
+      "few": "последние {n} дня",
+      "many": "последние {n} дней",
+      "other": "последние {n} дня"
+    },
+    "last {n} hours": {
+      "one": "последний {n} час",
+      "few": "последние {n} часа",
+      "many": "последние {n} часов",
+      "other": "последние {n} часа"
+    },
     "lasted {duration}": "длилось {duration}",
     "let through": "пропущено",
     "matches regex": "совпадает с regex",
@@ -2481,7 +2566,12 @@
     "{label}: challenge type": "{label}: тип проверки",
     "{label}: {requests} requests, {stopped} stopped": "{label}: запросов {requests}, остановлено {stopped}",
     "{layer}, on {nodes}": "{layer}, на {nodes}",
-    "{mode}, {n} days before expiry": {"one": "{mode}, за {n} день до истечения", "few": "{mode}, за {n} дня до истечения", "many": "{mode}, за {n} дней до истечения", "other": "{mode}, за {n} дня до истечения"},
+    "{mode}, {n} days before expiry": {
+      "one": "{mode}, за {n} день до истечения",
+      "few": "{mode}, за {n} дня до истечения",
+      "many": "{mode}, за {n} дней до истечения",
+      "other": "{mode}, за {n} дня до истечения"
+    },
     "{name} added; its set is being fetched": "{name} добавлена; её набор загружается",
     "{name} is no longer configured.": "{name} больше не настроено.",
     "{name}, threat feed": "{name}, фид угроз",
@@ -2492,28 +2582,138 @@
     "{node} uses the shared limits": "{node} использует общие лимиты",
     "{node}: {dropped} since its maps were created, on {where}": "{node}: {dropped} с момента создания его карт, на {where}",
     "{not_loaded} did not fit in the map": "{not_loaded} не поместилось в карту",
-    "{n} active bans": {"one": "{n} активный бан", "few": "{n} активных бана", "many": "{n} активных банов", "other": "{n} активного бана"},
-    "{n} addresses": {"one": "{n} адрес", "few": "{n} адреса", "many": "{n} адресов", "other": "{n} адреса"},
-    "{n} addresses added to {set}": {"one": "{n} адрес добавлен в {set}", "few": "{n} адреса добавлено в {set}", "many": "{n} адресов добавлено в {set}", "other": "{n} адреса добавлено в {set}"},
-    "{n} backends": {"one": "{n} бэкенд", "few": "{n} бэкенда", "many": "{n} бэкендов", "other": "{n} бэкенда"},
-    "{n} bans are recorded, but no XDP program is attached to an interface.": {"one": "Записан {n} бан, но ни к одному интерфейсу не подключена программа XDP.", "few": "Записано {n} бана, но ни к одному интерфейсу не подключена программа XDP.", "many": "Записано {n} банов, но ни к одному интерфейсу не подключена программа XDP.", "other": "Записано {n} бана, но ни к одному интерфейсу не подключена программа XDP."},
-    "{n} changes": {"one": "{n} изменение", "few": "{n} изменения", "many": "{n} изменений", "other": "{n} изменения"},
-    "{n} countries": {"one": "{n} страна", "few": "{n} страны", "many": "{n} стран", "other": "{n} страны"},
-    "{n} days left": {"one": "остался {n} день", "few": "осталось {n} дня", "many": "осталось {n} дней", "other": "осталось {n} дня"},
-    "{n} entries": {"one": "{n} запись", "few": "{n} записи", "many": "{n} записей", "other": "{n} записи"},
-    "{n} failures in a row": {"one": "{n} сбой подряд", "few": "{n} сбоя подряд", "many": "{n} сбоев подряд", "other": "{n} сбоя подряд"},
-    "{n} files": {"one": "{n} файл", "few": "{n} файла", "many": "{n} файлов", "other": "{n} файла"},
-    "{n} listed bans": {"one": "{n} бан в списке", "few": "{n} бана в списке", "many": "{n} банов в списке", "other": "{n} бана в списке"},
-    "{n} objects, {size}": {"one": "{n} объект, {size}", "few": "{n} объекта, {size}", "many": "{n} объектов, {size}", "other": "{n} объекта, {size}"},
-    "{n} packets": {"one": "{n} пакет", "few": "{n} пакета", "many": "{n} пакетов", "other": "{n} пакета"},
-    "{n} packets dropped": {"one": "Отброшен {n} пакет", "few": "Отброшено {n} пакета", "many": "Отброшено {n} пакетов", "other": "Отброшено {n} пакета"},
-    "{n} packets dropped {range}.{started}": {"one": "Отброшен {n} пакет {range}.{started}", "few": "Отброшено {n} пакета {range}.{started}", "many": "Отброшено {n} пакетов {range}.{started}", "other": "Отброшено {n} пакета {range}.{started}"},
-    "{n} passkeys": {"one": "{n} ключ доступа", "few": "{n} ключа доступа", "many": "{n} ключей доступа", "other": "{n} ключа доступа"},
-    "{n} requests {range}": {"one": "{n} запрос {range}", "few": "{n} запроса {range}", "many": "{n} запросов {range}", "other": "{n} запроса {range}"},
-    "{n} rows": {"one": "{n} строка", "few": "{n} строки", "many": "{n} строк", "other": "{n} строки"},
-    "{n} sets": {"one": "{n} набор", "few": "{n} набора", "many": "{n} наборов", "other": "{n} набора"},
-    "{n} settings": {"one": "{n} параметр", "few": "{n} параметра", "many": "{n} параметров", "other": "{n} параметра"},
-    "{n} patterns match ordinary browsers": {"one": "{n} шаблон совпадает с обычными браузерами", "few": "{n} шаблона совпадают с обычными браузерами", "many": "{n} шаблонов совпадают с обычными браузерами", "other": "{n} шаблона совпадают с обычными браузерами"},
+    "{n} active bans": {
+      "one": "{n} активный бан",
+      "few": "{n} активных бана",
+      "many": "{n} активных банов",
+      "other": "{n} активного бана"
+    },
+    "{n} addresses": {
+      "one": "{n} адрес",
+      "few": "{n} адреса",
+      "many": "{n} адресов",
+      "other": "{n} адреса"
+    },
+    "{n} addresses added to {set}": {
+      "one": "{n} адрес добавлен в {set}",
+      "few": "{n} адреса добавлено в {set}",
+      "many": "{n} адресов добавлено в {set}",
+      "other": "{n} адреса добавлено в {set}"
+    },
+    "{n} backends": {
+      "one": "{n} бэкенд",
+      "few": "{n} бэкенда",
+      "many": "{n} бэкендов",
+      "other": "{n} бэкенда"
+    },
+    "{n} bans are recorded, but no XDP program is attached to an interface.": {
+      "one": "Записан {n} бан, но ни к одному интерфейсу не подключена программа XDP.",
+      "few": "Записано {n} бана, но ни к одному интерфейсу не подключена программа XDP.",
+      "many": "Записано {n} банов, но ни к одному интерфейсу не подключена программа XDP.",
+      "other": "Записано {n} бана, но ни к одному интерфейсу не подключена программа XDP."
+    },
+    "{n} changes": {
+      "one": "{n} изменение",
+      "few": "{n} изменения",
+      "many": "{n} изменений",
+      "other": "{n} изменения"
+    },
+    "{n} countries": {
+      "one": "{n} страна",
+      "few": "{n} страны",
+      "many": "{n} стран",
+      "other": "{n} страны"
+    },
+    "{n} days left": {
+      "one": "остался {n} день",
+      "few": "осталось {n} дня",
+      "many": "осталось {n} дней",
+      "other": "осталось {n} дня"
+    },
+    "{n} entries": {
+      "one": "{n} запись",
+      "few": "{n} записи",
+      "many": "{n} записей",
+      "other": "{n} записи"
+    },
+    "{n} failures in a row": {
+      "one": "{n} сбой подряд",
+      "few": "{n} сбоя подряд",
+      "many": "{n} сбоев подряд",
+      "other": "{n} сбоя подряд"
+    },
+    "{n} files": {
+      "one": "{n} файл",
+      "few": "{n} файла",
+      "many": "{n} файлов",
+      "other": "{n} файла"
+    },
+    "{n} listed bans": {
+      "one": "{n} бан в списке",
+      "few": "{n} бана в списке",
+      "many": "{n} банов в списке",
+      "other": "{n} бана в списке"
+    },
+    "{n} objects, {size}": {
+      "one": "{n} объект, {size}",
+      "few": "{n} объекта, {size}",
+      "many": "{n} объектов, {size}",
+      "other": "{n} объекта, {size}"
+    },
+    "{n} packets": {
+      "one": "{n} пакет",
+      "few": "{n} пакета",
+      "many": "{n} пакетов",
+      "other": "{n} пакета"
+    },
+    "{n} packets dropped": {
+      "one": "Отброшен {n} пакет",
+      "few": "Отброшено {n} пакета",
+      "many": "Отброшено {n} пакетов",
+      "other": "Отброшено {n} пакета"
+    },
+    "{n} packets dropped {range}.{started}": {
+      "one": "Отброшен {n} пакет {range}.{started}",
+      "few": "Отброшено {n} пакета {range}.{started}",
+      "many": "Отброшено {n} пакетов {range}.{started}",
+      "other": "Отброшено {n} пакета {range}.{started}"
+    },
+    "{n} passkeys": {
+      "one": "{n} ключ доступа",
+      "few": "{n} ключа доступа",
+      "many": "{n} ключей доступа",
+      "other": "{n} ключа доступа"
+    },
+    "{n} requests {range}": {
+      "one": "{n} запрос {range}",
+      "few": "{n} запроса {range}",
+      "many": "{n} запросов {range}",
+      "other": "{n} запроса {range}"
+    },
+    "{n} rows": {
+      "one": "{n} строка",
+      "few": "{n} строки",
+      "many": "{n} строк",
+      "other": "{n} строки"
+    },
+    "{n} sets": {
+      "one": "{n} набор",
+      "few": "{n} набора",
+      "many": "{n} наборов",
+      "other": "{n} набора"
+    },
+    "{n} settings": {
+      "one": "{n} параметр",
+      "few": "{n} параметра",
+      "many": "{n} параметров",
+      "other": "{n} параметра"
+    },
+    "{n} patterns match ordinary browsers": {
+      "one": "{n} шаблон совпадает с обычными браузерами",
+      "few": "{n} шаблона совпадают с обычными браузерами",
+      "many": "{n} шаблонов совпадают с обычными браузерами",
+      "other": "{n} шаблона совпадают с обычными браузерами"
+    },
     "{rate} packets/s": "{rate} пакетов/с",
     "{rate} req/s": "{rate} запр./с",
     "{rate} req/s, {blocked} blocked": "{rate} запр./с, заблокировано {blocked}",
@@ -2562,10 +2762,30 @@
     "Accept only from": "Принимать только с",
     "Addresses or subnets, one per line. Empty accepts any address the panel lets in.": "Адреса или подсети, по одному в строке. Пустое поле принимает любой адрес, который пускает панель.",
     "The secret stays the same; only what the token may do changes.": "Секрет остаётся прежним; меняется только то, что токену разрешено.",
-    "Changes {n} areas": {"one": "Меняет {n} раздел", "few": "Меняет {n} раздела", "many": "Меняет {n} разделов", "other": "Меняет {n} раздела"},
-    "Reads {n} areas": {"one": "Читает {n} раздел", "few": "Читает {n} раздела", "many": "Читает {n} разделов", "other": "Читает {n} раздела"},
-    "{n} domains": {"one": "{n} домен", "few": "{n} домена", "many": "{n} доменов", "other": "{n} домена"},
-    "{n} networks": {"one": "{n} сеть", "few": "{n} сети", "many": "{n} сетей", "other": "{n} сети"},
+    "Changes {n} areas": {
+      "one": "Меняет {n} раздел",
+      "few": "Меняет {n} раздела",
+      "many": "Меняет {n} разделов",
+      "other": "Меняет {n} раздела"
+    },
+    "Reads {n} areas": {
+      "one": "Читает {n} раздел",
+      "few": "Читает {n} раздела",
+      "many": "Читает {n} разделов",
+      "other": "Читает {n} раздела"
+    },
+    "{n} domains": {
+      "one": "{n} домен",
+      "few": "{n} домена",
+      "many": "{n} доменов",
+      "other": "{n} домена"
+    },
+    "{n} networks": {
+      "one": "{n} сеть",
+      "few": "{n} сети",
+      "many": "{n} сетей",
+      "other": "{n} сети"
+    },
     "Host firewall": "Брандмауэр хоста",
     "Service filters": "Фильтры служб",
     "Which inbound ports are open, and the filters of services besides the web stack.": "Какие входящие порты открыты, и фильтры служб помимо веб-стека.",
@@ -2761,8 +2981,18 @@
     "Path prefixes": "Префиксы путей",
     "Largest body checked (bytes)": "Наибольшее проверяемое тело (байты)",
     "The contract of this domain's API, who may call it and how often per caller.": "Контракт API этого домена, кто может его вызывать и как часто на клиента.",
-    "{n} endpoints": {"one": "{n} конечная точка", "few": "{n} конечные точки", "many": "{n} конечных точек", "other": "{n} конечные точки"},
-    "Imported {n} endpoints": {"one": "Импортирована {n} конечная точка", "few": "Импортированы {n} конечные точки", "many": "Импортировано {n} конечных точек", "other": "Импортированы {n} конечные точки"},
+    "{n} endpoints": {
+      "one": "{n} конечная точка",
+      "few": "{n} конечные точки",
+      "many": "{n} конечных точек",
+      "other": "{n} конечные точки"
+    },
+    "Imported {n} endpoints": {
+      "one": "Импортирована {n} конечная точка",
+      "few": "Импортированы {n} конечные точки",
+      "many": "Импортировано {n} конечных точек",
+      "other": "Импортированы {n} конечные точки"
+    },
     "OWASP CRS rules": "Правила OWASP CRS",
     "A subset of the OWASP Core Rule Set with anomaly scoring: each matching rule adds to a score, and a request that reaches the threshold is refused.": "Подмножество OWASP Core Rule Set с оценкой аномалий: каждое совпавшее правило добавляет баллы, и запрос, достигший порога, отклоняется.",
     "Paranoia level": "Уровень паранойи",
@@ -2849,7 +3079,12 @@
     "Add an AS by number, here or from a request log row, or make a group.": "Добавьте AS по номеру, здесь или из строки журнала запросов, либо создайте группу.",
     "Add as a group": "Добавить как группу",
     "Added group:{name}; its AS are being fetched": "Группа group:{name} добавлена; её AS загружаются",
-    "Added {n} rules": {"one": "Добавлено {n} правило", "few": "Добавлено {n} правила", "many": "Добавлено {n} правил", "other": "Добавлено {n} правила"},
+    "Added {n} rules": {
+      "one": "Добавлено {n} правило",
+      "few": "Добавлено {n} правила",
+      "many": "Добавлено {n} правил",
+      "other": "Добавлено {n} правила"
+    },
     "Add rules": "Добавить правила",
     "A group name is letters, digits, - and _.": "Имя группы состоит из букв, цифр, - и _.",
     "Any separators: one per line, comma lists, or rows pasted from a CSV file.": "Любые разделители: по одному в строке, списки через запятую или строки, вставленные из CSV-файла.",
@@ -2872,14 +3107,29 @@
     "Members": "Участники",
     "Members that no other group or the AS list names are no longer fetched. WAF rules and XDP lists that name the group stop matching.": "Участники, которых не называет другая группа или список AS, больше не загружаются. Правила WAF и списки XDP, которые ссылаются на группу, перестанут срабатывать.",
     "Name at least one AS.": "Укажите хотя бы один AS.",
-    "{n} AS": {"one": "{n} AS", "few": "{n} AS", "many": "{n} AS", "other": "{n} AS"},
-    "{n} AS that only groups name are hidden.": {"one": "Скрыт {n} AS, который есть только в группе.", "few": "Скрыто {n} AS, которые есть только в группах.", "many": "Скрыто {n} AS, которые есть только в группах.", "other": "Скрыто {n} AS, которые есть только в группах."},
+    "{n} AS": {
+      "one": "{n} AS",
+      "few": "{n} AS",
+      "many": "{n} AS",
+      "other": "{n} AS"
+    },
+    "{n} AS that only groups name are hidden.": {
+      "one": "Скрыт {n} AS, который есть только в группе.",
+      "few": "Скрыто {n} AS, которые есть только в группах.",
+      "many": "Скрыто {n} AS, которые есть только в группах.",
+      "other": "Скрыто {n} AS, которые есть только в группах."
+    },
     "New group": "Новая группа",
     "No certificate: the domain answers over plain HTTP only.": "Без сертификата: домен отвечает только по обычному HTTP.",
     "No certificate yet": "Сертификата пока нет",
     "None (HTTP only)": "Нет (только HTTP)",
     "Nothing matches": "Ничего не найдено",
-    "{n} rules read": {"one": "Прочитано {n} правило", "few": "Прочитано {n} правила", "many": "Прочитано {n} правил", "other": "Прочитано {n} правила"},
+    "{n} rules read": {
+      "one": "Прочитано {n} правило",
+      "few": "Прочитано {n} правила",
+      "many": "Прочитано {n} правил",
+      "other": "Прочитано {n} правила"
+    },
     "Paste rules": "Вставить правила",
     "Paste rules copied from another domain or panel, as text or as the JSON of config.json. They are added below the rules you have; save the domain to apply them.": "Вставьте правила, скопированные из другого домена или панели, текстом или в виде JSON из config.json. Они добавятся под существующими правилами; сохраните домен, чтобы применить их.",
     "Referer header": "Заголовок Referer",
@@ -3146,7 +3396,12 @@
     "Busiest addresses": "Самые активные адреса",
     "Refresh every 5 seconds": "Обновлять каждые 5 секунд",
     "Also carries {domains}": "Также обслуживает {domains}",
-    "{n} connections": {"one": "{n} соединение", "few": "{n} соединения", "many": "{n} соединений", "other": "{n} соединения"},
+    "{n} connections": {
+      "one": "{n} соединение",
+      "few": "{n} соединения",
+      "many": "{n} соединений",
+      "other": "{n} соединения"
+    },
     "{shown} of {matching} shown": "показано {shown} из {matching}",
     "No open connections for this domain.": "Нет открытых соединений для этого домена.",
     "No connection matches.": "Ни одно соединение не подходит.",
@@ -3343,7 +3598,15 @@
     "Every domain on every node": "Каждый домен на каждом узле",
     "{node} (takes the whole configuration)": "{node} (берёт всю конфигурацию)",
     "Nodes that get it": "Узлы, которые его получают",
-    "Ticked are the nodes set to get domains added later. You can change this later in Clusters, under Synchronization.": "Отмечены узлы, которым отправляются домены, добавленные позже. Изменить это можно позже в разделе Кластеры, Синхронизация."
+    "Ticked are the nodes set to get domains added later. You can change this later in Clusters, under Synchronization.": "Отмечены узлы, которым отправляются домены, добавленные позже. Изменить это можно позже в разделе Кластеры, Синхронизация.",
+    "Other Source games, A2S queries": "Другие игры на Source, запросы A2S",
+    "Minecraft Bedrock before 26.60 (RakNet)": "Minecraft Bedrock до 26.60 (RakNet)",
+    "Minecraft Bedrock from 26.60 (WebRTC)": "Minecraft Bedrock с 26.60 (WebRTC)",
+    "Any TCP service": "Любой сервис TCP",
+    "Any UDP service": "Любой сервис UDP",
+    "Games and voice": "Игры и голос",
+    "Service presets": "Пресеты сервисов",
+    "Drops packets the service would never accept and limits its queries. Shapes and rates come from published filters and protocol documents.": "Отбрасывает пакеты, которые сервис никогда бы не принял, и ограничивает запросы к нему. Формы и лимиты взяты из опубликованных фильтров и документации протоколов."
   },
   "server": {
     "Access is limited": "Доступ ограничен",
@@ -3427,7 +3690,12 @@
     "The XDP program drops banned addresses again.": "Программа XDP снова отбрасывает забаненные адреса.",
     "The node has not taken the panel's configuration for {duration}: {reason}": "Узел не принимает конфигурацию панели уже {duration}: {reason}",
     "The node runs the panel's configuration again.": "Узел снова работает с конфигурацией панели.",
-    "The panel has not reached this node for {n} polls: {error}": {"one": "Панель не может достучаться до этого узла {n} опрос подряд: {error}", "few": "Панель не может достучаться до этого узла {n} опроса подряд: {error}", "many": "Панель не может достучаться до этого узла {n} опросов подряд: {error}", "other": "Панель не может достучаться до этого узла {n} опроса подряд: {error}"},
+    "The panel has not reached this node for {n} polls: {error}": {
+      "one": "Панель не может достучаться до этого узла {n} опрос подряд: {error}",
+      "few": "Панель не может достучаться до этого узла {n} опроса подряд: {error}",
+      "many": "Панель не может достучаться до этого узла {n} опросов подряд: {error}",
+      "other": "Панель не может достучаться до этого узла {n} опроса подряд: {error}"
+    },
     "The panel reaches this node again.": "Панель снова достаёт до этого узла.",
     "The request could not be completed.": "Не удалось выполнить запрос.",
     "The upstream origin server is currently unreachable.": "Вышестоящий сервер-источник сейчас недоступен.",
@@ -3458,7 +3726,12 @@
     "blocked/s": "заблокировано/с",
     "challenged/s": "проверок/с",
     "challenges": "проверки",
-    "failed {n} times in a row": {"one": "не удалось {n} раз подряд", "few": "не удалось {n} раза подряд", "many": "не удалось {n} раз подряд", "other": "не удалось {n} раза подряд"},
+    "failed {n} times in a row": {
+      "one": "не удалось {n} раз подряд",
+      "few": "не удалось {n} раза подряд",
+      "many": "не удалось {n} раз подряд",
+      "other": "не удалось {n} раза подряд"
+    },
     "has not updated for three of its intervals": "не обновлялся три своих интервала",
     "network lists": "списки сетей",
     "none: requests reached the backend": "нет: запросы дошли до бэкенда",
@@ -3477,7 +3750,12 @@
     "Solve a puzzle": "Решить головоломку",
     "XDP does not cover every interface on {node}": "XDP покрывает не все интерфейсы на {node}",
     "XDP filters, but {interfaces} has an address and no XDP program, so L7 also checks bans for traffic arriving there. Attach XDP to it, or list it under Internal interfaces on the XDP filtering page if no outside traffic arrives on it.": "XDP фильтрует, но у {interfaces} есть адрес и нет программы XDP, поэтому L7 также проверяет баны для трафика, приходящего туда. Подключите к нему XDP или добавьте его во внутренние интерфейсы на странице фильтрации XDP, если внешний трафик туда не приходит.",
-    "About {n} visitors are ahead of you.": {"one": "Перед вами примерно {n} посетитель.", "few": "Перед вами примерно {n} посетителя.", "many": "Перед вами примерно {n} посетителей.", "other": "Перед вами примерно {n} посетителя."},
+    "About {n} visitors are ahead of you.": {
+      "one": "Перед вами примерно {n} посетитель.",
+      "few": "Перед вами примерно {n} посетителя.",
+      "many": "Перед вами примерно {n} посетителей.",
+      "other": "Перед вами примерно {n} посетителя."
+    },
     "Next check in {seconds} seconds.": "Следующая проверка через {seconds} с.",
     "The site has more visitors than it can serve right now, so you wait your turn here. This page checks again by itself; keep it open.": "Сейчас у сайта больше посетителей, чем он может обслужить, поэтому дождитесь здесь своей очереди. Страница сама проверит снова; не закрывайте её.",
     "The site is busy. Try again in {seconds} seconds.": "Сайт перегружен. Попробуйте снова через {seconds} с.",

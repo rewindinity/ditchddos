@@ -203,19 +203,33 @@ ditchddos-l3/include/ditchddos_maps.h:584 macro SERVICE_OPENVPN | #define SERVIC
 ditchddos-l3/include/ditchddos_maps.h:585 macro SERVICE_MUMBLE | #define SERVICE_MUMBLE 15
 ditchddos-l3/include/ditchddos_maps.h:586 macro SERVICE_SIP | #define SERVICE_SIP 16
 ditchddos-l3/include/ditchddos_maps.h:587 macro SERVICE_FIVEM_TCP | #define SERVICE_FIVEM_TCP 17
-ditchddos-l3/include/ditchddos_maps.h:588 macro SERVICE_KINDS | #define SERVICE_KINDS 32
-ditchddos-l3/include/ditchddos_maps.h:590 struct xdp_service_config | struct xdp_service_config
-ditchddos-l3/include/ditchddos_maps.h:601 macro SERVICE_STAT | #define SERVICE_STAT(kind, reason) ((kind) * PROTO_REASONS + (reason))
-ditchddos-l3/include/ditchddos_maps.h:602 macro SERVICE_STAT_SLOTS | #define SERVICE_STAT_SLOTS (SERVICE_KINDS * PROTO_REASONS)
-ditchddos-l3/include/ditchddos_maps.h:603 macro SERVICE_BUCKET_ALL | #define SERVICE_BUCKET_ALL 0x200 /* proto_bucket_key.kind of the all_pps bucket */
-ditchddos-l3/include/ditchddos_maps.h:610 macro SIGNATURE_WORDS | #define SIGNATURE_WORDS 3
-ditchddos-l3/include/ditchddos_maps.h:611 macro SIGNATURE_SLOTS | #define SIGNATURE_SLOTS 8
-ditchddos-l3/include/ditchddos_maps.h:612 macro SIGNATURE_OFF | #define SIGNATURE_OFF 0
-ditchddos-l3/include/ditchddos_maps.h:613 macro SIGNATURE_DROP | #define SIGNATURE_DROP 1
-ditchddos-l3/include/ditchddos_maps.h:614 macro SIGNATURE_OBSERVE | #define SIGNATURE_OBSERVE 2
-ditchddos-l3/include/ditchddos_maps.h:616 struct xdp_signature | struct xdp_signature
-ditchddos-l3/include/ditchddos_maps.h:624 struct packet_sample | struct packet_sample
-ditchddos-l3/include/ditchddos_maps.h:632 macro SAMPLE_RING_BYTES | #define SAMPLE_RING_BYTES (1 << 19)
+ditchddos-l3/include/ditchddos_maps.h:588 macro SERVICE_DNS | #define SERVICE_DNS 18
+ditchddos-l3/include/ditchddos_maps.h:589 macro SERVICE_DNS_TCP | #define SERVICE_DNS_TCP 19
+ditchddos-l3/include/ditchddos_maps.h:590 macro SERVICE_TLS | #define SERVICE_TLS 20
+ditchddos-l3/include/ditchddos_maps.h:591 macro SERVICE_HTTP | #define SERVICE_HTTP 21
+ditchddos-l3/include/ditchddos_maps.h:592 macro SERVICE_TCP | #define SERVICE_TCP 22 /* any TCP service: new connections are metered */
+ditchddos-l3/include/ditchddos_maps.h:593 macro SERVICE_REDIS | #define SERVICE_REDIS 23
+ditchddos-l3/include/ditchddos_maps.h:594 macro SERVICE_RDP | #define SERVICE_RDP 24
+ditchddos-l3/include/ditchddos_maps.h:595 macro SERVICE_RDP_UDP | #define SERVICE_RDP_UDP 25
+ditchddos-l3/include/ditchddos_maps.h:596 macro SERVICE_CS2 | #define SERVICE_CS2 26
+ditchddos-l3/include/ditchddos_maps.h:597 macro SERVICE_CSGO | #define SERVICE_CSGO 27
+ditchddos-l3/include/ditchddos_maps.h:598 macro SERVICE_SCPSL | #define SERVICE_SCPSL 28 /* SCP: Secret Laboratory, LiteNetLib */
+ditchddos-l3/include/ditchddos_maps.h:599 macro SERVICE_WIREGUARD | #define SERVICE_WIREGUARD 29
+ditchddos-l3/include/ditchddos_maps.h:600 macro SERVICE_QUIC | #define SERVICE_QUIC 30
+ditchddos-l3/include/ditchddos_maps.h:601 macro SERVICE_UDP | #define SERVICE_UDP 31 /* any UDP service: every packet is metered */
+ditchddos-l3/include/ditchddos_maps.h:602 macro SERVICE_KINDS | #define SERVICE_KINDS 64
+ditchddos-l3/include/ditchddos_maps.h:604 struct xdp_service_config | struct xdp_service_config
+ditchddos-l3/include/ditchddos_maps.h:615 macro SERVICE_STAT | #define SERVICE_STAT(kind, reason) ((kind) * PROTO_REASONS + (reason))
+ditchddos-l3/include/ditchddos_maps.h:616 macro SERVICE_STAT_SLOTS | #define SERVICE_STAT_SLOTS (SERVICE_KINDS * PROTO_REASONS)
+ditchddos-l3/include/ditchddos_maps.h:617 macro SERVICE_BUCKET_ALL | #define SERVICE_BUCKET_ALL 0x200 /* proto_bucket_key.kind of the all_pps bucket */
+ditchddos-l3/include/ditchddos_maps.h:624 macro SIGNATURE_WORDS | #define SIGNATURE_WORDS 3
+ditchddos-l3/include/ditchddos_maps.h:625 macro SIGNATURE_SLOTS | #define SIGNATURE_SLOTS 8
+ditchddos-l3/include/ditchddos_maps.h:626 macro SIGNATURE_OFF | #define SIGNATURE_OFF 0
+ditchddos-l3/include/ditchddos_maps.h:627 macro SIGNATURE_DROP | #define SIGNATURE_DROP 1
+ditchddos-l3/include/ditchddos_maps.h:628 macro SIGNATURE_OBSERVE | #define SIGNATURE_OBSERVE 2
+ditchddos-l3/include/ditchddos_maps.h:630 struct xdp_signature | struct xdp_signature
+ditchddos-l3/include/ditchddos_maps.h:638 struct packet_sample | struct packet_sample
+ditchddos-l3/include/ditchddos_maps.h:646 macro SAMPLE_RING_BYTES | #define SAMPLE_RING_BYTES (1 << 19)
 ditchddos-l3/include/ditchddos_siphash.h:9 macro __always_inline | #define __always_inline inline __attribute__((always_inline))
 ditchddos-l3/include/ditchddos_siphash.h:12 struct sip_state | struct sip_state
 ditchddos-l3/include/ditchddos_siphash.h:16 macro SIP_ROTL | #define SIP_ROTL(x, b) (((x) << (b)) | ((x) >> (64 - (b))))
@@ -592,35 +606,35 @@ ditchddos-l3/src/ditchddos_xdp.c:3249 func cidr_load | static int cidr_load(int 
 ditchddos-l3/src/ditchddos_xdp.c:3286 func cmd_cidr | static int cmd_cidr(int argc, char **argv)
 ditchddos-l3/src/ditchddos_xdp.c:3320 func main | int main(int argc, char **argv)
 ditchddos-l3/src/ditchddos_xdp_stages.h:6 struct service | struct service
-ditchddos-l3/src/ditchddos_xdp_stages.h:38 struct profile_flag | struct profile_flag
-ditchddos-l3/src/ditchddos_xdp_stages.h:51 func parse_state | static __u32 parse_state(const char *text)
-ditchddos-l3/src/ditchddos_xdp_stages.h:60 func find_service | static const struct service *find_service(const char *name)
-ditchddos-l3/src/ditchddos_xdp_stages.h:68 func service_name | static const char *service_name(__u32 kind)
-ditchddos-l3/src/ditchddos_xdp_stages.h:81 func read_stage | static void read_stage(int fd, struct xdp_stage_config *stage)
-ditchddos-l3/src/ditchddos_xdp_stages.h:87 func write_stage | static void write_stage(int fd, const struct xdp_stage_config *stage)
-ditchddos-l3/src/ditchddos_xdp_stages.h:93 func change_stage_flags | static void change_stage_flags(__u32 set, __u32 clear)
-ditchddos-l3/src/ditchddos_xdp_stages.h:104 func seed_stages | static void seed_stages(void)
-ditchddos-l3/src/ditchddos_xdp_stages.h:128 func mapped_address | static void mapped_address(__u8 *out, int family, const void *address)
-ditchddos-l3/src/ditchddos_xdp_stages.h:143 func refresh_local_addresses | static void refresh_local_addresses(void)
-ditchddos-l3/src/ditchddos_xdp_stages.h:193 func per_cpu_sum | static __u64 per_cpu_sum(int fd, __u32 slot, size_t words, size_t word)
-ditchddos-l3/src/ditchddos_xdp_stages.h:210 func format_mapped | static void format_mapped(const __u8 *addr, __u32 bits, char *text, size_t size)
-ditchddos-l3/src/ditchddos_xdp_stages.h:224 func print_services | static void print_services(void)
-ditchddos-l3/src/ditchddos_xdp_stages.h:250 func any_service_port | static int any_service_port(int ports_fd)
-ditchddos-l3/src/ditchddos_xdp_stages.h:263 func cmd_service | static int cmd_service(int argc, char **argv)
-ditchddos-l3/src/ditchddos_xdp_stages.h:338 func print_tcpstate | static void print_tcpstate(void)
-ditchddos-l3/src/ditchddos_xdp_stages.h:358 func cmd_tcpstate | static int cmd_tcpstate(int argc, char **argv)
-ditchddos-l3/src/ditchddos_xdp_stages.h:390 func parse_profile | static __u32 parse_profile(const char *text)
-ditchddos-l3/src/ditchddos_xdp_stages.h:399 func read_target_profile | static void read_target_profile(int fd, __u32 id, struct xdp_profile *profile)
-ditchddos-l3/src/ditchddos_xdp_stages.h:405 func print_target_profile | static void print_target_profile(__u32 id)
-ditchddos-l3/src/ditchddos_xdp_stages.h:430 func list_targets | static void list_targets(void)
-ditchddos-l3/src/ditchddos_xdp_stages.h:468 func target_key_for | static struct target_key target_key_for(const char *text)
-ditchddos-l3/src/ditchddos_xdp_stages.h:480 func target_add | static void target_add(int argc, char **argv)
-ditchddos-l3/src/ditchddos_xdp_stages.h:512 func target_profile_set | static void target_profile_set(__u32 id, int argc, char **argv)
-ditchddos-l3/src/ditchddos_xdp_stages.h:578 func target_list_set | static void target_list_set(const char *action, __u32 id, const char *network)
-ditchddos-l3/src/ditchddos_xdp_stages.h:599 func cmd_target | static int cmd_target(int argc, char **argv)
-ditchddos-l3/src/ditchddos_xdp_stages.h:628 func print_signatures | static int print_signatures(void)
-ditchddos-l3/src/ditchddos_xdp_stages.h:666 func cmd_signature | static int cmd_signature(int argc, char **argv)
-ditchddos-l3/src/ditchddos_xdp_stages.h:689 func print_stages | static void print_stages(void)
+ditchddos-l3/src/ditchddos_xdp_stages.h:52 struct profile_flag | struct profile_flag
+ditchddos-l3/src/ditchddos_xdp_stages.h:65 func parse_state | static __u32 parse_state(const char *text)
+ditchddos-l3/src/ditchddos_xdp_stages.h:74 func find_service | static const struct service *find_service(const char *name)
+ditchddos-l3/src/ditchddos_xdp_stages.h:82 func service_name | static const char *service_name(__u32 kind)
+ditchddos-l3/src/ditchddos_xdp_stages.h:95 func read_stage | static void read_stage(int fd, struct xdp_stage_config *stage)
+ditchddos-l3/src/ditchddos_xdp_stages.h:101 func write_stage | static void write_stage(int fd, const struct xdp_stage_config *stage)
+ditchddos-l3/src/ditchddos_xdp_stages.h:107 func change_stage_flags | static void change_stage_flags(__u32 set, __u32 clear)
+ditchddos-l3/src/ditchddos_xdp_stages.h:118 func seed_stages | static void seed_stages(void)
+ditchddos-l3/src/ditchddos_xdp_stages.h:142 func mapped_address | static void mapped_address(__u8 *out, int family, const void *address)
+ditchddos-l3/src/ditchddos_xdp_stages.h:157 func refresh_local_addresses | static void refresh_local_addresses(void)
+ditchddos-l3/src/ditchddos_xdp_stages.h:207 func per_cpu_sum | static __u64 per_cpu_sum(int fd, __u32 slot, size_t words, size_t word)
+ditchddos-l3/src/ditchddos_xdp_stages.h:224 func format_mapped | static void format_mapped(const __u8 *addr, __u32 bits, char *text, size_t size)
+ditchddos-l3/src/ditchddos_xdp_stages.h:238 func print_services | static void print_services(void)
+ditchddos-l3/src/ditchddos_xdp_stages.h:264 func any_service_port | static int any_service_port(int ports_fd)
+ditchddos-l3/src/ditchddos_xdp_stages.h:277 func cmd_service | static int cmd_service(int argc, char **argv)
+ditchddos-l3/src/ditchddos_xdp_stages.h:352 func print_tcpstate | static void print_tcpstate(void)
+ditchddos-l3/src/ditchddos_xdp_stages.h:372 func cmd_tcpstate | static int cmd_tcpstate(int argc, char **argv)
+ditchddos-l3/src/ditchddos_xdp_stages.h:404 func parse_profile | static __u32 parse_profile(const char *text)
+ditchddos-l3/src/ditchddos_xdp_stages.h:413 func read_target_profile | static void read_target_profile(int fd, __u32 id, struct xdp_profile *profile)
+ditchddos-l3/src/ditchddos_xdp_stages.h:419 func print_target_profile | static void print_target_profile(__u32 id)
+ditchddos-l3/src/ditchddos_xdp_stages.h:444 func list_targets | static void list_targets(void)
+ditchddos-l3/src/ditchddos_xdp_stages.h:482 func target_key_for | static struct target_key target_key_for(const char *text)
+ditchddos-l3/src/ditchddos_xdp_stages.h:494 func target_add | static void target_add(int argc, char **argv)
+ditchddos-l3/src/ditchddos_xdp_stages.h:526 func target_profile_set | static void target_profile_set(__u32 id, int argc, char **argv)
+ditchddos-l3/src/ditchddos_xdp_stages.h:592 func target_list_set | static void target_list_set(const char *action, __u32 id, const char *network)
+ditchddos-l3/src/ditchddos_xdp_stages.h:613 func cmd_target | static int cmd_target(int argc, char **argv)
+ditchddos-l3/src/ditchddos_xdp_stages.h:642 func print_signatures | static int print_signatures(void)
+ditchddos-l3/src/ditchddos_xdp_stages.h:680 func cmd_signature | static int cmd_signature(int argc, char **argv)
+ditchddos-l3/src/ditchddos_xdp_stages.h:703 func print_stages | static void print_stages(void)
 ditchddos-l3/src/stage_maps.bpf.h:3 macro PINNED_ARRAY | #define PINNED_ARRAY(name, kind, entries, value_type) \ struct { \ __uint(type, kind); \ __uint(max_entries, entries); \ __type(key, __u32); \ __type(value, value_type); \ __uint(…
 ditchddos-l3/src/stage_maps.bpf.h:83 struct stage_scratch | struct stage_scratch
 ditchddos-l3/src/stage_maps.bpf.h:97 func stage_config | xdp_stage_config *stage_config(void)
@@ -636,40 +650,53 @@ ditchddos-l3/src/stage_maps.bpf.h:187 func address_is_local | static __always_in
 ditchddos-l3/src/stages.bpf.h:8 macro OOB_HEADER | #define OOB_HEADER 0xffffffffU
 ditchddos-l3/src/stages.bpf.h:9 macro TS3_CLIENT_HEADER | #define TS3_CLIENT_HEADER 18
 ditchddos-l3/src/stages.bpf.h:10 macro TS3_COMMAND_OFFSET | #define TS3_COMMAND_OFFSET 17
-ditchddos-l3/src/stages.bpf.h:11 macro MUMBLE_MIN | #define MUMBLE_MIN 5
-ditchddos-l3/src/stages.bpf.h:12 macro MUMBLE_MAX | #define MUMBLE_MAX 1024
-ditchddos-l3/src/stages.bpf.h:13 macro STUN_HEADER | #define STUN_HEADER 20
-ditchddos-l3/src/stages.bpf.h:14 macro MINECRAFT_HOST_LEGACY | #define MINECRAFT_HOST_LEGACY (255 * 3)
-ditchddos-l3/src/stages.bpf.h:15 macro MINECRAFT_HOST_MAX | #define MINECRAFT_HOST_MAX (1024 * 3)
-ditchddos-l3/src/stages.bpf.h:16 macro MINECRAFT_LONG_HOST_VERSION | #define MINECRAFT_LONG_HOST_VERSION 778
-ditchddos-l3/src/stages.bpf.h:17 macro MINECRAFT_MAX_LENGTH | #define MINECRAFT_MAX_LENGTH (5 + 5 + 5 + MINECRAFT_HOST_MAX + 2 + 5)
-ditchddos-l3/src/stages.bpf.h:19 func address_at | static __always_inline void address_at(__u8 *out, const void *l3, int is_v4, int source, const void *data_end)
-ditchddos-l3/src/stages.bpf.h:32 func find_target | __noinline int find_target(struct xdp_md *ctx)
-ditchddos-l3/src/stages.bpf.h:105 func target_count | static __always_inline void target_count(__u32 profile, int verdict, __u64 bytes)
-ditchddos-l3/src/stages.bpf.h:120 func service_count | static __always_inline void service_count(__u32 kind, __u32 reason)
-ditchddos-l3/src/stages.bpf.h:129 func service_over_rate | static __always_inline int service_over_rate(const struct xdp_service_config *config, struct proto_bucket_key *key, __u32 kind, __u64 now)
-ditchddos-l3/src/stages.bpf.h:149 func raknet_magic | static __always_inline int raknet_magic(const __u8 *at, const void *data_end)
-ditchddos-l3/src/stages.bpf.h:160 func service_shape | static __always_inline int service_shape(__u32 kind, const __u8 *p, __u32 length, const void *data_end)
-ditchddos-l3/src/stages.bpf.h:247 func read_varint | static __always_inline int read_varint(const __u8 *p, __u32 *offset, __u32 *value, const void *data_end)
-ditchddos-l3/src/stages.bpf.h:275 func minecraft_handshake | __noinline int minecraft_handshake(struct xdp_md *ctx, __u32 payload_offset)
-ditchddos-l3/src/stages.bpf.h:303 func flow_key | static __always_inline int flow_key(struct tcp_flow_key *key, const void *l3, int is_v4, const struct tcphdr *th, int inbound, const void *data_end)
-ditchddos-l3/src/stages.bpf.h:315 func tcp_payload | static __always_inline __u32 tcp_payload(const void *l3, int is_v4, const struct tcphdr *th, __u32 l3_offset, __u32 l4_offset, const void *data_end)
-ditchddos-l3/src/stages.bpf.h:337 func judge_service | __noinline int judge_service(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 meta)
-ditchddos-l3/src/stages.bpf.h:431 func socket_expects | static __always_inline int socket_expects(struct xdp_md *ctx, const void *l3, struct tcphdr *th, int is_v4, const void *data_end)
-ditchddos-l3/src/stages.bpf.h:477 func judge_tcp_state | __noinline int judge_tcp_state(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 is_v4)
-ditchddos-l3/src/stages.bpf.h:524 func target_refuses | static __always_inline int target_refuses(struct stage_scratch *scratch, const struct xdp_profile *profile, const void *l3, int is_v4, const void *data_end)
-ditchddos-l3/src/stages.bpf.h:541 func describe_packet | __noinline int describe_packet(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 meta)
-ditchddos-l3/src/stages.bpf.h:591 func judge_signatures | __noinline int judge_signatures(__u32 profile)
-ditchddos-l3/src/stages.bpf.h:623 func sample_packet | static __always_inline void sample_packet(const struct xdp_stage_config *config, const struct stage_scratch *scratch, const void *l3, int is_v4, const void *data_end)
-ditchddos-l3/src/stages.bpf.h:650 func run_capture | static __always_inline void run_capture(struct xdp_md *ctx, int verdict)
-ditchddos-l3/src/stages.bpf.h:659 func judge_stage | static __always_inline __u32 judge_stage(struct xdp_md *ctx, struct xdp_stage_config *config, struct stage_scratch *scratch)
-ditchddos-l3/src/stages.bpf.h:711 func take_back_pass | static __always_inline void take_back_pass(void)
-ditchddos-l3/src/stages.bpf.h:721 func xdp_services | int xdp_services(struct xdp_md *ctx)
-ditchddos-l3/src/stages.bpf.h:742 prototype xdp_filter_target | int xdp_filter_target(struct xdp_md *ctx);
-ditchddos-l3/src/stages.bpf.h:758 func filter_with | static __always_inline int filter_with(struct xdp_md *ctx, struct xdp_stage_config *config, __u32 profile)
-ditchddos-l3/src/stages.bpf.h:784 func xdp_filter_target | int xdp_filter_target(struct xdp_md *ctx)
-ditchddos-l3/src/stages.bpf.h:793 func xdp_filter | int xdp_filter(struct xdp_md *ctx)
-ditchddos-l3/src/stages.bpf.h:814 func tcp_record | static __noinline void tcp_record(struct __sk_buff *skb)
+ditchddos-l3/src/stages.bpf.h:11 macro LITENETLIB_PROPERTIES | #define LITENETLIB_PROPERTIES 19
+ditchddos-l3/src/stages.bpf.h:12 macro LITENETLIB_CHANNEL_HEADER | #define LITENETLIB_CHANNEL_HEADER 4
+ditchddos-l3/src/stages.bpf.h:13 macro LITENETLIB_FRAGMENT_HEADER | #define LITENETLIB_FRAGMENT_HEADER 10
+ditchddos-l3/src/stages.bpf.h:14 macro QUIC_INITIAL_MIN | #define QUIC_INITIAL_MIN 1200
+ditchddos-l3/src/stages.bpf.h:15 macro RDPUDP_SYN | #define RDPUDP_SYN 0x1
+ditchddos-l3/src/stages.bpf.h:16 macro RDPUDP_ACK | #define RDPUDP_ACK 0x4
+ditchddos-l3/src/stages.bpf.h:18 macro RDPUDP_SYN_MIN | #define RDPUDP_SYN_MIN 1132
+ditchddos-l3/src/stages.bpf.h:19 macro RDPUDP_SYN_MAX | #define RDPUDP_SYN_MAX 1232
+ditchddos-l3/src/stages.bpf.h:20 macro MUMBLE_MIN | #define MUMBLE_MIN 5
+ditchddos-l3/src/stages.bpf.h:21 macro MUMBLE_MAX | #define MUMBLE_MAX 1024
+ditchddos-l3/src/stages.bpf.h:22 macro STUN_HEADER | #define STUN_HEADER 20
+ditchddos-l3/src/stages.bpf.h:23 macro MINECRAFT_HOST_LEGACY | #define MINECRAFT_HOST_LEGACY (255 * 3)
+ditchddos-l3/src/stages.bpf.h:24 macro MINECRAFT_HOST_MAX | #define MINECRAFT_HOST_MAX (1024 * 3)
+ditchddos-l3/src/stages.bpf.h:25 macro MINECRAFT_LONG_HOST_VERSION | #define MINECRAFT_LONG_HOST_VERSION 778
+ditchddos-l3/src/stages.bpf.h:26 macro MINECRAFT_MAX_LENGTH | #define MINECRAFT_MAX_LENGTH (5 + 5 + 5 + MINECRAFT_HOST_MAX + 2 + 5)
+ditchddos-l3/src/stages.bpf.h:28 func address_at | static __always_inline void address_at(__u8 *out, const void *l3, int is_v4, int source, const void *data_end)
+ditchddos-l3/src/stages.bpf.h:41 func find_target | __noinline int find_target(struct xdp_md *ctx)
+ditchddos-l3/src/stages.bpf.h:114 func target_count | static __always_inline void target_count(__u32 profile, int verdict, __u64 bytes)
+ditchddos-l3/src/stages.bpf.h:129 func service_count | static __always_inline void service_count(__u32 kind, __u32 reason)
+ditchddos-l3/src/stages.bpf.h:138 func service_over_rate | static __always_inline int service_over_rate(const struct xdp_service_config *config, struct proto_bucket_key *key, __u32 kind, __u64 now)
+ditchddos-l3/src/stages.bpf.h:158 func raknet_magic | static __always_inline int raknet_magic(const __u8 *at, const void *data_end)
+ditchddos-l3/src/stages.bpf.h:169 func litenetlib_shape_ok | static __always_inline int litenetlib_shape_ok(const __u8 *p, __u32 length, const void *data_end)
+ditchddos-l3/src/stages.bpf.h:183 func quic_shape | static __always_inline int quic_shape(const __u8 *p, __u32 length, const void *data_end)
+ditchddos-l3/src/stages.bpf.h:202 func service_shape | static __always_inline int service_shape(__u32 kind, const __u8 *p, __u32 length, const void *data_end)
+ditchddos-l3/src/stages.bpf.h:313 func method_byte | static __always_inline int method_byte(__u8 byte)
+ditchddos-l3/src/stages.bpf.h:318 func first_data_judged | static __always_inline int first_data_judged(__u32 kind)
+ditchddos-l3/src/stages.bpf.h:325 func first_data | __noinline int first_data(struct xdp_md *ctx, __u32 payload_offset, __u32 length, __u32 kind)
+ditchddos-l3/src/stages.bpf.h:359 func read_varint | static __always_inline int read_varint(const __u8 *p, __u32 *offset, __u32 *value, const void *data_end)
+ditchddos-l3/src/stages.bpf.h:387 func minecraft_handshake | __noinline int minecraft_handshake(struct xdp_md *ctx, __u32 payload_offset)
+ditchddos-l3/src/stages.bpf.h:415 func flow_key | static __always_inline int flow_key(struct tcp_flow_key *key, const void *l3, int is_v4, const struct tcphdr *th, int inbound, const void *data_end)
+ditchddos-l3/src/stages.bpf.h:427 func tcp_payload | static __always_inline __u32 tcp_payload(const void *l3, int is_v4, const struct tcphdr *th, __u32 l3_offset, __u32 l4_offset, const void *data_end)
+ditchddos-l3/src/stages.bpf.h:449 func judge_service | __noinline int judge_service(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 meta)
+ditchddos-l3/src/stages.bpf.h:549 func socket_expects | static __always_inline int socket_expects(struct xdp_md *ctx, const void *l3, struct tcphdr *th, int is_v4, const void *data_end)
+ditchddos-l3/src/stages.bpf.h:595 func judge_tcp_state | __noinline int judge_tcp_state(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 is_v4)
+ditchddos-l3/src/stages.bpf.h:642 func target_refuses | static __always_inline int target_refuses(struct stage_scratch *scratch, const struct xdp_profile *profile, const void *l3, int is_v4, const void *data_end)
+ditchddos-l3/src/stages.bpf.h:659 func describe_packet | __noinline int describe_packet(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 meta)
+ditchddos-l3/src/stages.bpf.h:709 func judge_signatures | __noinline int judge_signatures(__u32 profile)
+ditchddos-l3/src/stages.bpf.h:741 func sample_packet | static __always_inline void sample_packet(const struct xdp_stage_config *config, const struct stage_scratch *scratch, const void *l3, int is_v4, const void *data_end)
+ditchddos-l3/src/stages.bpf.h:768 func run_capture | static __always_inline void run_capture(struct xdp_md *ctx, int verdict)
+ditchddos-l3/src/stages.bpf.h:777 func judge_stage | static __always_inline __u32 judge_stage(struct xdp_md *ctx, struct xdp_stage_config *config, struct stage_scratch *scratch)
+ditchddos-l3/src/stages.bpf.h:829 func take_back_pass | static __always_inline void take_back_pass(void)
+ditchddos-l3/src/stages.bpf.h:839 func xdp_services | int xdp_services(struct xdp_md *ctx)
+ditchddos-l3/src/stages.bpf.h:860 prototype xdp_filter_target | int xdp_filter_target(struct xdp_md *ctx);
+ditchddos-l3/src/stages.bpf.h:876 func filter_with | static __always_inline int filter_with(struct xdp_md *ctx, struct xdp_stage_config *config, __u32 profile)
+ditchddos-l3/src/stages.bpf.h:902 func xdp_filter_target | int xdp_filter_target(struct xdp_md *ctx)
+ditchddos-l3/src/stages.bpf.h:911 func xdp_filter | int xdp_filter(struct xdp_md *ctx)
+ditchddos-l3/src/stages.bpf.h:932 func tcp_record | static __noinline void tcp_record(struct __sk_buff *skb)
 ditchddos-l3/tests/datapath_test.c:27 macro CLOCK_TICK_NS test | #define CLOCK_TICK_NS 50000000ULL
 ditchddos-l3/tests/datapath_test.c:28 macro TEST_PIN_DIR test | #define TEST_PIN_DIR "/sys/fs/bpf/ditchddos_test"
 ditchddos-l3/tests/datapath_test.c:29 macro XDP_DROP_RESULT test | #define XDP_DROP_RESULT 1
@@ -909,17 +936,20 @@ ditchddos-l3/tests/stages_test.h:387 func test_fivem_meters_queries_packets_and_
 ditchddos-l3/tests/stages_test.h:415 func test_raknet_checks_the_magic_where_each_message_has_it test | static void test_raknet_checks_the_magic_where_each_message_has_it(void)
 ditchddos-l3/tests/stages_test.h:436 func test_webrtc_takes_stun_and_dtls test | static void test_webrtc_takes_stun_and_dtls(void)
 ditchddos-l3/tests/stages_test.h:459 func test_teamspeak_openvpn_mumble_and_sip_shapes test | static void test_teamspeak_openvpn_mumble_and_sip_shapes(void)
-ditchddos-l3/tests/stages_test.h:501 func minecraft test | static int minecraft(__u16 sport, __u8 flags, __u32 seq, const void *payload, __u32 size)
-ditchddos-l3/tests/stages_test.h:517 func test_minecraft_opens_with_a_handshake test | static void test_minecraft_opens_with_a_handshake(void)
-ditchddos-l3/tests/stages_test.h:550 func server_segment test | static void server_segment(struct frame *f, __u32 client, __u16 port, __u8 flags, __u32 seq)
-ditchddos-l3/tests/stages_test.h:565 func client_ack test | static int client_ack(__u32 source, __u16 port, __u32 ack, __u8 flags)
-ditchddos-l3/tests/stages_test.h:575 func test_segments_of_no_connection_drop test | static void test_segments_of_no_connection_drop(void)
-ditchddos-l3/tests/stages_test.h:621 func test_tcp_state_knows_the_sockets_of_this_host test | static void test_tcp_state_knows_the_sockets_of_this_host(void)
-ditchddos-l3/tests/stages_test.h:657 func test_the_proxy_never_touches_forwarded_addresses test | static void test_the_proxy_never_touches_forwarded_addresses(void)
-ditchddos-l3/tests/stages_test.h:689 func test_a_forwarded_target_proves_sources_by_a_reset test | static void test_a_forwarded_target_proves_sources_by_a_reset(void)
-ditchddos-l3/tests/stages_test.h:756 func on_sample test | static int on_sample(void *ctx, void *data, size_t size)
-ditchddos-l3/tests/stages_test.h:765 func test_signatures_match_what_samples_show test | static void test_signatures_match_what_samples_show(void)
-ditchddos-l3/tests/stages_test.h:817 func test_stages test | static void test_stages(struct bpf_object *object)
+ditchddos-l3/tests/stages_test.h:501 func segment test | static int segment(__u16 port, __u16 sport, __u8 flags, __u32 seq, const void *payload, __u32 size)
+ditchddos-l3/tests/stages_test.h:513 func minecraft test | static int minecraft(__u16 sport, __u8 flags, __u32 seq, const void *payload, __u32 size)
+ditchddos-l3/tests/stages_test.h:522 func test_minecraft_opens_with_a_handshake test | static void test_minecraft_opens_with_a_handshake(void)
+ditchddos-l3/tests/stages_test.h:554 func test_tcp_services_check_the_first_bytes test | static void test_tcp_services_check_the_first_bytes(void)
+ditchddos-l3/tests/stages_test.h:617 func test_udp_services_check_their_shapes test | static void test_udp_services_check_their_shapes(void)
+ditchddos-l3/tests/stages_test.h:691 func server_segment test | static void server_segment(struct frame *f, __u32 client, __u16 port, __u8 flags, __u32 seq)
+ditchddos-l3/tests/stages_test.h:706 func client_ack test | static int client_ack(__u32 source, __u16 port, __u32 ack, __u8 flags)
+ditchddos-l3/tests/stages_test.h:716 func test_segments_of_no_connection_drop test | static void test_segments_of_no_connection_drop(void)
+ditchddos-l3/tests/stages_test.h:762 func test_tcp_state_knows_the_sockets_of_this_host test | static void test_tcp_state_knows_the_sockets_of_this_host(void)
+ditchddos-l3/tests/stages_test.h:798 func test_the_proxy_never_touches_forwarded_addresses test | static void test_the_proxy_never_touches_forwarded_addresses(void)
+ditchddos-l3/tests/stages_test.h:830 func test_a_forwarded_target_proves_sources_by_a_reset test | static void test_a_forwarded_target_proves_sources_by_a_reset(void)
+ditchddos-l3/tests/stages_test.h:897 func on_sample test | static int on_sample(void *ctx, void *data, size_t size)
+ditchddos-l3/tests/stages_test.h:906 func test_signatures_match_what_samples_show test | static void test_signatures_match_what_samples_show(void)
+ditchddos-l3/tests/stages_test.h:958 func test_stages test | static void test_stages(struct bpf_object *object)
 ditchddos-l3/tests/synproxy_peer.c:19 func die test | static void die(const char *what)
 ditchddos-l3/tests/synproxy_peer.c:25 func serve test | static __attribute__((noreturn)) void serve(int port)
 ditchddos-l3/tests/synproxy_peer.c:66 func checksum test | static __u16 checksum(const __u8 *data, size_t size, __u32 sum)
@@ -3299,36 +3329,40 @@ ditchddos-l7/src/config/shield.rs:119 enum ObservableMode | pub enum ObservableM
 ditchddos-l7/src/config/shield.rs:129 struct TcpStateConfig | pub struct TcpStateConfig
 ditchddos-l7/src/config/shield.rs:142 method TcpStateConfig.default | fn default() -> Self
 ditchddos-l7/src/config/shield.rs:157 enum ServiceKind | pub enum ServiceKind
-ditchddos-l7/src/config/shield.rs:177 struct ServiceRates | pub struct ServiceRates
-ditchddos-l7/src/config/shield.rs:193 const ServiceRates.NONE | const NONE: Self = Self { rate: 0.0, burst: 0, packets: 0, packets_burst: 0, total: 0, total_burst: 0, };
-ditchddos-l7/src/config/shield.rs:202 method ServiceRates.per_source | const fn per_source(rate: f64, burst: u64) -> Self
-ditchddos-l7/src/config/shield.rs:212 const ServiceKind.ALL | pub const ALL: [Self; 9] = [ Self::Source, Self::Fivem, Self::Minecraft, Self::Raknet, Self::Webrtc, Self::Teamspeak, Self::Openvpn, Self::Mumble, Self::Sip, ];
-ditchddos-l7/src/config/shield.rs:225 method ServiceKind.name | pub const fn name(self) -> &'static str
-ditchddos-l7/src/config/shield.rs:240 method ServiceKind.tcp | pub const fn tcp(self) -> bool
-ditchddos-l7/src/config/shield.rs:245 method ServiceKind.udp | pub const fn udp(self) -> bool
-ditchddos-l7/src/config/shield.rs:251 method ServiceKind.default_rates | pub const fn default_rates(self, tcp: bool) -> ServiceRates
-ditchddos-l7/src/config/shield.rs:284 struct ServiceEntry | pub struct ServiceEntry
-ditchddos-l7/src/config/shield.rs:293 struct ServicesConfig | pub struct ServicesConfig
-ditchddos-l7/src/config/shield.rs:305 method ServicesConfig.is_empty | pub fn is_empty(&self) -> bool
-ditchddos-l7/src/config/shield.rs:310 method ServicesConfig.rates_of | pub fn rates_of(&self, kind: ServiceKind, tcp: bool) -> ServiceRates
-ditchddos-l7/src/config/shield.rs:321 method ServicesConfig.open_ports | pub fn open_ports(&self) -> (Vec<u16>, Vec<u16>)
-ditchddos-l7/src/config/shield.rs:335 enum L3SignatureMode | pub enum L3SignatureMode
-ditchddos-l7/src/config/shield.rs:347 struct L3SignatureConfig | pub struct L3SignatureConfig
-ditchddos-l7/src/config/shield.rs:354 method L3SignatureConfig.default | fn default() -> Self
-ditchddos-l7/src/config/shield.rs:362 func check_name | fn check_name(what: &str, name: &str) -> Result<(), String>
-ditchddos-l7/src/config/shield.rs:369 func check_target_sources | pub(super) fn check_target_sources(what: &str, sources: &TargetSources) -> Result<(), String>
-ditchddos-l7/src/config/shield.rs:395 func validate_targets | pub fn validate_targets( targets: &[TargetProfile], limits: Option<&XdpLimitsConfig>, ) -> Result<(), String>
-ditchddos-l7/src/config/shield.rs:466 func validate_observe | pub fn validate_observe(presets: &[String]) -> Result<(), String>
-ditchddos-l7/src/config/shield.rs:480 func validate_tcp_state | pub fn validate_tcp_state(config: &TcpStateConfig) -> Result<(), String>
-ditchddos-l7/src/config/shield.rs:498 func check_rates | fn check_rates(what: &str, rates: &ServiceRates) -> Result<(), String>
-ditchddos-l7/src/config/shield.rs:527 func validate_services | pub fn validate_services( config: &ServicesConfig, claimed: &(Vec<u16>, Vec<u16>), ) -> Result<(), String>
-ditchddos-l7/src/config/shield.rs:568 module tests | mod tests
-ditchddos-l7/src/config/shield.rs:571 func tests.target test | fn target(name: &str, network: &str) -> TargetProfile
-ditchddos-l7/src/config/shield.rs:584 func tests.a_target_reads_with_only_a_name_and_a_network test | fn a_target_reads_with_only_a_name_and_a_network()
-ditchddos-l7/src/config/shield.rs:601 func tests.targets_the_filter_cannot_hold_are_refused test | fn targets_the_filter_cannot_hold_are_refused()
-ditchddos-l7/src/config/shield.rs:629 func tests.ban_lists_cannot_observe test | fn ban_lists_cannot_observe()
-ditchddos-l7/src/config/shield.rs:636 func tests.a_service_port_has_one_filter test | fn a_service_port_has_one_filter()
-ditchddos-l7/src/config/shield.rs:677 func tests.service_defaults_are_valid_and_mirror_the_cli test | fn service_defaults_are_valid_and_mirror_the_cli()
+ditchddos-l7/src/config/shield.rs:196 struct ServiceRates | pub struct ServiceRates
+ditchddos-l7/src/config/shield.rs:212 const ServiceRates.NONE | const NONE: Self = Self { rate: 0.0, burst: 0, packets: 0, packets_burst: 0, total: 0, total_burst: 0, };
+ditchddos-l7/src/config/shield.rs:221 method ServiceRates.per_source | const fn per_source(rate: f64, burst: u64) -> Self
+ditchddos-l7/src/config/shield.rs:229 method ServiceRates.packets | const fn packets(packets: u64, packets_burst: u64) -> Self
+ditchddos-l7/src/config/shield.rs:239 const ServiceKind.ALL | pub const ALL: [Self; 23] = [ Self::Source, Self::Fivem, Self::Minecraft, Self::Raknet, Self::Webrtc, Self::Teamspeak, Self::Openvpn, Self::Mumble, Self::Sip, Self::Cs2, Self::Csg…
+ditchddos-l7/src/config/shield.rs:266 method ServiceKind.name | pub const fn name(self) -> &'static str
+ditchddos-l7/src/config/shield.rs:295 method ServiceKind.tcp | pub const fn tcp(self) -> bool
+ditchddos-l7/src/config/shield.rs:300 method ServiceKind.udp | pub const fn udp(self) -> bool
+ditchddos-l7/src/config/shield.rs:304 method ServiceKind.tcp_only | const fn tcp_only(self) -> bool
+ditchddos-l7/src/config/shield.rs:319 method ServiceKind.default_rates | pub const fn default_rates(self, tcp: bool) -> ServiceRates
+ditchddos-l7/src/config/shield.rs:364 struct ServiceEntry | pub struct ServiceEntry
+ditchddos-l7/src/config/shield.rs:373 struct ServicesConfig | pub struct ServicesConfig
+ditchddos-l7/src/config/shield.rs:385 method ServicesConfig.is_empty | pub fn is_empty(&self) -> bool
+ditchddos-l7/src/config/shield.rs:390 method ServicesConfig.rates_of | pub fn rates_of(&self, kind: ServiceKind, tcp: bool) -> ServiceRates
+ditchddos-l7/src/config/shield.rs:401 method ServicesConfig.open_ports | pub fn open_ports(&self) -> (Vec<u16>, Vec<u16>)
+ditchddos-l7/src/config/shield.rs:415 enum L3SignatureMode | pub enum L3SignatureMode
+ditchddos-l7/src/config/shield.rs:427 struct L3SignatureConfig | pub struct L3SignatureConfig
+ditchddos-l7/src/config/shield.rs:434 method L3SignatureConfig.default | fn default() -> Self
+ditchddos-l7/src/config/shield.rs:442 func check_name | fn check_name(what: &str, name: &str) -> Result<(), String>
+ditchddos-l7/src/config/shield.rs:449 func check_target_sources | pub(super) fn check_target_sources(what: &str, sources: &TargetSources) -> Result<(), String>
+ditchddos-l7/src/config/shield.rs:475 func validate_targets | pub fn validate_targets( targets: &[TargetProfile], limits: Option<&XdpLimitsConfig>, ) -> Result<(), String>
+ditchddos-l7/src/config/shield.rs:546 func validate_observe | pub fn validate_observe(presets: &[String]) -> Result<(), String>
+ditchddos-l7/src/config/shield.rs:560 func validate_tcp_state | pub fn validate_tcp_state(config: &TcpStateConfig) -> Result<(), String>
+ditchddos-l7/src/config/shield.rs:578 func check_rates | fn check_rates(what: &str, rates: &ServiceRates) -> Result<(), String>
+ditchddos-l7/src/config/shield.rs:607 func validate_services | pub fn validate_services( config: &ServicesConfig, claimed: &(Vec<u16>, Vec<u16>), ) -> Result<(), String>
+ditchddos-l7/src/config/shield.rs:648 module tests | mod tests
+ditchddos-l7/src/config/shield.rs:651 func tests.target test | fn target(name: &str, network: &str) -> TargetProfile
+ditchddos-l7/src/config/shield.rs:664 func tests.a_target_reads_with_only_a_name_and_a_network test | fn a_target_reads_with_only_a_name_and_a_network()
+ditchddos-l7/src/config/shield.rs:681 func tests.one_port_takes_one_preset_per_protocol test | fn one_port_takes_one_preset_per_protocol()
+ditchddos-l7/src/config/shield.rs:698 func tests.every_preset_is_listed_once_under_the_name_it_is_saved_with test | fn every_preset_is_listed_once_under_the_name_it_is_saved_with()
+ditchddos-l7/src/config/shield.rs:710 func tests.targets_the_filter_cannot_hold_are_refused test | fn targets_the_filter_cannot_hold_are_refused()
+ditchddos-l7/src/config/shield.rs:738 func tests.ban_lists_cannot_observe test | fn ban_lists_cannot_observe()
+ditchddos-l7/src/config/shield.rs:745 func tests.a_service_port_has_one_filter test | fn a_service_port_has_one_filter()
+ditchddos-l7/src/config/shield.rs:786 func tests.service_defaults_are_valid_and_mirror_the_cli test | fn service_defaults_are_valid_and_mirror_the_cli()
 ditchddos-l7/src/config/streams.rs:9 const MAX_STREAMS | pub const MAX_STREAMS: usize = 64;
 ditchddos-l7/src/config/streams.rs:10 const MAX_BACKENDS | const MAX_BACKENDS: usize = 16;
 ditchddos-l7/src/config/streams.rs:11 const TCP_IDLE_SECS | const TCP_IDLE_SECS: u64 = 3600;
@@ -6671,23 +6705,25 @@ ditchddos-l7/src/panel/assets/js/views/xdplimits.js:181 func overrideFields | fu
 ditchddos-l7/src/panel/assets/js/views/xdplimits.js:185 func overrideDialog | function overrideDialog(node, xdp, reload)
 ditchddos-l7/src/panel/assets/js/views/xdplimits.js:202 func nodeRows | function nodeRows(xdp, reload)
 ditchddos-l7/src/panel/assets/js/views/xdplimits.js:263 func limitsSection | function limitsSection()
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:27 const SERVICES | const SERVICES = { source: t("Source engine, A2S queries"), fivem: "FiveM", fivem_tcp: "FiveM (TCP)", minecraft: "Minecraft Java", raknet: t("RakNet (Bedrock before 26.60)"), webr…
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:40 const REASONS | const REASONS = { shape: t("Malformed"), rate: t("Over the rate"), source: t("Unknown source"), reflection: t("Reflected responses"), }
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:47 const MATCH_PROTOS | const MATCH_PROTOS = [ ["", t("Every protocol")], ["tcp", "TCP"], ["udp", "UDP"], ["tcp_udp", "TCP + UDP"], ]
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:54 const LIMITS | const LIMITS = [ ["pps", t("Packets per second, one source")], ["pps_burst", t("Packet burst")], ["rate_bytes", t("Bytes per second, one source")], ["rate_burst", t("Byte burst")]…
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:67 const SIGNATURE_PARTS | const SIGNATURE_PARTS = { proto: t("Protocol"), tcp_flags: t("TCP flags"), ttl: "TTL", length: t("Length"), window: t("TCP window"), source_port: t("Source port"), dest_port: t("D…
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:78 func words | const words = (text) =>
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:79 func matchText | const matchText = (match) =>
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:81 func percent | const percent = (share) =>
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:83 func matchesEditor | function matchesEditor(target)
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:112 func sourcesEditor | function sourcesEditor(target, key, label)
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:127 func targetDialog | function targetDialog(view, index, save)
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:189 func targetsTable | function targetsTable(view, save)
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:219 func servicesForm | function servicesForm(view, save)
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:280 func tcpStateForm | function tcpStateForm(view, save)
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:307 func signaturesForm | function signaturesForm(view, save, refresh)
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:347 func observeForm | function observeForm(view, save)
-ditchddos-l7/src/panel/assets/js/views/xdpshield.js:368 func shieldSections | function shieldSections()
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:27 const SERVICES | const SERVICES = { source: t("Other Source games, A2S queries"), cs2: "Counter-Strike 2", csgo: "CS:GO", scpsl: "SCP: Secret Laboratory", fivem: "FiveM", fivem_tcp: "FiveM (TCP)",…
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:54 const SERVICE_GROUPS | const SERVICE_GROUPS = [ [t("Games and voice"), ["cs2", "csgo", "source", "scpsl", "fivem", "minecraft", "raknet", "webrtc", "teamspeak", "mumble"]], ["TCP", ["dns_tcp", "tls", "h…
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:60 const SERVICE_PORTS | const SERVICE_PORTS = { source: "27015", cs2: "27015", csgo: "27015", scpsl: "7777", fivem: "30120", minecraft: "25565", raknet: "19132", webrtc: "19132", teamspeak: "9987", mumbl…
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:67 const REASONS | const REASONS = { shape: t("Malformed"), rate: t("Over the rate"), source: t("Unknown source"), reflection: t("Reflected responses"), }
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:74 const MATCH_PROTOS | const MATCH_PROTOS = [ ["", t("Every protocol")], ["tcp", "TCP"], ["udp", "UDP"], ["tcp_udp", "TCP + UDP"], ]
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:81 const LIMITS | const LIMITS = [ ["pps", t("Packets per second, one source")], ["pps_burst", t("Packet burst")], ["rate_bytes", t("Bytes per second, one source")], ["rate_burst", t("Byte burst")]…
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:94 const SIGNATURE_PARTS | const SIGNATURE_PARTS = { proto: t("Protocol"), tcp_flags: t("TCP flags"), ttl: "TTL", length: t("Length"), window: t("TCP window"), source_port: t("Source port"), dest_port: t("D…
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:105 func words | const words = (text) =>
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:106 func matchText | const matchText = (match) =>
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:108 func percent | const percent = (share) =>
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:110 func matchesEditor | function matchesEditor(target)
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:139 func sourcesEditor | function sourcesEditor(target, key, label)
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:154 func targetDialog | function targetDialog(view, index, save)
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:216 func targetsTable | function targetsTable(view, save)
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:246 func servicesForm | function servicesForm(view, save)
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:307 func tcpStateForm | function tcpStateForm(view, save)
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:334 func signaturesForm | function signaturesForm(view, save, refresh)
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:374 func observeForm | function observeForm(view, save)
+ditchddos-l7/src/panel/assets/js/views/xdpshield.js:395 func shieldSections | function shieldSections()
 ditchddos-l7/src/panel/auth.rs:13 const PBKDF2_ITERATIONS | const PBKDF2_ITERATIONS: u32 = 600_000;
 ditchddos-l7/src/panel/auth.rs:14 const SALT_BYTES | const SALT_BYTES: usize = 16;
 ditchddos-l7/src/panel/auth.rs:15 const HASH_BYTES | const HASH_BYTES: usize = 32;
@@ -11571,7 +11607,7 @@ ditchddos-l7/src/xdp/stages.rs:41 const LIST_KEY_SIZE | const LIST_KEY_SIZE: usi
 ditchddos-l7/src/xdp/stages.rs:42 const LIST_FIXED_BITS | const LIST_FIXED_BITS: u32 = 32;
 ditchddos-l7/src/xdp/stages.rs:43 const TARGET_STATS_SIZE | const TARGET_STATS_SIZE: usize = 32;
 ditchddos-l7/src/xdp/stages.rs:44 const SERVICE_CONFIG_SIZE | const SERVICE_CONFIG_SIZE: usize = 64;
-ditchddos-l7/src/xdp/stages.rs:45 const SERVICE_KINDS | const SERVICE_KINDS: usize = 32;
+ditchddos-l7/src/xdp/stages.rs:45 const SERVICE_KINDS | const SERVICE_KINDS: usize = 64;
 ditchddos-l7/src/xdp/stages.rs:46 const SERVICE_REASONS | const SERVICE_REASONS: usize = 4;
 ditchddos-l7/src/xdp/stages.rs:47 const LOCAL_ADDR_MAX | const LOCAL_ADDR_MAX: usize = 4_096;
 ditchddos-l7/src/xdp/stages.rs:49 const FLAG_TARGETS | pub(super) const FLAG_TARGETS: u32 = 0x1;
@@ -11594,63 +11630,63 @@ ditchddos-l7/src/xdp/stages.rs:69 const PRESET_OFF | const PRESET_OFF: u32 = 0;
 ditchddos-l7/src/xdp/stages.rs:70 const PRESET_ON | const PRESET_ON: u32 = 1;
 ditchddos-l7/src/xdp/stages.rs:71 const PRESET_OBSERVE | const PRESET_OBSERVE: u32 = 2;
 ditchddos-l7/src/xdp/stages.rs:73 const SERVICE_FIVEM_TCP | const SERVICE_FIVEM_TCP: u8 = 17;
-ditchddos-l7/src/xdp/stages.rs:74 const SERVICE_NAMES | const SERVICE_NAMES: [(u8, &str); 10] = [ (8, "source"), (9, "fivem"), (10, "minecraft"), (11, "raknet"), (12, "webrtc"), (13, "teamspeak"), (14, "openvpn"), (15, "mumble"), (16, …
-ditchddos-l7/src/xdp/stages.rs:87 const TICK | const TICK: Duration = Duration::from_secs(2);
-ditchddos-l7/src/xdp/stages.rs:88 const ADDRESS_REFRESH | const ADDRESS_REFRESH: Duration = Duration::from_secs(30);
-ditchddos-l7/src/xdp/stages.rs:90 const FULL_RECHECK | const FULL_RECHECK: Duration = Duration::from_secs(30);
-ditchddos-l7/src/xdp/stages.rs:93 func service_cell | pub(super) const fn service_cell(kind: ServiceKind, tcp: bool) -> u8
-ditchddos-l7/src/xdp/stages.rs:109 struct StageMaps | pub(super) struct StageMaps
-ditchddos-l7/src/xdp/stages.rs:127 method StageMaps.open | pub(super) fn open(pin_dir: &Path) -> Result<Option<Self>, XdpError>
-ditchddos-l7/src/xdp/stages.rs:185 method StageMaps.edit_config | pub(super) fn edit_config( &self, mask: u32, flags: u32, edit: impl FnOnce(&mut StageCell), ) -> Result<bool, XdpError>
-ditchddos-l7/src/xdp/stages.rs:199 method StageMaps.cell | fn cell(&self) -> Result<StageCell, XdpError>
-ditchddos-l7/src/xdp/stages.rs:203 method StageMaps.keys | fn keys<const N: usize>(map: &Map) -> Result<BTreeSet<[u8; N]>, XdpError>
-ditchddos-l7/src/xdp/stages.rs:217 method StageMaps.write_changed | fn write_changed(map: &Map, key: &[u8], value: &[u8]) -> Result<usize, XdpError>
-ditchddos-l7/src/xdp/stages.rs:226 method StageMaps.counter | fn counter(map: &Map, slot: u32) -> Result<u64, XdpError>
-ditchddos-l7/src/xdp/stages.rs:231 method StageMaps.words | fn words<const N: usize>(map: &Map, slot: u32) -> Result<[u64; N], XdpError>
-ditchddos-l7/src/xdp/stages.rs:242 method StageMaps.signature | pub(super) fn signature(&self, slot: u32) -> Result<SignatureCell, XdpError>
-ditchddos-l7/src/xdp/stages.rs:248 method StageMaps.write_signature | pub(super) fn write_signature(&self, slot: u32, cell: &SignatureCell) -> Result<(), XdpError>
-ditchddos-l7/src/xdp/stages.rs:254 method StageMaps.signature_hits | pub(super) fn signature_hits(&self, slot: u32) -> Result<u64, XdpError>
-ditchddos-l7/src/xdp/stages.rs:258 method StageMaps.target_name | pub(super) fn target_name(&self, profile: u32) -> Option<String>
-ditchddos-l7/src/xdp/stages.rs:267 method StageMaps.observed_counters | pub fn observed_counters(&self) -> Result<[u64; PRESET_SLOTS as usize], XdpError>
-ditchddos-l7/src/xdp/stages.rs:277 method StageMaps.refresh_addresses | fn refresh_addresses(&self, addresses: &[IpAddr]) -> Result<(), XdpError>
-ditchddos-l7/src/xdp/stages.rs:295 func mapped | fn mapped(ip: IpAddr) -> [u8; 16]
-ditchddos-l7/src/xdp/stages.rs:302 func mapped_network | fn mapped_network(network: IpNetwork) -> (u32, [u8; 16])
-ditchddos-l7/src/xdp/stages.rs:312 struct StageCell | pub(super) struct StageCell
-ditchddos-l7/src/xdp/stages.rs:323 method StageCell.from_bytes | fn from_bytes(bytes: &[u8; STAGE_CONFIG_SIZE]) -> Self
-ditchddos-l7/src/xdp/stages.rs:337 method StageCell.write_into | fn write_into(&self, bytes: &mut [u8; STAGE_CONFIG_SIZE])
-ditchddos-l7/src/xdp/stages.rs:355 func profile_slots | pub(super) fn profile_slots(targets: &[TargetProfile]) -> Vec<u32>
-ditchddos-l7/src/xdp/stages.rs:378 func target_entries | fn target_entries( targets: &[TargetProfile], slots: &[u32], ) -> BTreeMap<[u8; TARGET_KEY_SIZE], [u8; TARGET_ENTRY_SIZE]>
-ditchddos-l7/src/xdp/stages.rs:439 func preset_bit | fn preset_bit(name: &str) -> u32
-ditchddos-l7/src/xdp/stages.rs:448 func profile_bytes | fn profile_bytes( target: &TargetProfile, base: &XdpLimitsConfig, ban_prefix: u8, lists_complete: bool, ) -> [u8; PROFILE_SIZE]
-ditchddos-l7/src/xdp/stages.rs:489 func service_bytes | fn service_bytes(rates: ServiceRates) -> [u8; SERVICE_CONFIG_SIZE]
-ditchddos-l7/src/xdp/stages.rs:508 func service_cells | fn service_cells(services: &ServicesConfig) -> Vec<(u8, [u8; SERVICE_CONFIG_SIZE])>
-ditchddos-l7/src/xdp/stages.rs:525 type Lists | type Lists = BTreeMap<[u8; LIST_KEY_SIZE], u8>;
-ditchddos-l7/src/xdp/stages.rs:529 func read_lists | fn read_lists( targets: &[TargetProfile], slots: &[u32], sets: &IpSetSnapshot, ) -> (Lists, Vec<bool>)
-ditchddos-l7/src/xdp/stages.rs:575 func target_that_refuses | pub fn target_that_refuses( targets: &[TargetProfile], sets: &IpSetSnapshot, source: IpAddr, ports: &[u16], ) -> Option<String>
-ditchddos-l7/src/xdp/stages.rs:585 func refusing_target | fn refusing_target( targets: &[TargetProfile], sets: &IpSetSnapshot, source: IpAddr, ports: &[u16], addresses: &[IpAddr], ) -> Option<String>
-ditchddos-l7/src/xdp/stages.rs:632 func same_prefix | fn same_prefix(left: &[u8; 16], right: &[u8], bits: u32) -> bool
-ditchddos-l7/src/xdp/stages.rs:639 func named_sets | fn named_sets(sources: &TargetSources) -> impl Iterator<Item = (IpSetCategory, String)> + '_
-ditchddos-l7/src/xdp/stages.rs:653 type ListKey | type ListKey = (Vec<TargetProfile>, u64);
-ditchddos-l7/src/xdp/stages.rs:657 struct Written | struct Written
-ditchddos-l7/src/xdp/stages.rs:668 struct StageController | pub struct StageController
-ditchddos-l7/src/xdp/stages.rs:678 method StageController.new | pub fn new( maps: Arc<XdpMaps>, engine: ConfigEngine, ip_sets: IpSetManager, under_attack: UnderAttack, ) -> Self
-ditchddos-l7/src/xdp/stages.rs:693 method StageController.start | pub fn start(self) -> Option<tokio::task::JoinHandle<()>>
-ditchddos-l7/src/xdp/stages.rs:733 method StageController.sync | pub fn sync(&self) -> Result<(), XdpError>
-ditchddos-l7/src/xdp/stages.rs:759 method StageController.sync_targets | fn sync_targets( &self, maps: &StageMaps, config: &DitchConfig, written: &mut Written, now: Instant, ) -> Result<(), XdpError>
-ditchddos-l7/src/xdp/stages.rs:861 method StageController.sync_tcp_state | fn sync_tcp_state( &self, maps: &StageMaps, state: Option<&TcpStateConfig>, written: &mut Written, now: Instant, ) -> Result<(), XdpError>
-ditchddos-l7/src/xdp/stages.rs:930 func sync_services | fn sync_services( maps: &StageMaps, config: &DitchConfig, written: &mut Written, ) -> Result<(), XdpError>
-ditchddos-l7/src/xdp/stages.rs:964 struct TargetStatus | pub struct TargetStatus
-ditchddos-l7/src/xdp/stages.rs:975 struct ShieldStatus | pub struct ShieldStatus
-ditchddos-l7/src/xdp/stages.rs:990 method XdpMaps.shield_status | pub fn shield_status(&self) -> Result<Option<ShieldStatus>, XdpError>
-ditchddos-l7/src/xdp/stages.rs:1055 module tests | mod tests
-ditchddos-l7/src/xdp/stages.rs:1059 func tests.target test | fn target(name: &str, matches: Vec<TargetMatch>) -> TargetProfile
-ditchddos-l7/src/xdp/stages.rs:1067 func tests.on test | fn on(network: &str, proto: Option<FirewallProto>, ports: &[&str]) -> TargetMatch
-ditchddos-l7/src/xdp/stages.rs:1079 func tests.slots_are_distinct_and_do_not_follow_the_order test | fn slots_are_distinct_and_do_not_follow_the_order()
-ditchddos-l7/src/xdp/stages.rs:1094 func tests.the_narrowest_rule_of_a_network_comes_first test | fn the_narrowest_rule_of_a_network_comes_first()
-ditchddos-l7/src/xdp/stages.rs:1116 func tests.an_incomplete_allow_list_stops_applying test | fn an_incomplete_allow_list_stops_applying()
-ditchddos-l7/src/xdp/stages.rs:1136 func tests.a_list_reads_the_same_for_both_families_and_allow_wins test | fn a_list_reads_the_same_for_both_families_and_allow_wins()
-ditchddos-l7/src/xdp/stages.rs:1158 func tests.a_change_that_shuts_its_author_out_is_seen test | fn a_change_that_shuts_its_author_out_is_seen()
-ditchddos-l7/src/xdp/stages.rs:1188 func tests.the_constants_match_the_shared_header test | fn the_constants_match_the_shared_header()
+ditchddos-l7/src/xdp/stages.rs:74 const SERVICE_NAMES | const SERVICE_NAMES: [(u8, &str); 24] = [ (8, "source"), (9, "fivem"), (10, "minecraft"), (11, "raknet"), (12, "webrtc"), (13, "teamspeak"), (14, "openvpn"), (15, "mumble"), (16, …
+ditchddos-l7/src/xdp/stages.rs:101 const TICK | const TICK: Duration = Duration::from_secs(2);
+ditchddos-l7/src/xdp/stages.rs:102 const ADDRESS_REFRESH | const ADDRESS_REFRESH: Duration = Duration::from_secs(30);
+ditchddos-l7/src/xdp/stages.rs:104 const FULL_RECHECK | const FULL_RECHECK: Duration = Duration::from_secs(30);
+ditchddos-l7/src/xdp/stages.rs:107 func service_cell | pub(super) const fn service_cell(kind: ServiceKind, tcp: bool) -> u8
+ditchddos-l7/src/xdp/stages.rs:137 struct StageMaps | pub(super) struct StageMaps
+ditchddos-l7/src/xdp/stages.rs:155 method StageMaps.open | pub(super) fn open(pin_dir: &Path) -> Result<Option<Self>, XdpError>
+ditchddos-l7/src/xdp/stages.rs:213 method StageMaps.edit_config | pub(super) fn edit_config( &self, mask: u32, flags: u32, edit: impl FnOnce(&mut StageCell), ) -> Result<bool, XdpError>
+ditchddos-l7/src/xdp/stages.rs:227 method StageMaps.cell | fn cell(&self) -> Result<StageCell, XdpError>
+ditchddos-l7/src/xdp/stages.rs:231 method StageMaps.keys | fn keys<const N: usize>(map: &Map) -> Result<BTreeSet<[u8; N]>, XdpError>
+ditchddos-l7/src/xdp/stages.rs:245 method StageMaps.write_changed | fn write_changed(map: &Map, key: &[u8], value: &[u8]) -> Result<usize, XdpError>
+ditchddos-l7/src/xdp/stages.rs:254 method StageMaps.counter | fn counter(map: &Map, slot: u32) -> Result<u64, XdpError>
+ditchddos-l7/src/xdp/stages.rs:259 method StageMaps.words | fn words<const N: usize>(map: &Map, slot: u32) -> Result<[u64; N], XdpError>
+ditchddos-l7/src/xdp/stages.rs:270 method StageMaps.signature | pub(super) fn signature(&self, slot: u32) -> Result<SignatureCell, XdpError>
+ditchddos-l7/src/xdp/stages.rs:276 method StageMaps.write_signature | pub(super) fn write_signature(&self, slot: u32, cell: &SignatureCell) -> Result<(), XdpError>
+ditchddos-l7/src/xdp/stages.rs:282 method StageMaps.signature_hits | pub(super) fn signature_hits(&self, slot: u32) -> Result<u64, XdpError>
+ditchddos-l7/src/xdp/stages.rs:286 method StageMaps.target_name | pub(super) fn target_name(&self, profile: u32) -> Option<String>
+ditchddos-l7/src/xdp/stages.rs:295 method StageMaps.observed_counters | pub fn observed_counters(&self) -> Result<[u64; PRESET_SLOTS as usize], XdpError>
+ditchddos-l7/src/xdp/stages.rs:305 method StageMaps.refresh_addresses | fn refresh_addresses(&self, addresses: &[IpAddr]) -> Result<(), XdpError>
+ditchddos-l7/src/xdp/stages.rs:323 func mapped | fn mapped(ip: IpAddr) -> [u8; 16]
+ditchddos-l7/src/xdp/stages.rs:330 func mapped_network | fn mapped_network(network: IpNetwork) -> (u32, [u8; 16])
+ditchddos-l7/src/xdp/stages.rs:340 struct StageCell | pub(super) struct StageCell
+ditchddos-l7/src/xdp/stages.rs:351 method StageCell.from_bytes | fn from_bytes(bytes: &[u8; STAGE_CONFIG_SIZE]) -> Self
+ditchddos-l7/src/xdp/stages.rs:365 method StageCell.write_into | fn write_into(&self, bytes: &mut [u8; STAGE_CONFIG_SIZE])
+ditchddos-l7/src/xdp/stages.rs:383 func profile_slots | pub(super) fn profile_slots(targets: &[TargetProfile]) -> Vec<u32>
+ditchddos-l7/src/xdp/stages.rs:406 func target_entries | fn target_entries( targets: &[TargetProfile], slots: &[u32], ) -> BTreeMap<[u8; TARGET_KEY_SIZE], [u8; TARGET_ENTRY_SIZE]>
+ditchddos-l7/src/xdp/stages.rs:467 func preset_bit | fn preset_bit(name: &str) -> u32
+ditchddos-l7/src/xdp/stages.rs:476 func profile_bytes | fn profile_bytes( target: &TargetProfile, base: &XdpLimitsConfig, ban_prefix: u8, lists_complete: bool, ) -> [u8; PROFILE_SIZE]
+ditchddos-l7/src/xdp/stages.rs:517 func service_bytes | fn service_bytes(rates: ServiceRates) -> [u8; SERVICE_CONFIG_SIZE]
+ditchddos-l7/src/xdp/stages.rs:536 func service_cells | fn service_cells(services: &ServicesConfig) -> Vec<(u8, [u8; SERVICE_CONFIG_SIZE])>
+ditchddos-l7/src/xdp/stages.rs:553 type Lists | type Lists = BTreeMap<[u8; LIST_KEY_SIZE], u8>;
+ditchddos-l7/src/xdp/stages.rs:557 func read_lists | fn read_lists( targets: &[TargetProfile], slots: &[u32], sets: &IpSetSnapshot, ) -> (Lists, Vec<bool>)
+ditchddos-l7/src/xdp/stages.rs:603 func target_that_refuses | pub fn target_that_refuses( targets: &[TargetProfile], sets: &IpSetSnapshot, source: IpAddr, ports: &[u16], ) -> Option<String>
+ditchddos-l7/src/xdp/stages.rs:613 func refusing_target | fn refusing_target( targets: &[TargetProfile], sets: &IpSetSnapshot, source: IpAddr, ports: &[u16], addresses: &[IpAddr], ) -> Option<String>
+ditchddos-l7/src/xdp/stages.rs:660 func same_prefix | fn same_prefix(left: &[u8; 16], right: &[u8], bits: u32) -> bool
+ditchddos-l7/src/xdp/stages.rs:667 func named_sets | fn named_sets(sources: &TargetSources) -> impl Iterator<Item = (IpSetCategory, String)> + '_
+ditchddos-l7/src/xdp/stages.rs:681 type ListKey | type ListKey = (Vec<TargetProfile>, u64);
+ditchddos-l7/src/xdp/stages.rs:685 struct Written | struct Written
+ditchddos-l7/src/xdp/stages.rs:696 struct StageController | pub struct StageController
+ditchddos-l7/src/xdp/stages.rs:706 method StageController.new | pub fn new( maps: Arc<XdpMaps>, engine: ConfigEngine, ip_sets: IpSetManager, under_attack: UnderAttack, ) -> Self
+ditchddos-l7/src/xdp/stages.rs:721 method StageController.start | pub fn start(self) -> Option<tokio::task::JoinHandle<()>>
+ditchddos-l7/src/xdp/stages.rs:761 method StageController.sync | pub fn sync(&self) -> Result<(), XdpError>
+ditchddos-l7/src/xdp/stages.rs:787 method StageController.sync_targets | fn sync_targets( &self, maps: &StageMaps, config: &DitchConfig, written: &mut Written, now: Instant, ) -> Result<(), XdpError>
+ditchddos-l7/src/xdp/stages.rs:889 method StageController.sync_tcp_state | fn sync_tcp_state( &self, maps: &StageMaps, state: Option<&TcpStateConfig>, written: &mut Written, now: Instant, ) -> Result<(), XdpError>
+ditchddos-l7/src/xdp/stages.rs:958 func sync_services | fn sync_services( maps: &StageMaps, config: &DitchConfig, written: &mut Written, ) -> Result<(), XdpError>
+ditchddos-l7/src/xdp/stages.rs:992 struct TargetStatus | pub struct TargetStatus
+ditchddos-l7/src/xdp/stages.rs:1003 struct ShieldStatus | pub struct ShieldStatus
+ditchddos-l7/src/xdp/stages.rs:1018 method XdpMaps.shield_status | pub fn shield_status(&self) -> Result<Option<ShieldStatus>, XdpError>
+ditchddos-l7/src/xdp/stages.rs:1083 module tests | mod tests
+ditchddos-l7/src/xdp/stages.rs:1087 func tests.target test | fn target(name: &str, matches: Vec<TargetMatch>) -> TargetProfile
+ditchddos-l7/src/xdp/stages.rs:1095 func tests.on test | fn on(network: &str, proto: Option<FirewallProto>, ports: &[&str]) -> TargetMatch
+ditchddos-l7/src/xdp/stages.rs:1107 func tests.slots_are_distinct_and_do_not_follow_the_order test | fn slots_are_distinct_and_do_not_follow_the_order()
+ditchddos-l7/src/xdp/stages.rs:1122 func tests.the_narrowest_rule_of_a_network_comes_first test | fn the_narrowest_rule_of_a_network_comes_first()
+ditchddos-l7/src/xdp/stages.rs:1144 func tests.an_incomplete_allow_list_stops_applying test | fn an_incomplete_allow_list_stops_applying()
+ditchddos-l7/src/xdp/stages.rs:1164 func tests.a_list_reads_the_same_for_both_families_and_allow_wins test | fn a_list_reads_the_same_for_both_families_and_allow_wins()
+ditchddos-l7/src/xdp/stages.rs:1186 func tests.a_change_that_shuts_its_author_out_is_seen test | fn a_change_that_shuts_its_author_out_is_seen()
+ditchddos-l7/src/xdp/stages.rs:1216 func tests.the_constants_match_the_shared_header test | fn the_constants_match_the_shared_header()
 ditchddos-l7/src/xdp/synproxy.rs:16 const TICK | const TICK: Duration = Duration::from_secs(1);
 ditchddos-l7/src/xdp/synproxy.rs:18 const PORT_RECHECK | const PORT_RECHECK: Duration = Duration::from_secs(30);
 ditchddos-l7/src/xdp/synproxy.rs:20 const KEY_ROTATION | const KEY_ROTATION: Duration = Duration::from_secs(24 * 3600);

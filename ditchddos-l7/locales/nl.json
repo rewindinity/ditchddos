@@ -50,7 +50,6 @@
     "Deleted the target": "Doel verwijderd",
     "Drop automatically": "Automatisch droppen",
     "Drops ACK, RST and FIN floods: segments of connections nobody opened, to this host or through it.": "Dropt ACK-, RST- en FIN-floods: segmenten van verbindingen die niemand heeft geopend, naar deze host of erdoorheen.",
-    "Drops packets the service would never accept and limits its queries. Shapes and rates come from published filters.": "Dropt pakketten die de dienst nooit zou accepteren en beperkt zijn query's. Vormen en snelheden komen uit gepubliceerde filters.",
     "E-mail addresses": "E-mailadressen",
     "Empty uses the host's value.": "Leeg gebruikt de waarde van de host.",
     "Every port": "Elke poort",
@@ -65,7 +64,6 @@
     "Form or JSON field": "Formulier- of JSON-veld",
     "Forwarded connections are not recorded": "Doorgestuurde verbindingen worden niet vastgelegd",
     "From any address. 0 switches this off.": "Vanaf elk adres. 0 schakelt dit uit.",
-    "Game and voice servers": "Game- en spraakservers",
     "HTTP Basic user": "HTTP Basic-gebruiker",
     "HTTP version": "HTTP-versie",
     "HTTP/2 fingerprint": "HTTP/2-vingerafdruk",
@@ -128,7 +126,6 @@
     "Queries or connections per second, in total": "Query's of verbindingen per seconde, in totaal",
     "Queries or connections per second, one source": "Query's of verbindingen per seconde, één bron",
     "Query": "Query",
-    "RakNet (Bedrock before 26.60)": "RakNet (Bedrock vóór 26.60)",
     "Rates": "Snelheden",
     "Redirect URL to register": "Te registreren redirect-URL",
     "Refused": "Geweigerd",
@@ -151,7 +148,6 @@
     "Sign-in with OpenID Connect": "Aanmelden met OpenID Connect",
     "Silent connections stay known for (seconds)": "Stille verbindingen blijven bekend gedurende (seconden)",
     "Skip the TCP state filter": "TCP-statusfilter overslaan",
-    "Source engine, A2S queries": "Source-engine, A2S-query's",
     "Source not allowed": "Bron niet toegestaan",
     "Source port": "Bronpoort",
     "Sources and nodes": "Bronnen en nodes",
@@ -180,7 +176,6 @@
     "Version 2 (binary)": "Versie 2 (binair)",
     "Version 2, on every datagram": "Versie 2, in elk datagram",
     "Wait for a backend (seconds)": "Wachten op een backend (seconden)",
-    "WebRTC (Bedrock from 26.60)": "WebRTC (Bedrock vanaf 26.60)",
     "While a flood lasts, what its packets share and normal ones lack becomes a signature here.": "Tijdens een flood wordt wat de pakketten delen en normale missen hier een signatuur.",
     "Who gets in": "Wie binnenkomt",
     "Who may open this site": "Wie deze site mag openen",
@@ -211,15 +206,27 @@
     " · XDP only while XDP enforces it": " · alleen in XDP zolang XDP het afdwingt",
     " · already an ASN set": " · al een ASN-set",
     " · from source {source}": " · uit bron {source}",
-    " · {n} left out for matching browsers": {"one": " · {n} weggelaten omdat hij op browsers lijkt", "other": " · {n} weggelaten omdat ze op browsers lijken"},
-    " · {n} patterns": {"one": " · {n} patroon", "other": " · {n} patronen"},
-    " · {n} unreadable": {"one": " · {n} onleesbaar", "other": " · {n} onleesbaar"},
+    " · {n} left out for matching browsers": {
+      "one": " · {n} weggelaten omdat hij op browsers lijkt",
+      "other": " · {n} weggelaten omdat ze op browsers lijken"
+    },
+    " · {n} patterns": {
+      "one": " · {n} patroon",
+      "other": " · {n} patronen"
+    },
+    " · {n} unreadable": {
+      "one": " · {n} onleesbaar",
+      "other": " · {n} onleesbaar"
+    },
     "\"{line}\" is not code=source.": "\"{line}\" heeft niet de vorm code=bron.",
     "(no name)": "(geen naam)",
     ", also on {nodes}": ", ook op {nodes}",
     ", largest {shown} shown": ", grootste {shown} getoond",
     ", now {current}": ", nu {current}",
-    ", plus {n} packets dropped by XDP": {"one": ", plus {n} pakket gedropt door XDP", "other": ", plus {n} pakketten gedropt door XDP"},
+    ", plus {n} packets dropped by XDP": {
+      "one": ", plus {n} pakket gedropt door XDP",
+      "other": ", plus {n} pakketten gedropt door XDP"
+    },
     ", skipped as unreadable: {skipped}": ", overgeslagen als onleesbaar: {skipped}",
     ", two-factor": ", tweestapsverificatie",
     ", unreadable rows: {rows}": ", onleesbare rijen: {rows}",
@@ -900,7 +907,10 @@
     "Every visitor without a clearance is challenged, and rate limits are tighter, on this domain.": "Elke bezoeker zonder toegangsbewijs wordt op dit domein uitgedaagd, en de rate limits zijn strenger.",
     "Every week": "Elke week",
     "Every {choice}": "Elke {choice}",
-    "Every {n} hours": {"one": "Elk uur", "other": "Elke {n} uur"},
+    "Every {n} hours": {
+      "one": "Elk uur",
+      "other": "Elke {n} uur"
+    },
     "Everyone else": "Alle anderen",
     "Everyone else without a clearance": "Alle anderen zonder toegangsbewijs",
     "Everything": "Alles",
@@ -911,10 +921,16 @@
     "Exemptions": "Uitzonderingen",
     "Expired": "Verlopen",
     "Expired or missing": "Verlopen of ontbrekend",
-    "Expired {n} days ago": {"one": "{n} dag geleden verlopen", "other": "{n} dagen geleden verlopen"},
+    "Expired {n} days ago": {
+      "one": "{n} dag geleden verlopen",
+      "other": "{n} dagen geleden verlopen"
+    },
     "Expires": "Verloopt",
     "Expiring soon": "Verloopt binnenkort",
-    "Expiring soon, {n} days left": {"one": "Verloopt binnenkort, nog {n} dag", "other": "Verloopt binnenkort, nog {n} dagen"},
+    "Expiring soon, {n} days left": {
+      "one": "Verloopt binnenkort, nog {n} dag",
+      "other": "Verloopt binnenkort, nog {n} dagen"
+    },
     "Expiring within 14 days": "Verloopt binnen 14 dagen",
     "Export": "Exporteren",
     "Export .csv": ".csv exporteren",
@@ -1039,7 +1055,10 @@
     "Health check failing": "Healthcheck faalt",
     "Health check path": "Healthcheck-pad",
     "Healthy": "Gezond",
-    "Healthy, {n} days left": {"one": "Gezond, nog {n} dag", "other": "Gezond, nog {n} dagen"},
+    "Healthy, {n} days left": {
+      "one": "Gezond, nog {n} dag",
+      "other": "Gezond, nog {n} dagen"
+    },
     "Held": "Vastgehouden",
     "Held for review": "Vastgehouden voor controle",
     "Hide secrets": "Geheimen verbergen",
@@ -1701,7 +1720,10 @@
     "Remove {name}?": "{name} verwijderen?",
     "Removed {listed} and {removed}": "{listed} en {removed} verwijderd",
     "Removed {name}": "{name} verwijderd",
-    "Removed {n} bans": {"one": "{n} ban verwijderd", "other": "{n} bans verwijderd"},
+    "Removed {n} bans": {
+      "one": "{n} ban verwijderd",
+      "other": "{n} bans verwijderd"
+    },
     "Renaming moves every rule with it. Point the new name's DNS at the cluster first.": "Hernoemen neemt elke regel mee. Laat eerst de DNS van de nieuwe naam naar het cluster wijzen.",
     "Renew": "Vernieuwen",
     "Renew automatically": "Automatisch vernieuwen",
@@ -1799,7 +1821,10 @@
     "SYN packets per source": "SYN-pakketten per bron",
     "SYN proxy": "SYN-proxy",
     "SYN proxy: budget and bad cookies": "SYN-proxy: budget en ongeldige cookies",
-    "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} and /{v6_prefix}, {n} reflector ports": {"one": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} en /{v6_prefix}, {n} reflectorpoort", "other": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} en /{v6_prefix}, {n} reflectorpoorten"},
+    "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} and /{v6_prefix}, {n} reflector ports": {
+      "one": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} en /{v6_prefix}, {n} reflectorpoort",
+      "other": "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} en /{v6_prefix}, {n} reflectorpoorten"
+    },
     "SYN-ACK budget (per second)": "SYN-ACK-budget (per seconde)",
     "SYN-ACK burst": "SYN-ACK-burst",
     "SYN-ACKs sent": "Verzonden SYN-ACK's",
@@ -1842,7 +1867,10 @@
     "Saved trusted networks": "Vertrouwde netwerken opgeslagen",
     "Saved with your account, so another browser looks the same after you sign in. The page width stays in this browser.": "Opgeslagen bij uw account, zodat een andere browser er na het inloggen hetzelfde uitziet. De paginabreedte blijft in deze browser.",
     "Saved {name}": "{name} opgeslagen",
-    "Saved {name} with {n} entries": {"one": "{name} opgeslagen met {n} item", "other": "{name} opgeslagen met {n} items"},
+    "Saved {name} with {n} entries": {
+      "one": "{name} opgeslagen met {n} item",
+      "other": "{name} opgeslagen met {n} items"
+    },
     "Saved. Leave empty to keep it.": "Opgeslagen. Laat leeg om het te behouden.",
     "Scan the code, or type the key by hand, then enter the six digits it shows.": "Scan de code of typ de sleutel met de hand, en voer dan de zes cijfers in die worden getoond.",
     "Scan with your authenticator": "Scan met uw authenticator",
@@ -2176,11 +2204,17 @@
     "Under Attack on every domain": "Under Attack op elk domein",
     "Under Attack on {domain}": "Under Attack op {domain}",
     "Under Attack on {nodes}": "Under Attack op {nodes}",
-    "Under Attack on {n} domains": {"one": "Under Attack op {n} domein", "other": "Under Attack op {n} domeinen"},
+    "Under Attack on {n} domains": {
+      "one": "Under Attack op {n} domein",
+      "other": "Under Attack op {n} domeinen"
+    },
     "Under Attack settings": "Under Attack-instellingen",
     "Under Attack, {how}, {until}{others}": "Under Attack, {how}, {until}{others}",
     "Under Attack: {domain}": "Under Attack: {domain}",
-    "Under Attack: {n} domains": {"one": "Under Attack: {n} domein", "other": "Under Attack: {n} domeinen"},
+    "Under Attack: {n} domains": {
+      "one": "Under Attack: {n} domein",
+      "other": "Under Attack: {n} domeinen"
+    },
     "Undersized Initial packets on UDP port 443.": "Te kleine Initial-pakketten op UDP-poort 443.",
     "Unit": "Eenheid",
     "Unknown": "Onbekend",
@@ -2348,7 +2382,10 @@
     "attached to an interface": "gekoppeld aan een interface",
     "attached to no interface": "aan geen interface gekoppeld",
     "attached to {interfaces}": "gekoppeld aan {interfaces}",
-    "authenticator app, {n} recovery codes left": {"one": "authenticator-app, nog {n} herstelcode", "other": "authenticator-app, nog {n} herstelcodes"},
+    "authenticator app, {n} recovery codes left": {
+      "one": "authenticator-app, nog {n} herstelcode",
+      "other": "authenticator-app, nog {n} herstelcodes"
+    },
     "automatic": "automatisch",
     "bans": "bans",
     "bans enforced at L7": "bans afgedwongen op L7",
@@ -2379,8 +2416,14 @@
     "guards removed {bogons} non-global, {kept} protected, {broad} too broad": "beveiligingen verwijderden {bogons} niet-globale, {kept} beschermde, {broad} te brede",
     "holds one of": "bevat een van",
     "hours": "uren",
-    "in the last {n} days": {"one": "in de laatste {n} dag", "other": "in de laatste {n} dagen"},
-    "in the last {n} hours": {"one": "in het laatste {n} uur", "other": "in de laatste {n} uur"},
+    "in the last {n} days": {
+      "one": "in de laatste {n} dag",
+      "other": "in de laatste {n} dagen"
+    },
+    "in the last {n} hours": {
+      "one": "in het laatste {n} uur",
+      "other": "in de laatste {n} uur"
+    },
     "ipinfo.io token": "ipinfo.io-token",
     "ipinfo.io token removed": "ipinfo.io-token verwijderd",
     "is": "is",
@@ -2388,8 +2431,14 @@
     "is not one of": "is geen van",
     "is one of": "is een van",
     "just now": "zojuist",
-    "last {n} days": {"one": "laatste {n} dag", "other": "laatste {n} dagen"},
-    "last {n} hours": {"one": "laatste {n} uur", "other": "laatste {n} uur"},
+    "last {n} days": {
+      "one": "laatste {n} dag",
+      "other": "laatste {n} dagen"
+    },
+    "last {n} hours": {
+      "one": "laatste {n} uur",
+      "other": "laatste {n} uur"
+    },
     "lasted {duration}": "duurde {duration}",
     "let through": "doorgelaten",
     "matches regex": "komt overeen met regex",
@@ -2481,7 +2530,10 @@
     "{label}: challenge type": "{label}: soort challenge",
     "{label}: {requests} requests, {stopped} stopped": "{label}: {requests} verzoeken, {stopped} tegengehouden",
     "{layer}, on {nodes}": "{layer}, op {nodes}",
-    "{mode}, {n} days before expiry": {"one": "{mode}, {n} dag vóór verloop", "other": "{mode}, {n} dagen vóór verloop"},
+    "{mode}, {n} days before expiry": {
+      "one": "{mode}, {n} dag vóór verloop",
+      "other": "{mode}, {n} dagen vóór verloop"
+    },
     "{name} added; its set is being fetched": "{name} toegevoegd; de set wordt opgehaald",
     "{name} is no longer configured.": "{name} is niet meer geconfigureerd.",
     "{name}, threat feed": "{name}, dreigingsfeed",
@@ -2492,28 +2544,94 @@
     "{node} uses the shared limits": "{node} gebruikt de gedeelde limieten",
     "{node}: {dropped} since its maps were created, on {where}": "{node}: {dropped} sinds de maps zijn gemaakt, op {where}",
     "{not_loaded} did not fit in the map": "{not_loaded} paste niet in de map",
-    "{n} active bans": {"one": "{n} actieve ban", "other": "{n} actieve bans"},
-    "{n} addresses": {"one": "{n} adres", "other": "{n} adressen"},
-    "{n} addresses added to {set}": {"one": "{n} adres toegevoegd aan {set}", "other": "{n} adressen toegevoegd aan {set}"},
-    "{n} backends": {"one": "{n} backend", "other": "{n} backends"},
-    "{n} bans are recorded, but no XDP program is attached to an interface.": {"one": "Er is {n} ban vastgelegd, maar er is geen XDP-programma aan een interface gekoppeld.", "other": "Er zijn {n} bans vastgelegd, maar er is geen XDP-programma aan een interface gekoppeld."},
-    "{n} changes": {"one": "{n} wijziging", "other": "{n} wijzigingen"},
-    "{n} countries": {"one": "{n} land", "other": "{n} landen"},
-    "{n} days left": {"one": "nog {n} dag", "other": "nog {n} dagen"},
-    "{n} entries": {"one": "{n} item", "other": "{n} items"},
-    "{n} failures in a row": {"one": "{n} fout op rij", "other": "{n} fouten op rij"},
-    "{n} files": {"one": "{n} bestand", "other": "{n} bestanden"},
-    "{n} listed bans": {"one": "{n} vermelde ban", "other": "{n} vermelde bans"},
-    "{n} objects, {size}": {"one": "{n} object, {size}", "other": "{n} objecten, {size}"},
-    "{n} packets": {"one": "{n} pakket", "other": "{n} pakketten"},
-    "{n} packets dropped": {"one": "{n} pakket gedropt", "other": "{n} pakketten gedropt"},
-    "{n} packets dropped {range}.{started}": {"one": "{n} pakket gedropt {range}.{started}", "other": "{n} pakketten gedropt {range}.{started}"},
-    "{n} passkeys": {"one": "{n} passkey", "other": "{n} passkeys"},
-    "{n} requests {range}": {"one": "{n} verzoek {range}", "other": "{n} verzoeken {range}"},
-    "{n} rows": {"one": "{n} rij", "other": "{n} rijen"},
-    "{n} sets": {"one": "{n} set", "other": "{n} sets"},
-    "{n} settings": {"one": "{n} instelling", "other": "{n} instellingen"},
-    "{n} patterns match ordinary browsers": {"one": "{n} patroon past op gewone browsers", "other": "{n} patronen passen op gewone browsers"},
+    "{n} active bans": {
+      "one": "{n} actieve ban",
+      "other": "{n} actieve bans"
+    },
+    "{n} addresses": {
+      "one": "{n} adres",
+      "other": "{n} adressen"
+    },
+    "{n} addresses added to {set}": {
+      "one": "{n} adres toegevoegd aan {set}",
+      "other": "{n} adressen toegevoegd aan {set}"
+    },
+    "{n} backends": {
+      "one": "{n} backend",
+      "other": "{n} backends"
+    },
+    "{n} bans are recorded, but no XDP program is attached to an interface.": {
+      "one": "Er is {n} ban vastgelegd, maar er is geen XDP-programma aan een interface gekoppeld.",
+      "other": "Er zijn {n} bans vastgelegd, maar er is geen XDP-programma aan een interface gekoppeld."
+    },
+    "{n} changes": {
+      "one": "{n} wijziging",
+      "other": "{n} wijzigingen"
+    },
+    "{n} countries": {
+      "one": "{n} land",
+      "other": "{n} landen"
+    },
+    "{n} days left": {
+      "one": "nog {n} dag",
+      "other": "nog {n} dagen"
+    },
+    "{n} entries": {
+      "one": "{n} item",
+      "other": "{n} items"
+    },
+    "{n} failures in a row": {
+      "one": "{n} fout op rij",
+      "other": "{n} fouten op rij"
+    },
+    "{n} files": {
+      "one": "{n} bestand",
+      "other": "{n} bestanden"
+    },
+    "{n} listed bans": {
+      "one": "{n} vermelde ban",
+      "other": "{n} vermelde bans"
+    },
+    "{n} objects, {size}": {
+      "one": "{n} object, {size}",
+      "other": "{n} objecten, {size}"
+    },
+    "{n} packets": {
+      "one": "{n} pakket",
+      "other": "{n} pakketten"
+    },
+    "{n} packets dropped": {
+      "one": "{n} pakket gedropt",
+      "other": "{n} pakketten gedropt"
+    },
+    "{n} packets dropped {range}.{started}": {
+      "one": "{n} pakket gedropt {range}.{started}",
+      "other": "{n} pakketten gedropt {range}.{started}"
+    },
+    "{n} passkeys": {
+      "one": "{n} passkey",
+      "other": "{n} passkeys"
+    },
+    "{n} requests {range}": {
+      "one": "{n} verzoek {range}",
+      "other": "{n} verzoeken {range}"
+    },
+    "{n} rows": {
+      "one": "{n} rij",
+      "other": "{n} rijen"
+    },
+    "{n} sets": {
+      "one": "{n} set",
+      "other": "{n} sets"
+    },
+    "{n} settings": {
+      "one": "{n} instelling",
+      "other": "{n} instellingen"
+    },
+    "{n} patterns match ordinary browsers": {
+      "one": "{n} patroon past op gewone browsers",
+      "other": "{n} patronen passen op gewone browsers"
+    },
     "{rate} packets/s": "{rate} pakketten/s",
     "{rate} req/s": "{rate} verz./s",
     "{rate} req/s, {blocked} blocked": "{rate} verz./s, {blocked} geblokkeerd",
@@ -2562,10 +2680,22 @@
     "Accept only from": "Alleen accepteren van",
     "Addresses or subnets, one per line. Empty accepts any address the panel lets in.": "Adressen of subnetten, één per regel. Leeg accepteert elk adres dat het paneel binnenlaat.",
     "The secret stays the same; only what the token may do changes.": "Het geheim blijft hetzelfde; alleen wat het token mag, verandert.",
-    "Changes {n} areas": {"one": "Wijzigt {n} gebied", "other": "Wijzigt {n} gebieden"},
-    "Reads {n} areas": {"one": "Leest {n} gebied", "other": "Leest {n} gebieden"},
-    "{n} domains": {"one": "{n} domein", "other": "{n} domeinen"},
-    "{n} networks": {"one": "{n} netwerk", "other": "{n} netwerken"},
+    "Changes {n} areas": {
+      "one": "Wijzigt {n} gebied",
+      "other": "Wijzigt {n} gebieden"
+    },
+    "Reads {n} areas": {
+      "one": "Leest {n} gebied",
+      "other": "Leest {n} gebieden"
+    },
+    "{n} domains": {
+      "one": "{n} domein",
+      "other": "{n} domeinen"
+    },
+    "{n} networks": {
+      "one": "{n} netwerk",
+      "other": "{n} netwerken"
+    },
     "Host firewall": "Hostfirewall",
     "Service filters": "Dienstfilters",
     "Which inbound ports are open, and the filters of services besides the web stack.": "Welke inkomende poorten open zijn, en de filters van diensten naast de webstack.",
@@ -2761,8 +2891,14 @@
     "Path prefixes": "Padvoorvoegsels",
     "Largest body checked (bytes)": "Grootste gecontroleerde body (bytes)",
     "The contract of this domain's API, who may call it and how often per caller.": "Het contract van de API van dit domein, wie hem mag aanroepen en hoe vaak per aanroeper.",
-    "{n} endpoints": {"one": "{n} endpoint", "other": "{n} endpoints"},
-    "Imported {n} endpoints": {"one": "{n} endpoint geïmporteerd", "other": "{n} endpoints geïmporteerd"},
+    "{n} endpoints": {
+      "one": "{n} endpoint",
+      "other": "{n} endpoints"
+    },
+    "Imported {n} endpoints": {
+      "one": "{n} endpoint geïmporteerd",
+      "other": "{n} endpoints geïmporteerd"
+    },
     "OWASP CRS rules": "OWASP CRS-regels",
     "A subset of the OWASP Core Rule Set with anomaly scoring: each matching rule adds to a score, and a request that reaches the threshold is refused.": "Een deel van de OWASP Core Rule Set met anomaliescores: elke passende regel telt op bij een score, en een verzoek dat de drempel haalt wordt geweigerd.",
     "Paranoia level": "Paranoianiveau",
@@ -2849,7 +2985,10 @@
     "Add an AS by number, here or from a request log row, or make a group.": "Voeg een AS toe op nummer, hier of vanuit een regel in het verzoeklogboek, of maak een groep.",
     "Add as a group": "Als groep toevoegen",
     "Added group:{name}; its AS are being fetched": "group:{name} toegevoegd; de AS worden opgehaald",
-    "Added {n} rules": {"one": "{n} regel toegevoegd", "other": "{n} regels toegevoegd"},
+    "Added {n} rules": {
+      "one": "{n} regel toegevoegd",
+      "other": "{n} regels toegevoegd"
+    },
     "Add rules": "Regels toevoegen",
     "A group name is letters, digits, - and _.": "Een groepsnaam bestaat uit letters, cijfers, - en _.",
     "Any separators: one per line, comma lists, or rows pasted from a CSV file.": "Elk scheidingsteken: één per regel, lijsten met komma's of rijen geplakt uit een CSV-bestand.",
@@ -2872,14 +3011,23 @@
     "Members": "Leden",
     "Members that no other group or the AS list names are no longer fetched. WAF rules and XDP lists that name the group stop matching.": "Leden die geen andere groep en ook de AS-lijst niet noemt, worden niet meer opgehaald. WAF-regels en XDP-lijsten die de groep noemen, komen niet meer overeen.",
     "Name at least one AS.": "Noem minstens één AS.",
-    "{n} AS": {"one": "{n} AS", "other": "{n} AS"},
-    "{n} AS that only groups name are hidden.": {"one": "{n} AS die alleen een groep noemt, is verborgen.", "other": "{n} AS die alleen groepen noemen, zijn verborgen."},
+    "{n} AS": {
+      "one": "{n} AS",
+      "other": "{n} AS"
+    },
+    "{n} AS that only groups name are hidden.": {
+      "one": "{n} AS die alleen een groep noemt, is verborgen.",
+      "other": "{n} AS die alleen groepen noemen, zijn verborgen."
+    },
     "New group": "Nieuwe groep",
     "No certificate: the domain answers over plain HTTP only.": "Geen certificaat: het domein antwoordt alleen via onversleuteld HTTP.",
     "No certificate yet": "Nog geen certificaat",
     "None (HTTP only)": "Geen (alleen HTTP)",
     "Nothing matches": "Niets komt overeen",
-    "{n} rules read": {"one": "{n} regel gelezen", "other": "{n} regels gelezen"},
+    "{n} rules read": {
+      "one": "{n} regel gelezen",
+      "other": "{n} regels gelezen"
+    },
     "Paste rules": "Regels plakken",
     "Paste rules copied from another domain or panel, as text or as the JSON of config.json. They are added below the rules you have; save the domain to apply them.": "Plak regels die van een ander domein of paneel zijn gekopieerd, als tekst of als de JSON van config.json. Ze komen onder je bestaande regels; sla het domein op om ze toe te passen.",
     "Referer header": "Referer-header",
@@ -3146,7 +3294,10 @@
     "Busiest addresses": "Drukste adressen",
     "Refresh every 5 seconds": "Elke 5 seconden vernieuwen",
     "Also carries {domains}": "Draagt ook {domains}",
-    "{n} connections": {"one": "{n} verbinding", "other": "{n} verbindingen"},
+    "{n} connections": {
+      "one": "{n} verbinding",
+      "other": "{n} verbindingen"
+    },
     "{shown} of {matching} shown": "{shown} van {matching} getoond",
     "No open connections for this domain.": "Geen open verbindingen voor dit domein.",
     "No connection matches.": "Geen verbinding komt overeen.",
@@ -3343,7 +3494,15 @@
     "Every domain on every node": "Elk domein op elk knooppunt",
     "{node} (takes the whole configuration)": "{node} (neemt de hele configuratie)",
     "Nodes that get it": "Knooppunten die het krijgen",
-    "Ticked are the nodes set to get domains added later. You can change this later in Clusters, under Synchronization.": "Aangevinkt zijn de knooppunten die later toegevoegde domeinen krijgen. U kunt dit later wijzigen onder Clusters, Synchronisatie."
+    "Ticked are the nodes set to get domains added later. You can change this later in Clusters, under Synchronization.": "Aangevinkt zijn de knooppunten die later toegevoegde domeinen krijgen. U kunt dit later wijzigen onder Clusters, Synchronisatie.",
+    "Other Source games, A2S queries": "Andere Source-games, A2S-query's",
+    "Minecraft Bedrock before 26.60 (RakNet)": "Minecraft Bedrock vóór 26.60 (RakNet)",
+    "Minecraft Bedrock from 26.60 (WebRTC)": "Minecraft Bedrock vanaf 26.60 (WebRTC)",
+    "Any TCP service": "Elke TCP-dienst",
+    "Any UDP service": "Elke UDP-dienst",
+    "Games and voice": "Games en spraak",
+    "Service presets": "Voorinstellingen voor diensten",
+    "Drops packets the service would never accept and limits its queries. Shapes and rates come from published filters and protocol documents.": "Laat pakketten vallen die de dienst nooit zou accepteren en beperkt de query's. Vormen en limieten komen uit gepubliceerde filters en protocoldocumenten."
   },
   "server": {
     "Access is limited": "Toegang is beperkt",
@@ -3427,7 +3586,10 @@
     "The XDP program drops banned addresses again.": "Het XDP-programma dropt gebande adressen weer.",
     "The node has not taken the panel's configuration for {duration}: {reason}": "De node heeft de configuratie van het paneel al {duration} niet overgenomen: {reason}",
     "The node runs the panel's configuration again.": "De node draait weer de configuratie van het paneel.",
-    "The panel has not reached this node for {n} polls: {error}": {"one": "Het paneel heeft deze node {n} poging niet bereikt: {error}", "other": "Het paneel heeft deze node {n} pogingen niet bereikt: {error}"},
+    "The panel has not reached this node for {n} polls: {error}": {
+      "one": "Het paneel heeft deze node {n} poging niet bereikt: {error}",
+      "other": "Het paneel heeft deze node {n} pogingen niet bereikt: {error}"
+    },
     "The panel reaches this node again.": "Het paneel bereikt deze node weer.",
     "The request could not be completed.": "Het verzoek kon niet worden voltooid.",
     "The upstream origin server is currently unreachable.": "De upstream-originserver is momenteel onbereikbaar.",
@@ -3458,7 +3620,10 @@
     "blocked/s": "geblokkeerd/s",
     "challenged/s": "uitgedaagd/s",
     "challenges": "challenges",
-    "failed {n} times in a row": {"one": "{n} keer op rij mislukt", "other": "{n} keer op rij mislukt"},
+    "failed {n} times in a row": {
+      "one": "{n} keer op rij mislukt",
+      "other": "{n} keer op rij mislukt"
+    },
     "has not updated for three of its intervals": "is drie van zijn intervallen niet bijgewerkt",
     "network lists": "netwerklijsten",
     "none: requests reached the backend": "geen: verzoeken bereikten de backend",
@@ -3477,7 +3642,10 @@
     "Solve a puzzle": "Een puzzel oplossen",
     "XDP does not cover every interface on {node}": "XDP dekt niet elke interface op {node}",
     "XDP filters, but {interfaces} has an address and no XDP program, so L7 also checks bans for traffic arriving there. Attach XDP to it, or list it under Internal interfaces on the XDP filtering page if no outside traffic arrives on it.": "XDP filtert, maar {interfaces} heeft een adres en geen XDP-programma, dus L7 controleert blokkades ook voor verkeer dat daar binnenkomt. Koppel XDP daaraan, of zet de interface onder Interne interfaces op de pagina XDP-filtering als er geen verkeer van buiten binnenkomt.",
-    "About {n} visitors are ahead of you.": {"one": "Er is ongeveer {n} bezoeker voor u.", "other": "Er zijn ongeveer {n} bezoekers voor u."},
+    "About {n} visitors are ahead of you.": {
+      "one": "Er is ongeveer {n} bezoeker voor u.",
+      "other": "Er zijn ongeveer {n} bezoekers voor u."
+    },
     "Next check in {seconds} seconds.": "Volgende controle over {seconds} seconden.",
     "The site has more visitors than it can serve right now, so you wait your turn here. This page checks again by itself; keep it open.": "De site heeft nu meer bezoekers dan hij kan bedienen, dus u wacht hier op uw beurt. Deze pagina controleert vanzelf opnieuw; laat hem open.",
     "The site is busy. Try again in {seconds} seconds.": "De site is druk. Probeer het over {seconds} seconden opnieuw.",
