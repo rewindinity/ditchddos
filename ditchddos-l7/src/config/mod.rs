@@ -86,6 +86,7 @@ macro_rules! redacted_debug {
 }
 
 pub mod access;
+mod adaptive;
 pub mod agents;
 pub mod api;
 pub mod cache;
@@ -121,6 +122,7 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 pub use access::*;
+pub use adaptive::*;
 pub use agents::*;
 pub use api::*;
 pub use cache::*;

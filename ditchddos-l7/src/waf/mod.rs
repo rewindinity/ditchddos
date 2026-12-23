@@ -1,3 +1,4 @@
+mod adaptive;
 mod antibot;
 mod body;
 pub mod crs;
@@ -165,6 +166,8 @@ pub(crate) struct Enforcement {
     pub response: Option<Response<RespBody>>,
     /// A `Set-Cookie` that extends the client's clearance to the transport it just moved to.
     pub refresh: Option<HeaderValue>,
+    /// For the backend, when the request goes on to it.
+    pub admission: Option<crate::adaptive::Admission>,
 }
 
 /// Synchronous because all rules are CPU-only checks, which spares a boxed future per rule per request.
@@ -477,6 +480,7 @@ impl WafEngine {
                 decision: None,
                 response: None,
                 refresh: None,
+                admission: None,
             };
         }
 
@@ -502,6 +506,7 @@ impl WafEngine {
         let decision = self
             .evaluate(&request)
             .or_else(|| signatures::global().evaluate(&request))
+            .or_else(|| adaptive::evaluate(&request, &self.trust, &self.unsolved))
             .or_else(|| {
                 request.policy.and_then(|policy| {
                     policy
@@ -542,6 +547,7 @@ impl WafEngine {
                 decision: Some(decoy_decision),
                 response: Some(response),
                 refresh,
+                admission: None,
             };
         }
         let Some(decision) = decision else {
@@ -549,14 +555,18 @@ impl WafEngine {
                 decision: None,
                 response: None,
                 refresh,
+                admission: Some(adaptive::admission(&request, &self.trust, false)),
             };
         };
+        let admission = (decision.verdict == WafVerdict::Bypass)
+            .then(|| adaptive::admission(&request, &self.trust, true));
 
         let response = self.respond(&decision, req, ctx, &compiled);
         Enforcement {
             decision: Some(decision),
             response,
             refresh,
+            admission,
         }
     }
 

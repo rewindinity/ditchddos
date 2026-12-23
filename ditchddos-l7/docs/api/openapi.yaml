@@ -2734,7 +2734,28 @@ paths:
         access: "read"
       externalDocs:
         url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/settings.md#get-apisettings"
-      description: "{ \"telemetry\": { \"mode\": \"full\", \"overall_retention_hours\": 720, \"full_retention_hours\": 72, \"history_retention_days\": 400, \"database_configured\": true }, \"xdp\": { \"preset_ditchddos\": true, \"preset_ratelimit\": true, \"…\": \"see xdp.md\" }, \"trusted_proxies\": false, \"ja4_tool_fingerprints\": [\"t13d1516h2_8daaf6152771_e5627efa2ab1\"], \"threats\": { \"report_enabled\": false, \"report_threshold\": 5, \"report_cooldown_secs\": 86400, \"abuseipdb_key_set\": false, \"sniffcat_key_set\": false }, \"scan_protection\": { \"enabled\": true, \"threshold\": 50, \"window_secs\": 60, \"ban_secs\": 3600 }, \"pages\": { \"language\": \"en\" } }\n\nToken permission: `settings: read`."
+      description: "{ \"telemetry\": { \"mode\": \"full\", \"overall_retention_hours\": 720, \"full_retention_hours\": 72, \"history_retention_days\": 400, \"database_configured\": true }, \"xdp\": { \"preset_ditchddos\": true, \"preset_ratelimit\": true, \"…\": \"see xdp.md\" }, \"trusted_proxies\": false, \"ja4_tool_fingerprints\": [\"t13d1516h2_8daaf6152771_e5627efa2ab1\"], \"threats\": { \"report_enabled\": false, \"report_threshold\": 5, \"report_cooldown_secs\": 86400, \"abuseipdb_key_set\": false, \"sniffcat_key_set\": false }, \"scan_protection\": { \"enabled\": true, \"threshold\": 50, \"window_secs\": 60, \"ban_secs\": 3600 }, \"adaptive\": { \"mode\": \"observe\", \"protect_backend\": true, \"client_backend_secs\": 30, \"behaviour_score\": 100 }, \"repeat_bans\": { \"enabled\": false, \"factor\": 4, \"memory_secs\": 86400, \"max_ban_secs\": 604800 }, \"pages\": { \"language\": \"en\" } }\n\nToken permission: `settings: read`."
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+  "/api/settings/adaptive":
+    put:
+      tags:
+        - "Settings"
+      operationId: "update_adaptive"
+      summary: "Limits that follow what requests cost and how a client behaves ([waf.md](../../waf.md#adaptive-protection))."
+      x-token-permission:
+        area: "settings"
+        access: "write"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/settings.md#put-apisettingsadaptive"
+      description: "Limits that follow what requests cost and how a client behaves ([waf.md](../../waf.md#adaptive-protection)). Domains can override each field of `adaptive` in `waf.adaptive` ([WAF.md](../domain/WAF.md#adaptive-protection)). Both objects are required; a field left out of one takes its default.\n\nToken permission: `settings: write`."
+      requestBody:
+        "$ref": "#/components/requestBodies/Json"
       responses:
         "200":
           "$ref": "#/components/responses/Ok"

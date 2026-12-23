@@ -29,6 +29,7 @@ fn incident(id: &str, domain: &str, rps: u64, ended_at: Option<u64>) -> Incident
         threshold: 200,
         trigger: Trigger::Requests,
         stopped_pct: 0,
+        strained: false,
         current: Rates {
             rps,
             blocked_rps: rps / 2,
@@ -686,6 +687,7 @@ fn summaries_list_the_heavy_hitters_escaped() {
         threshold: 200,
         trigger: Trigger::Requests,
         stopped_pct: 0,
+        strained: false,
         current: Rates::default(),
         peak: Rates {
             rps: 12_345,

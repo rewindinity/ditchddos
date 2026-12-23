@@ -158,10 +158,11 @@ pub enum ClientTable {
     PowSalts,
     UpstreamClients,
     Unsolved,
+    Behaviour,
 }
 
 impl ClientTable {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::RateLimit,
         Self::RateLimitNetwork,
         Self::RateLimitKeys,
@@ -171,6 +172,7 @@ impl ClientTable {
         Self::PowSalts,
         Self::UpstreamClients,
         Self::Unsolved,
+        Self::Behaviour,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -184,6 +186,7 @@ impl ClientTable {
             Self::PowSalts => "pow_salts",
             Self::UpstreamClients => "upstream_clients",
             Self::Unsolved => "unsolved_challenges",
+            Self::Behaviour => "behaviour",
         }
     }
 }
@@ -832,6 +835,15 @@ impl Metrics {
                     );
                 }
             }
+        }
+
+        out.family(&catalog::BACKEND_REQUEST_LIMIT);
+        for (domain, _) in &shown {
+            out.sample(
+                catalog::BACKEND_REQUEST_LIMIT.name,
+                &[("domain", domain)],
+                crate::adaptive::limit(domain).unwrap_or_default(),
+            );
         }
 
         out.family(&catalog::CACHE_REQUESTS_TOTAL);

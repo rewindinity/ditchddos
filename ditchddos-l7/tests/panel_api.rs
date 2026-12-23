@@ -4211,6 +4211,7 @@ const ROUTE_MATRIX: &[(Method, &str)] = &[
     (Method::POST, "/api/backup/preview"),
     (Method::POST, "/api/backup/apply"),
     (Method::PUT, "/api/settings/scan"),
+    (Method::PUT, "/api/settings/adaptive"),
     (Method::PUT, "/api/settings/pages"),
     (Method::PUT, "/api/settings/threats"),
     (Method::GET, "/api/templates/403.html"),

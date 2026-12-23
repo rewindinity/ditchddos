@@ -2,6 +2,26 @@
   "language": "nl",
   "name": "Nederlands",
   "panel": {
+    "Adaptive protection": "Adaptieve bescherming",
+    "Follows what requests cost and how a client behaves, for attacks that stay under the limits on the number of requests.": "Volgt wat verzoeken kosten en hoe een client zich gedraagt, tegen aanvallen die onder de limieten op het aantal verzoeken blijven.",
+    "Protect a struggling backend": "Bescherm een overbelaste backend",
+    "While the backend is slower and busier than usual, it gets fewer requests at once. New clients are turned away first; those with a clearance or a good record keep their place.": "Als de backend trager en drukker is dan normaal, krijgt die minder verzoeken tegelijk. Nieuwe clients worden eerst geweigerd; clients met een clearance of een goede historie houden hun plek.",
+    "Backend time per client (seconds a minute)": "Backendtijd per client (seconden per minuut)",
+    "Over it a client is challenged, at four times as much it is refused. 0 switches this off.": "Daarboven krijgt de client een challenge, bij vier keer zoveel wordt hij geweigerd. 0 schakelt dit uit.",
+    "Points for bot-like behaviour": "Punten voor botgedrag",
+    "Random queries, changing User-Agents, pages without their images and many refusals add up within a minute. At this many points a client is challenged. 0 switches this off.": "Willekeurige query's, wisselende User-Agents, pagina's zonder hun afbeeldingen en veel weigeringen tellen binnen een minuut op. Bij zoveel punten krijgt de client een challenge. 0 schakelt dit uit.",
+    "Nothing is stopped yet. Each domain counts what would have been, under Security rules → Rate limiting.": "Er wordt nog niets gestopt. Elk domein telt wat gestopt zou zijn, onder Beveiligingsregels → Rate limiting.",
+    "Longer bans for repeat offenders": "Langere bans bij herhaling",
+    "Each further ban of the same client is {factor} times longer than the one before, up to {days} days.": "Elke volgende ban van dezelfde client duurt {factor} keer zo lang als de vorige, tot {days} dagen.",
+    "Save adaptive protection": "Adaptieve bescherming opslaan",
+    "Adaptive protection saved": "Adaptieve bescherming opgeslagen",
+    "Use the global setting ({mode})": "De globale instelling gebruiken ({mode})",
+    "{n} requests would have been stopped since the start.": "Sinds de start zouden {n} verzoeken zijn gestopt.",
+    "Backend overloaded": "Backend overbelast",
+    "Used too much backend time": "Gebruikte te veel backendtijd",
+    "Behaved like a bot": "Gedroeg zich als een bot",
+    "Protect the backend from overload": "Bescherm de backend tegen overbelasting",
+    "adaptive protection": "adaptieve bescherming",
     "Unidentified": "Onbekend land",
     "No address matched a country list. Download the lists to see where requests come from.": "Geen enkel adres staat in een landenlijst. Download de lijsten om te zien waar verzoeken vandaan komen.",
     "Unidentified addresses are in none of the country lists on this server. Download more lists to identify them.": "Adressen met een onbekend land staan in geen van de landenlijsten op deze server. Download meer lijsten om ze te herkennen.",
@@ -3854,6 +3874,9 @@
     "Someone changed {scopes} on that node since the last push, so the new settings wait there. Take or discard them on its Clusters page.": "Iemand heeft {scopes} op die node gewijzigd sinds de laatste push, dus de nieuwe instellingen wachten daar. Neem ze over of verwerp ze op de pagina Clusters daar.",
     "The node runs {theirs} and this panel {ours}. Update both to the same release.": "De node draait {theirs} en dit paneel {ours}. Werk beide bij naar dezelfde versie.",
     "The node takes this panel's settings again.": "De node neemt de instellingen van dit paneel weer over.",
-    "{node} runs another release": "{node} draait een andere versie"
+    "{node} runs another release": "{node} draait een andere versie",
+    "adaptive protection": "adaptieve bescherming",
+    "overloaded, taking fewer requests": "overbelast, krijgt minder verzoeken",
+    "Backend": "Backend"
   }
 }

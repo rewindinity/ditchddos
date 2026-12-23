@@ -99,6 +99,7 @@ impl Tracked {
             .map(|member| member.incident.started_at)
             .min()
             .unwrap_or(view.started_at);
+        view.strained |= self.members.values().any(|member| member.incident.strained);
         let nodes: BTreeSet<&str> = self.members.keys().map(|(node, _)| node.as_str()).collect();
         view.nodes = nodes.into_iter().map(str::to_owned).collect();
 
@@ -235,6 +236,7 @@ impl Book {
                         threshold: incident.threshold,
                         trigger: incident.trigger,
                         stopped_pct: incident.stopped_pct,
+                        strained: incident.strained,
                         current: Rates::default(),
                         peak: Rates::default(),
                         totals: Totals::default(),

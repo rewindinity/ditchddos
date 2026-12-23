@@ -2,6 +2,26 @@
   "language": "sv",
   "name": "Svenska",
   "panel": {
+    "Adaptive protection": "Adaptivt skydd",
+    "Follows what requests cost and how a client behaves, for attacks that stay under the limits on the number of requests.": "Följer vad förfrågningar kostar och hur en klient beter sig, mot attacker som håller sig under gränserna för antalet förfrågningar.",
+    "Protect a struggling backend": "Skydda en pressad backend",
+    "While the backend is slower and busier than usual, it gets fewer requests at once. New clients are turned away first; those with a clearance or a good record keep their place.": "När backenden är långsammare och mer belastad än vanligt får den färre förfrågningar åt gången. Nya klienter avvisas först; de med clearance eller god historik behåller sin plats.",
+    "Backend time per client (seconds a minute)": "Backendtid per klient (sekunder per minut)",
+    "Over it a client is challenged, at four times as much it is refused. 0 switches this off.": "Över den får klienten en challenge, vid fyra gånger så mycket avvisas den. 0 stänger av.",
+    "Points for bot-like behaviour": "Poäng för botlikt beteende",
+    "Random queries, changing User-Agents, pages without their images and many refusals add up within a minute. At this many points a client is challenged. 0 switches this off.": "Slumpmässiga queries, växlande User-Agents, sidor utan sina bilder och många avslag läggs ihop inom en minut. Vid så många poäng får klienten en challenge. 0 stänger av.",
+    "Nothing is stopped yet. Each domain counts what would have been, under Security rules → Rate limiting.": "Inget stoppas ännu. Varje domän räknar vad som skulle ha stoppats, under Säkerhetsregler → Rate limiting.",
+    "Longer bans for repeat offenders": "Längre bans för återkommande angripare",
+    "Each further ban of the same client is {factor} times longer than the one before, up to {days} days.": "Varje ny ban av samma klient är {factor} gånger längre än den förra, upp till {days} dagar.",
+    "Save adaptive protection": "Spara adaptivt skydd",
+    "Adaptive protection saved": "Adaptivt skydd sparat",
+    "Use the global setting ({mode})": "Använd den globala inställningen ({mode})",
+    "{n} requests would have been stopped since the start.": "{n} förfrågningar skulle ha stoppats sedan starten.",
+    "Backend overloaded": "Backend överbelastad",
+    "Used too much backend time": "Använde för mycket backendtid",
+    "Behaved like a bot": "Betedde sig som en bot",
+    "Protect the backend from overload": "Skydda backenden mot överbelastning",
+    "adaptive protection": "adaptivt skydd",
     "Unidentified": "Oidentifierade",
     "No address matched a country list. Download the lists to see where requests come from.": "Ingen adress finns i någon landslista. Hämta listorna för att se varifrån begärandena kommer.",
     "Unidentified addresses are in none of the country lists on this server. Download more lists to identify them.": "Oidentifierade adresser finns inte i någon av landslistorna på den här servern. Hämta fler listor för att identifiera dem.",
@@ -3854,6 +3874,9 @@
     "Someone changed {scopes} on that node since the last push, so the new settings wait there. Take or discard them on its Clusters page.": "Någon har ändrat {scopes} på den noden sedan senaste pushen, så de nya inställningarna väntar där. Ta emot eller kasta dem på dess sida Clusters.",
     "The node runs {theirs} and this panel {ours}. Update both to the same release.": "Noden kör {theirs} och den här panelen {ours}. Uppdatera båda till samma version.",
     "The node takes this panel's settings again.": "Noden tar åter emot den här panelens inställningar.",
-    "{node} runs another release": "{node} kör en annan version"
+    "{node} runs another release": "{node} kör en annan version",
+    "adaptive protection": "adaptivt skydd",
+    "overloaded, taking fewer requests": "överbelastad, får färre förfrågningar",
+    "Backend": "Backend"
   }
 }

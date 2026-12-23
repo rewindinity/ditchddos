@@ -1,8 +1,57 @@
 # WAF filters
 
-The request filters beyond IP and rate rules: LFI, SQL injection and XSS, User-Agent sets, expression rules, API protection, the OWASP CRS subset and the protection check.
+The request filters beyond IP and rate rules: adaptive protection, LFI, SQL injection and XSS, User-Agent sets, expression rules, API protection, the OWASP CRS subset and the protection check.
 
 Back to the [ditchddos-l7 README](../README.md).
+
+## Adaptive protection
+
+Rate limits count requests. A flood of a few expensive requests, or one spread over thousands of
+addresses, stays under them and still takes the backend down. `adaptive` looks at what requests
+cost and how a client behaves instead. `mode` is `observe` (the default: it only counts what it
+would have stopped, in `ditchddos_waf_observed_requests_total` and in the panel), `enforce` or
+`off`; the first-run setup of a new server chooses `enforce`. A domain departs from the global block
+field by field in `waf.adaptive`, and the security level **High** sets it to `enforce`.
+
+**Backend protection** (`protect_backend`, rule `adaptive:backend`). The node learns how long each
+domain's backend normally takes to answer and how many requests it normally has at once. The
+backend counts as strained when it has more at once than twice the usual (and more than 8) and it
+is three times as slow as usual (at least 200 ms more), fails 30 % of its requests or stops
+answering. The node then lowers how many requests the domain gets at once by a quarter every second,
+never below that floor, and raises it by a tenth every second once the backend recovers; after 30
+calm seconds the limit is gone. While it lasts, a request over it gets `503` with `Retry-After`.
+Clients nobody knows may use 70 % of the places. The rest is kept for those with a clearance, those
+seen before the attack, whitelisted addresses, verified crawlers and the bypass sets of Under Attack
+mode. Cached answers are not limited, as they do not reach the backend. In `enforce`, a strained
+domain with at least 5 requests a second and 1.5 times its usual traffic also counts as attacked, which opens an
+incident and, with `under_attack.auto`, turns Under Attack mode on, however few requests there are.
+
+**Backend time per client** (`client_backend_secs`, 30 by default). One client may keep the backend
+busy for that many seconds a minute. Over it, the client is challenged (`adaptive:cost`); at four
+times as much it gets `429` (`adaptive:cost:hard`), and only that applies to API paths. A single
+request counts for at most 2 s, so long polling is fine, and a client that hangs up still pays.
+
+**Behaviour** (`behaviour_score`, 100 points by default, rule `adaptive:behaviour`). Within a minute
+a client collects points, and at that many it is challenged. No single habit is enough:
+
+| Habit | Points |
+|---|---|
+| 120 or more different query strings on one path (cache busting) | 60 |
+| 60 or more requests, 95 % of them for one path | 40 |
+| 8 or more User-Agents, and 4 or more per TLS stack | 60 |
+| 30 or more pages while loading almost none of what they contain | 40 |
+| 30 or more `4xx` answers that make up 70 % of its requests | 40 |
+
+Verified crawlers, admins, trusted proxies and the Under Attack bypass sets are left alone, and a
+client with a clearance passes. One that ignores the challenges is banned, as in Under Attack mode.
+`0` turns either of the two client limits off.
+
+**Repeat offenders** (`repeat_bans`, off by default, on for new servers). A client banned again
+within `memory_secs` of its last ban gets `factor` times as long, up to `max_ban_secs`. This covers
+bans the WAF makes; those the XDP program sets by itself keep their length.
+
+What was learnt about backends survives a restart. The rest is kept in memory, by each node for
+itself.
 
 ## File inclusion (LFI)
 

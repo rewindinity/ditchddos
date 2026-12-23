@@ -2,6 +2,26 @@
   "language": "da",
   "name": "Dansk",
   "panel": {
+    "Adaptive protection": "Adaptiv beskyttelse",
+    "Follows what requests cost and how a client behaves, for attacks that stay under the limits on the number of requests.": "Følger, hvad forespørgsler koster, og hvordan en klient opfører sig, mod angreb der holder sig under grænserne for antal forespørgsler.",
+    "Protect a struggling backend": "Beskyt en presset backend",
+    "While the backend is slower and busier than usual, it gets fewer requests at once. New clients are turned away first; those with a clearance or a good record keep their place.": "Når backenden er langsommere og travlere end normalt, får den færre forespørgsler ad gangen. Nye klienter afvises først; dem med clearance eller god historik beholder deres plads.",
+    "Backend time per client (seconds a minute)": "Backend-tid pr. klient (sekunder i minuttet)",
+    "Over it a client is challenged, at four times as much it is refused. 0 switches this off.": "Over den udfordres klienten, og ved fire gange så meget afvises den. 0 slår det fra.",
+    "Points for bot-like behaviour": "Point for bot-lignende adfærd",
+    "Random queries, changing User-Agents, pages without their images and many refusals add up within a minute. At this many points a client is challenged. 0 switches this off.": "Tilfældige queries, skiftende User-Agents, sider uden deres billeder og mange afvisninger lægges sammen inden for et minut. Ved så mange point udfordres klienten. 0 slår det fra.",
+    "Nothing is stopped yet. Each domain counts what would have been, under Security rules → Rate limiting.": "Intet stoppes endnu. Hvert domæne tæller, hvad der ville være blevet stoppet, under Sikkerhedsregler → Rate limiting.",
+    "Longer bans for repeat offenders": "Længere bans til gengangere",
+    "Each further ban of the same client is {factor} times longer than the one before, up to {days} days.": "Hvert nyt ban af samme klient er {factor} gange længere end det forrige, op til {days} dage.",
+    "Save adaptive protection": "Gem adaptiv beskyttelse",
+    "Adaptive protection saved": "Adaptiv beskyttelse gemt",
+    "Use the global setting ({mode})": "Brug den globale indstilling ({mode})",
+    "{n} requests would have been stopped since the start.": "{n} forespørgsler ville være blevet stoppet siden start.",
+    "Backend overloaded": "Backend overbelastet",
+    "Used too much backend time": "Brugte for meget backend-tid",
+    "Behaved like a bot": "Opførte sig som en bot",
+    "Protect the backend from overload": "Beskyt backenden mod overbelastning",
+    "adaptive protection": "adaptiv beskyttelse",
     "Unidentified": "Uidentificeret",
     "No address matched a country list. Download the lists to see where requests come from.": "Ingen adresse passer til en landeliste. Hent listerne for at se, hvor anmodningerne kommer fra.",
     "Unidentified addresses are in none of the country lists on this server. Download more lists to identify them.": "Uidentificerede adresser findes ikke på nogen af landelisterne på denne server. Hent flere lister for at identificere dem.",
@@ -3854,6 +3874,9 @@
     "Someone changed {scopes} on that node since the last push, so the new settings wait there. Take or discard them on its Clusters page.": "Nogen har ændret {scopes} på den node siden sidste push, så de nye indstillinger venter der. Tag imod dem eller kassér dem på dens side Clusters.",
     "The node runs {theirs} and this panel {ours}. Update both to the same release.": "Noden kører {theirs} og dette panel {ours}. Opdater begge til samme version.",
     "The node takes this panel's settings again.": "Noden tager igen imod dette panels indstillinger.",
-    "{node} runs another release": "{node} kører en anden version"
+    "{node} runs another release": "{node} kører en anden version",
+    "adaptive protection": "adaptiv beskyttelse",
+    "overloaded, taking fewer requests": "overbelastet, får færre forespørgsler",
+    "Backend": "Backend"
   }
 }

@@ -23,6 +23,10 @@ const NORMAL_STRIDE: u64 = 16;
 const INCIDENT_STRIDE: u64 = 4;
 const MIN_COVERAGE: f64 = 0.8;
 const MAX_NORMAL_RATE: f64 = 0.01;
+/// A part of the attack large enough to be a botnet of its own, when several attack together.
+const MIN_FLEET_COVERAGE: f64 = 0.25;
+/// Such a part may also be new visitors, so normal traffic must have next to nothing like it.
+const MAX_FLEET_NORMAL_RATE: f64 = 0.001;
 const MAX_CLEARED_SHARE: f64 = 0.05;
 const MIN_CLEARED_FOR_REMOVAL: u64 = 20;
 const MAX_LABEL: usize = 160;
@@ -35,14 +39,24 @@ pub enum Feature {
     HeaderOrder,
     Method,
     QueryShape,
+    Http2,
 }
 
-pub const FEATURES: [Feature; 5] = [
+pub const FEATURES: [Feature; 6] = [
     Feature::Ja4,
     Feature::UserAgent,
     Feature::HeaderOrder,
     Feature::Method,
     Feature::QueryShape,
+    Feature::Http2,
+];
+
+/// What a client's software decides, as opposed to what it asks for.
+const CLIENT_FEATURES: [Feature; 4] = [
+    Feature::Ja4,
+    Feature::UserAgent,
+    Feature::HeaderOrder,
+    Feature::Http2,
 ];
 
 type Vector = [u64; FEATURES.len()];
@@ -94,6 +108,12 @@ fn describe(request: &WafRequest<'_>) -> [String; FEATURES.len()] {
         order,
         req.method().as_str().to_owned(),
         names.join("&"),
+        request
+            .ctx
+            .connection()
+            .http2_fingerprint()
+            .unwrap_or_default()
+            .to_owned(),
     ]
 }
 
@@ -226,14 +246,40 @@ pub fn global() -> &'static Signatures {
 pub type Found = (Vec<(usize, u64)>, f64, f64);
 
 /// The smallest combination of features whose most common value covers at least 80 % of the
-/// attack and at most 1 % of normal traffic.
+/// attack and at most 1 % of normal traffic. Without one, the attack may come from several
+/// botnets: then one that covers a quarter of it by the client's software alone and is all but
+/// absent from normal traffic. A crowd on one new page shares no such thing. The next search
+/// leaves out what it matches and finds the next.
 #[must_use]
 pub fn find(incident: &[Vector], normal: &[Vector]) -> Option<Found> {
+    search(incident, normal, MIN_COVERAGE, MAX_NORMAL_RATE, |_| true).or_else(|| {
+        search(
+            incident,
+            normal,
+            MIN_FLEET_COVERAGE,
+            MAX_FLEET_NORMAL_RATE,
+            |combo| {
+                combo
+                    .iter()
+                    .all(|index| CLIENT_FEATURES.contains(&FEATURES[*index]))
+            },
+        )
+    })
+}
+
+fn search(
+    incident: &[Vector],
+    normal: &[Vector],
+    min_coverage: f64,
+    max_normal_rate: f64,
+    allowed: impl Fn(&[usize]) -> bool,
+) -> Option<Found> {
     if incident.len() < MIN_INCIDENT_SAMPLES || normal.len() < MIN_NORMAL_SAMPLES {
         return None;
     }
     let combos: Vec<Vec<usize>> = (1..=3)
         .flat_map(|size| combinations(FEATURES.len(), size))
+        .filter(|combo| allowed(combo))
         .collect();
     let mut best: Option<Found> = None;
     for combo in combos {
@@ -254,7 +300,7 @@ pub fn find(incident: &[Vector], normal: &[Vector]) -> Option<Found> {
         };
         #[allow(clippy::cast_precision_loss)]
         let coverage = count as f64 / incident.len() as f64;
-        if coverage < MIN_COVERAGE {
+        if coverage < min_coverage {
             continue;
         }
         let keys: Vec<(usize, u64)> = combo.iter().copied().zip(values).collect();
@@ -264,7 +310,7 @@ pub fn find(incident: &[Vector], normal: &[Vector]) -> Option<Found> {
             .count();
         #[allow(clippy::cast_precision_loss)]
         let normal_rate = in_normal as f64 / normal.len() as f64;
-        if normal_rate > MAX_NORMAL_RATE {
+        if normal_rate > max_normal_rate {
             continue;
         }
         if best.as_ref().is_none_or(|(_, cover, _)| coverage > *cover) {
@@ -708,7 +754,7 @@ mod tests {
         for _ in 0..INCIDENT_STRIDE {
             assert!(run(&signatures, "GET", "/x?b=1&a=2&a=3").is_some());
         }
-        let expected = ["", "bot/1.0", "user-agent,accept", "GET", "a&b"];
+        let expected = ["", "bot/1.0", "user-agent,accept", "GET", "a&b", ""];
         let labels = state.labels.lock().expect("labels");
         for (index, text) in expected.iter().enumerate() {
             assert_eq!(
@@ -724,7 +770,7 @@ mod tests {
     }
 
     fn item(ja4: u64, agent: u64, order: u64, method: u64, query: u64) -> Vector {
-        [ja4, agent, order, method, query]
+        [ja4, agent, order, method, query, 0]
     }
 
     #[test]
@@ -754,6 +800,40 @@ mod tests {
         let incident: Vec<Vector> = (0..500).map(|n| item(1, 2, 3, 0, n % 2)).collect();
         assert!(find(&incident, &normal).is_none());
         assert!(find(&incident[..10], &normal).is_none(), "too few samples");
+    }
+
+    #[test]
+    fn botnets_attacking_together_are_found_one_after_the_other() {
+        let normal: Vec<Vector> = (0..1_000)
+            .map(|n| item(n % 3, 100 + n % 40, n % 5, 0, n % 4))
+            .collect();
+        let mut incident: Vec<Vector> = (0..1_000)
+            .map(|n| match n % 10 {
+                0..=4 => item(1, 100 + n % 40, 7, 0, n % 4),
+                5..=8 => item(2, 100 + n % 40, 8, 0, n % 4),
+                _ => item(n % 3, 100 + n % 40, n % 5, 0, n % 4),
+            })
+            .collect();
+        let mut found = Vec::new();
+        while let Some((keys, _, _)) = find(&incident, &normal) {
+            incident.retain(|item| !keys.iter().all(|(index, key)| item[*index] == *key));
+            found.push(keys);
+        }
+        assert_eq!(found, vec![vec![(2, 7)], vec![(2, 8)]]);
+    }
+
+    #[test]
+    fn a_crowd_on_one_page_is_not_a_botnet() {
+        let normal: Vec<Vector> = (0..1_000)
+            .map(|n| item(n % 3, 100 + n % 40, n % 5, 0, n % 4))
+            .collect();
+        let incident: Vec<Vector> = (0..1_000)
+            .map(|n| {
+                let page = if n % 2 == 0 { 99 } else { n % 4 };
+                item(n % 3, 100 + n % 40, n % 5, 0, page)
+            })
+            .collect();
+        assert!(find(&incident, &normal).is_none());
     }
 
     #[test]

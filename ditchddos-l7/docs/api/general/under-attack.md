@@ -136,8 +136,9 @@ Every field of `settings` is optional and falls back to its default. Reply: the 
 
 While a domain is under attack, each node samples its requests (one in four) and compares them
 with a sample of the domain's normal traffic (one in sixteen requests while calm). A signature is
-the smallest combination of JA4, User-Agent, header order, method and query parameter names that
-matches at least 80 % of the attack and at most 1 % of normal traffic. A domain's
+the smallest combination of JA4, User-Agent, header order, HTTP/2 fingerprint, method and query
+parameter names that matches at least 80 % of the attack and at most 1 % of normal traffic, or one
+of client software alone that matches 25 % and at most 0.1 %. A domain's
 `waf.auto_signatures.mode` decides what happens: `suggest` (default) lists it here until enforced,
 `enforce` applies it at once, `off` samples nothing. `waf.auto_signatures.action` is `challenge` or
 `drop`. A signature never stops a client with a valid clearance, a domain has at most five, and

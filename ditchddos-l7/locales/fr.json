@@ -2,6 +2,26 @@
   "language": "fr",
   "name": "Français",
   "panel": {
+    "Adaptive protection": "Protection adaptative",
+    "Follows what requests cost and how a client behaves, for attacks that stay under the limits on the number of requests.": "Suit le coût des requêtes et le comportement du client, contre les attaques qui restent sous les limites de nombre de requêtes.",
+    "Protect a struggling backend": "Protéger un backend en difficulté",
+    "While the backend is slower and busier than usual, it gets fewer requests at once. New clients are turned away first; those with a clearance or a good record keep their place.": "Quand le backend est plus lent et plus chargé que d'habitude, il reçoit moins de requêtes à la fois. Les nouveaux clients sont refusés en premier ; ceux qui ont une clearance ou un bon historique gardent leur place.",
+    "Backend time per client (seconds a minute)": "Temps de backend par client (secondes par minute)",
+    "Over it a client is challenged, at four times as much it is refused. 0 switches this off.": "Au-delà, le client reçoit un challenge ; au quadruple, il est refusé. 0 désactive.",
+    "Points for bot-like behaviour": "Points pour comportement de bot",
+    "Random queries, changing User-Agents, pages without their images and many refusals add up within a minute. At this many points a client is challenged. 0 switches this off.": "Les queries aléatoires, les User-Agents changeants, les pages sans leurs images et de nombreux refus s'additionnent en une minute. À ce nombre de points, le client reçoit un challenge. 0 désactive.",
+    "Nothing is stopped yet. Each domain counts what would have been, under Security rules → Rate limiting.": "Rien n'est encore arrêté. Chaque domaine compte ce qui l'aurait été, sous Règles de sécurité → Rate limiting.",
+    "Longer bans for repeat offenders": "Bans plus longs en cas de récidive",
+    "Each further ban of the same client is {factor} times longer than the one before, up to {days} days.": "Chaque nouveau ban du même client dure {factor} fois plus longtemps que le précédent, jusqu'à {days} jours.",
+    "Save adaptive protection": "Enregistrer la protection adaptative",
+    "Adaptive protection saved": "Protection adaptative enregistrée",
+    "Use the global setting ({mode})": "Utiliser le réglage global ({mode})",
+    "{n} requests would have been stopped since the start.": "{n} requêtes auraient été arrêtées depuis le démarrage.",
+    "Backend overloaded": "Backend surchargé",
+    "Used too much backend time": "A utilisé trop de temps de backend",
+    "Behaved like a bot": "S'est comporté comme un bot",
+    "Protect the backend from overload": "Protéger le backend de la surcharge",
+    "adaptive protection": "protection adaptative",
     "Unidentified": "Non identifiées",
     "No address matched a country list. Download the lists to see where requests come from.": "Aucune adresse ne figure dans une liste de pays. Téléchargez les listes pour voir d'où viennent les requêtes.",
     "Unidentified addresses are in none of the country lists on this server. Download more lists to identify them.": "Les adresses non identifiées ne figurent dans aucune des listes de pays de ce serveur. Téléchargez d'autres listes pour les identifier.",
@@ -3854,6 +3874,9 @@
     "Someone changed {scopes} on that node since the last push, so the new settings wait there. Take or discard them on its Clusters page.": "Quelqu'un a modifié {scopes} sur ce nœud depuis le dernier push, les nouveaux réglages y attendent donc. Acceptez-les ou rejetez-les sur sa page Clusters.",
     "The node runs {theirs} and this panel {ours}. Update both to the same release.": "Le nœud tourne en {theirs} et ce panneau en {ours}. Mettez les deux à la même version.",
     "The node takes this panel's settings again.": "Le nœud reprend les réglages de ce panneau.",
-    "{node} runs another release": "{node} tourne sur une autre version"
+    "{node} runs another release": "{node} tourne sur une autre version",
+    "adaptive protection": "protection adaptative",
+    "overloaded, taking fewer requests": "surchargé, reçoit moins de requêtes",
+    "Backend": "Backend"
   }
 }

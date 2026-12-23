@@ -69,6 +69,7 @@ Most rules take an **action**, written in one of three forms:
 | `path_filter` | | See [Path filter](#path-filter) |
 | `rate_limit` | | See [Rate limit](#rate-limit) |
 | `scan_protection` | `{}` | See [Scan protection](#scan-protection) |
+| `adaptive` | `{}` | See [Adaptive protection](#adaptive-protection) |
 | `decoys` | `{}` | See [Decoys](#decoys) |
 | `under_attack` | `{}` | Overrides of the global Under Attack settings ([under-attack.md](under-attack.md)) |
 
@@ -280,6 +281,18 @@ field by field. A field left out follows the global value.
 
 ```json
 { "scan_protection": { "threshold": 20, "ban_secs": 86400 } }
+```
+
+## Adaptive protection
+
+Overrides of the global adaptive protection
+([settings.md](../general/settings.md#put-apisettingsadaptive)), field by field: `mode`,
+`protect_backend`, `client_backend_secs` and `behaviour_score`. A field left out follows the global
+value. The rules it names are `adaptive:backend`, `adaptive:cost`, `adaptive:cost:hard` and
+`adaptive:behaviour`.
+
+```json
+{ "adaptive": { "mode": "enforce", "client_backend_secs": 60 } }
 ```
 
 ## Decoys

@@ -2,6 +2,26 @@
   "language": "es",
   "name": "Español",
   "panel": {
+    "Adaptive protection": "Protección adaptativa",
+    "Follows what requests cost and how a client behaves, for attacks that stay under the limits on the number of requests.": "Tiene en cuenta lo que cuestan las peticiones y cómo se comporta un cliente, contra ataques que no superan los límites de número de peticiones.",
+    "Protect a struggling backend": "Proteger un backend saturado",
+    "While the backend is slower and busier than usual, it gets fewer requests at once. New clients are turned away first; those with a clearance or a good record keep their place.": "Mientras el backend va más lento y cargado de lo habitual, recibe menos peticiones a la vez. Primero se rechaza a los clientes nuevos; los que tienen clearance o buen historial conservan su sitio.",
+    "Backend time per client (seconds a minute)": "Tiempo de backend por cliente (segundos por minuto)",
+    "Over it a client is challenged, at four times as much it is refused. 0 switches this off.": "Si lo supera, el cliente recibe un challenge; al cuádruple, se le rechaza. 0 lo desactiva.",
+    "Points for bot-like behaviour": "Puntos por comportamiento de bot",
+    "Random queries, changing User-Agents, pages without their images and many refusals add up within a minute. At this many points a client is challenged. 0 switches this off.": "Las queries aleatorias, los User-Agents cambiantes, las páginas sin sus imágenes y muchos rechazos se suman en un minuto. Con estos puntos el cliente recibe un challenge. 0 lo desactiva.",
+    "Nothing is stopped yet. Each domain counts what would have been, under Security rules → Rate limiting.": "Todavía no se detiene nada. Cada dominio cuenta lo que se habría detenido en Reglas de seguridad → Rate limiting.",
+    "Longer bans for repeat offenders": "Bans más largos para reincidentes",
+    "Each further ban of the same client is {factor} times longer than the one before, up to {days} days.": "Cada nuevo ban del mismo cliente dura {factor} veces más que el anterior, hasta {days} días.",
+    "Save adaptive protection": "Guardar la protección adaptativa",
+    "Adaptive protection saved": "Protección adaptativa guardada",
+    "Use the global setting ({mode})": "Usar el ajuste global ({mode})",
+    "{n} requests would have been stopped since the start.": "Se habrían detenido {n} peticiones desde el arranque.",
+    "Backend overloaded": "Backend saturado",
+    "Used too much backend time": "Usó demasiado tiempo de backend",
+    "Behaved like a bot": "Se comportó como un bot",
+    "Protect the backend from overload": "Proteger el backend de la sobrecarga",
+    "adaptive protection": "protección adaptativa",
     "Unidentified": "Sin identificar",
     "No address matched a country list. Download the lists to see where requests come from.": "Ninguna dirección figura en una lista de países. Descarga las listas para ver de dónde vienen las solicitudes.",
     "Unidentified addresses are in none of the country lists on this server. Download more lists to identify them.": "Las direcciones sin identificar no están en ninguna de las listas de países de este servidor. Descarga más listas para identificarlas.",
@@ -3854,6 +3874,9 @@
     "Someone changed {scopes} on that node since the last push, so the new settings wait there. Take or discard them on its Clusters page.": "Alguien cambió {scopes} en ese nodo desde el último push, así que los ajustes nuevos esperan allí. Acéptalos o descártalos en su página Clusters.",
     "The node runs {theirs} and this panel {ours}. Update both to the same release.": "El nodo ejecuta {theirs} y este panel {ours}. Actualiza ambos a la misma versión.",
     "The node takes this panel's settings again.": "El nodo vuelve a tomar los ajustes de este panel.",
-    "{node} runs another release": "{node} ejecuta otra versión"
+    "{node} runs another release": "{node} ejecuta otra versión",
+    "adaptive protection": "protección adaptativa",
+    "overloaded, taking fewer requests": "saturado, recibe menos peticiones",
+    "Backend": "Backend"
   }
 }

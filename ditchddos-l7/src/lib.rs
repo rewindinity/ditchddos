@@ -1,6 +1,7 @@
 //! DitchDDoS L7 WAF, Reverse Proxy, XDP Integration, and Control Plane.
 
 pub mod access;
+pub mod adaptive;
 pub mod agents;
 pub mod apiguard;
 pub mod bans;

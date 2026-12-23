@@ -135,6 +135,8 @@ pub struct DomainWafConfig {
     pub rate_limit: RateLimitConfig,
     #[serde(skip_serializing_if = "ScanProtectionOverride::is_empty")]
     pub scan_protection: ScanProtectionOverride,
+    #[serde(skip_serializing_if = "crate::config::AdaptiveOverride::is_empty")]
+    pub adaptive: crate::config::AdaptiveOverride,
     #[serde(skip_serializing_if = "crate::config::UnderAttackOverride::is_empty")]
     pub under_attack: crate::config::UnderAttackOverride,
     /// Set only in the configuration the request path sees while the mode is on for the domain.
@@ -282,6 +284,7 @@ impl Default for DomainWafConfig {
             path_filter: PathFilterConfig::default(),
             rate_limit: RateLimitConfig::default(),
             scan_protection: ScanProtectionOverride::default(),
+            adaptive: crate::config::AdaptiveOverride::default(),
             under_attack: crate::config::UnderAttackOverride::default(),
             active_under_attack: None,
             paused: false,

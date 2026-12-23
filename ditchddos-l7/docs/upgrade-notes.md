@@ -6,6 +6,12 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.6: **adaptive protection** limits requests by what they cost the backend and by how a client
+  behaves ([waf.md](waf.md#adaptive-protection)). An updated server only observes: nothing is stopped,
+  and each domain shows how many requests would have been. After a few days without surprises, set it
+  to **Enforce** under **Settings → Security**, and turn on longer bans for repeat offenders there. New servers start
+  with both on. Update every worker before you change these
+  settings, as an older one refuses a configuration that contains them.
 - To v0.0.6: XDP counts as working on a node once it is attached to **any** interface. A node that
   filters on `eth0` and not on `wg0` no longer raises an alert or shows as partly covered;
   `enforced` in the API and `ditchddos_xdp_enforced` are true for it. L7 still checks bans itself for

@@ -223,6 +223,7 @@ const FEATURE_NAMES = {
   header_order: t("Header order"),
   method: t("Method"),
   query_shape: t("Query parameters"),
+  http2: t("HTTP/2 fingerprint"),
 };
 
 const percent = (share) => `${(share * 100).toFixed(1)} %`;

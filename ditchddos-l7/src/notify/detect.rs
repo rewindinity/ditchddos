@@ -1,4 +1,5 @@
 use super::topk::{ClientSketch, ClientTally, Hitter, Met, TopK};
+use crate::adaptive::UsualLoad;
 use crate::config::{
     AttackDetectionConfig, DetectionMode, DitchConfig, DomainThresholds, WafAction,
 };
@@ -38,6 +39,12 @@ const ENDED_KEPT: usize = 32;
 const ENDED_KEPT_SECS: u64 = 3600;
 /// Pressure at which a flood opens its incident in half of `start_after_secs`.
 const FAST_PRESSURE: f64 = 8.0;
+/// Pressure while the backend is held back from more requests than it can take.
+const STRAIN_PRESSURE: f64 = 2.0;
+/// Strain is an attack only with this much more traffic than usual; without it the backend has a
+/// problem of its own, which challenging visitors would not solve.
+const STRAIN_TRAFFIC: f64 = 1.5;
+const STRAIN_MIN_RPS: f64 = 5.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -169,6 +176,10 @@ pub struct Incident {
     /// For a `stopped` trigger, the share in percent that counts as an attack.
     #[serde(default)]
     pub stopped_pct: u64,
+    /// The backend was overloaded. Not a [`Trigger`], as an older panel refuses one it does not
+    /// know.
+    #[serde(default)]
+    pub strained: bool,
     pub current: Rates,
     pub peak: Rates,
     pub totals: Totals,
@@ -383,6 +394,7 @@ struct Accumulated {
     threshold: f64,
     trigger: Trigger,
     stopped_pct: u64,
+    strained: bool,
 }
 
 struct DomainTrack {
@@ -457,6 +469,7 @@ pub(crate) fn layer_of(rule: &str) -> &'static str {
         "under" => "Under Attack",
         "protocol" | "body" | "invalid" => "protocol checks",
         "cors" => "CORS",
+        "adaptive" => "adaptive protection",
         _ => "WAF rules",
     }
 }
@@ -619,6 +632,12 @@ impl AttackDetector {
             }
         }
 
+        let strained: Vec<&str> = config
+            .domains
+            .iter()
+            .filter(|domain| crate::adaptive::is_strained(config, domain))
+            .map(|domain| domain.domain.as_str())
+            .collect();
         for entry in &self.inner.domains {
             let counters = entry.value();
             // What arrived before the first tick spans an unknown time, so it is no rate.
@@ -643,6 +662,7 @@ impl AttackDetector {
             if let Some(ended) = track.step(
                 entry.key(),
                 &thresholds,
+                strained.contains(&entry.key().as_str()),
                 detection,
                 now,
                 &mut state.sequence,
@@ -696,6 +716,7 @@ impl AttackDetector {
             if !fresh(&entry) || !config.domains.iter().any(|d| d.domain == name) {
                 continue;
             }
+            crate::adaptive::restore(&name, entry.backend);
             match state.domains.get_mut(&name) {
                 Some(track) if !track.lifecycle.is_active() && track.samples < entry.samples => {
                     track.baseline = entry.baseline;
@@ -726,13 +747,18 @@ impl AttackDetector {
             baseline,
             samples,
             saved_at: now,
+            backend: UsualLoad::default(),
         };
         SavedBaselines {
             domains: state
                 .domains
                 .iter()
                 .filter(|(_, track)| track.samples > 0)
-                .map(|(name, track)| (name.clone(), entry(track.baseline, track.samples)))
+                .map(|(name, track)| {
+                    let mut saved = entry(track.baseline, track.samples);
+                    saved.backend = crate::adaptive::usual(name);
+                    (name.clone(), saved)
+                })
                 .chain(
                     state
                         .restored
@@ -780,6 +806,8 @@ pub struct SavedBaseline {
     pub baseline: f64,
     pub samples: u64,
     pub saved_at: u64,
+    #[serde(default)]
+    pub backend: UsualLoad,
 }
 
 /// What `state/detector-baselines.json` holds, so a restart during an attack does not learn the
@@ -865,6 +893,7 @@ impl DomainTrack {
         &mut self,
         name: &str,
         thresholds: &DomainThresholds,
+        strained: bool,
         detection: &AttackDetectionConfig,
         now: u64,
         sequence: &mut u64,
@@ -901,7 +930,12 @@ impl DomainTrack {
         };
         // With nothing learnt the bar is `min_rps`, so a flood that is a domain's first traffic
         // still counts.
-        let (pressure, trigger) = self.pressure(&rates, threshold, thresholds);
+        let (mut pressure, trigger) = self.pressure(&rates, threshold, thresholds);
+        let strained =
+            strained && as_f64(rates.rps) >= (self.baseline * STRAIN_TRAFFIC).max(STRAIN_MIN_RPS);
+        if strained {
+            pressure = pressure.max(STRAIN_PRESSURE);
+        }
 
         if learning && pressure < 1.0 {
             self.samples += 1;
@@ -925,6 +959,7 @@ impl DomainTrack {
             self.counters.sampling.hot.store(true, Ordering::Relaxed);
         }
         if self.lifecycle.is_active() || step == Step::Ended {
+            self.acc.strained |= strained;
             self.acc.totals = self.acc.totals.sum(delta);
             self.acc.current = rates;
             self.acc.peak = self.acc.peak.max(rates);
@@ -1004,6 +1039,7 @@ impl DomainTrack {
             threshold: as_u64(self.acc.threshold),
             trigger: self.acc.trigger,
             stopped_pct: self.acc.stopped_pct,
+            strained: self.acc.strained,
             current: self.acc.current,
             peak: self.acc.peak,
             totals: self.acc.totals,
@@ -1150,6 +1186,7 @@ impl L3Track {
             threshold: as_u64(self.acc.threshold),
             trigger: self.acc.trigger,
             stopped_pct: 0,
+            strained: false,
             current: self.acc.current,
             peak: self.acc.peak,
             totals: self.acc.totals,
@@ -1218,6 +1255,7 @@ mod tests {
             baseline,
             samples: 600,
             saved_at: now,
+            backend: UsualLoad::default(),
         };
         detector.restore(
             SavedBaselines {

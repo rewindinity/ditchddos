@@ -151,7 +151,10 @@ impl L7ServerBuilder {
         });
 
         let recorded: Arc<dyn BanSink> = Arc::new(crate::threats::RecordingSink::new(
-            Arc::new(runtime.bans.clone()),
+            Arc::new(crate::bans::repeat::RepeatBanSink::new(
+                Arc::new(runtime.bans.clone()),
+                runtime.config_engine.clone(),
+            )),
             runtime.threats.clone(),
         ));
 

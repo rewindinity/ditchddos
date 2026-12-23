@@ -2,6 +2,26 @@
   "language": "sk",
   "name": "Slovenčina",
   "panel": {
+    "Adaptive protection": "Adaptívna ochrana",
+    "Follows what requests cost and how a client behaves, for attacks that stay under the limits on the number of requests.": "Sleduje, koľko požiadavky stoja a ako sa klient správa, proti útokom, ktoré neprekročia limity počtu požiadaviek.",
+    "Protect a struggling backend": "Chrániť preťažený backend",
+    "While the backend is slower and busier than usual, it gets fewer requests at once. New clients are turned away first; those with a clearance or a good record keep their place.": "Keď je backend pomalší a vyťaženejší než zvyčajne, dostáva menej požiadaviek naraz. Najprv sú odmietaní noví klienti; tí s clearance alebo dobrou históriou si miesto ponechajú.",
+    "Backend time per client (seconds a minute)": "Čas backendu na klienta (sekundy za minútu)",
+    "Over it a client is challenged, at four times as much it is refused. 0 switches this off.": "Pri prekročení dostane klient challenge, pri štvornásobku je odmietnutý. 0 vypína.",
+    "Points for bot-like behaviour": "Body za správanie bota",
+    "Random queries, changing User-Agents, pages without their images and many refusals add up within a minute. At this many points a client is challenged. 0 switches this off.": "Náhodné dopyty, meniace sa User-Agenty, stránky bez obrázkov a veľa odmietnutí sa počas minúty sčítavajú. Pri tomto počte bodov dostane klient challenge. 0 vypína.",
+    "Nothing is stopped yet. Each domain counts what would have been, under Security rules → Rate limiting.": "Zatiaľ sa nič nezastavuje. Každá doména počíta, čo by bolo zastavené: Pravidlá zabezpečenia → Obmedzenie požiadaviek.",
+    "Longer bans for repeat offenders": "Dlhšie bany pre opakovaných útočníkov",
+    "Each further ban of the same client is {factor} times longer than the one before, up to {days} days.": "Každý ďalší ban toho istého klienta je {factor}× dlhší než predchádzajúci, najviac {days} dní.",
+    "Save adaptive protection": "Uložiť adaptívnu ochranu",
+    "Adaptive protection saved": "Adaptívna ochrana uložená",
+    "Use the global setting ({mode})": "Použiť globálne nastavenie ({mode})",
+    "{n} requests would have been stopped since the start.": "Od štartu by bolo zastavených {n} požiadaviek.",
+    "Backend overloaded": "Backend preťažený",
+    "Used too much backend time": "Spotreboval priveľa času backendu",
+    "Behaved like a bot": "Správal sa ako bot",
+    "Protect the backend from overload": "Chrániť backend pred preťažením",
+    "adaptive protection": "adaptívna ochrana",
     "Unidentified": "Neurčené",
     "No address matched a country list. Download the lists to see where requests come from.": "Žiadna adresa nezodpovedá zoznamom krajín. Stiahnite zoznamy a uvidíte, odkiaľ požiadavky prichádzajú.",
     "Unidentified addresses are in none of the country lists on this server. Download more lists to identify them.": "Neurčené adresy nie sú v žiadnom zo zoznamov krajín na tomto serveri. Ak ich chcete rozpoznať, stiahnite ďalšie zoznamy.",
@@ -3912,6 +3932,9 @@
     "Someone changed {scopes} on that node since the last push, so the new settings wait there. Take or discard them on its Clusters page.": "Niekto na tom uzle od posledného pushu zmenil {scopes}, takže nové nastavenia tam čakajú. Prijmite ich alebo zahoďte na jeho stránke Clusters.",
     "The node runs {theirs} and this panel {ours}. Update both to the same release.": "Uzol beží na {theirs} a tento panel na {ours}. Aktualizujte oba na rovnakú verziu.",
     "The node takes this panel's settings again.": "Uzol opäť preberá nastavenia tohto panela.",
-    "{node} runs another release": "{node} beží na inej verzii"
+    "{node} runs another release": "{node} beží na inej verzii",
+    "adaptive protection": "adaptívna ochrana",
+    "overloaded, taking fewer requests": "preťažený, dostáva menej požiadaviek",
+    "Backend": "Backend"
   }
 }

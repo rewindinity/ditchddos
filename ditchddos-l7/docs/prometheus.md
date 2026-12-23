@@ -149,6 +149,7 @@ with XDP, the ACME ones only for ACME domains.
 | `ditchddos_request_duration_seconds` | histogram | `domain` | Time from a request's arrival until its response head was ready. |
 | `ditchddos_backend_duration_seconds` | histogram | `domain` | Time from picking a backend until its response head arrived. |
 | `ditchddos_backend_errors_total` | counter | `domain`, `kind` | Failed backend attempts by kind, including those a failover recovered from. `saturated` is a backend at `max_requests_per_backend` for the whole wait, `client_limit` a client at `max_requests_per_client`. |
+| `ditchddos_backend_request_limit` | gauge | `domain` | Requests an overloaded backend gets at once, or would get in observe mode; 0 while it is not limited. |
 | `ditchddos_header_rules_skipped_total` | counter | `domain` | Header rules left out because a variable made their value invalid. |
 | `ditchddos_active_connections` | gauge | `protocol` | Open client connections by protocol. |
 | `ditchddos_under_attack` | gauge | `domain`, `source` | 1 while Under Attack mode is on for the domain, by what turned it on. |

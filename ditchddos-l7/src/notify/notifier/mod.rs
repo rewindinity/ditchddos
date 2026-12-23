@@ -48,6 +48,8 @@ pub struct ClusterIncident {
     pub trigger: Trigger,
     #[serde(default)]
     pub stopped_pct: u64,
+    #[serde(default)]
+    pub strained: bool,
     pub current: Rates,
     pub peak: Rates,
     pub totals: Totals,
@@ -68,6 +70,7 @@ impl ClusterIncident {
             threshold: 200,
             trigger: Trigger::Requests,
             stopped_pct: 0,
+            strained: false,
             current: Rates::default(),
             peak: Rates::default(),
             totals: Totals::default(),

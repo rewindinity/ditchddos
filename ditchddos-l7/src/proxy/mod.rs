@@ -3,6 +3,7 @@ pub mod pool;
 mod upstream;
 pub mod websocket;
 
+use crate::adaptive::{Admission, HeldBack};
 use crate::config::{DomainLimits, DomainMode, ProxyConfig};
 use crate::error_pages::{RayId, mark_rejected};
 use crate::metrics::{BackendErrorKind, DomainMetrics};
@@ -346,6 +347,7 @@ impl ReverseProxy {
         let read_timeout = duration_from_ms(limits.read_timeout_ms);
         let write_timeout = duration_from_ms(limits.write_timeout_ms);
 
+        let admission = req.extensions().get::<Admission>().copied();
         let client_host = client_host_value(&req, ctx.host());
         let (mut parts, raw_body) = req.into_parts();
         let client_uri = parts.uri.clone();
@@ -393,6 +395,11 @@ impl ReverseProxy {
         let mut member = first;
         let mut failed_over = false;
         let mut passed_full = false;
+        let Some(attempt) = crate::adaptive::begin(ctx, admission) else {
+            let mut held_back = busy_response();
+            held_back.extensions_mut().insert(HeldBack);
+            return held_back;
+        };
         let (mut conn, was_reused, active) = loop {
             let backend = group.member(member);
             parts.uri = match backend.target.build_origin_form_uri(&client_uri) {
@@ -431,6 +438,7 @@ impl ReverseProxy {
                         share = active.release();
                         continue;
                     }
+                    attempt.answered(false);
                     return map_proxy_error_response(&err);
                 }
             }
@@ -497,6 +505,7 @@ impl ReverseProxy {
                 return abort_reason_response(reason, req_version);
             }
             Err(SendOutcomeError::Proxy(err)) => {
+                attempt.answered(false);
                 group.report(member, false);
                 return backend_failed(stats, &err);
             }
@@ -507,6 +516,7 @@ impl ReverseProxy {
             stats.backend_error(BackendErrorKind::ServerError);
         }
         group.report(member, healthy);
+        attempt.answered(healthy);
 
         if let Some(sig) = &abort_signal
             && let Some(reason) = sig.reason()

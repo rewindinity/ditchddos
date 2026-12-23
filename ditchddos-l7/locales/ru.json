@@ -2,6 +2,26 @@
   "language": "ru",
   "name": "Русский",
   "panel": {
+    "Adaptive protection": "Адаптивная защита",
+    "Follows what requests cost and how a client behaves, for attacks that stay under the limits on the number of requests.": "Следит за тем, сколько стоят запросы и как ведёт себя клиент, против атак, которые не превышают лимиты на число запросов.",
+    "Protect a struggling backend": "Защищать перегруженный бэкенд",
+    "While the backend is slower and busier than usual, it gets fewer requests at once. New clients are turned away first; those with a clearance or a good record keep their place.": "Когда бэкенд медленнее и загруженнее обычного, он получает меньше запросов одновременно. Сначала отказ получают новые клиенты; клиенты с clearance или хорошей историей сохраняют место.",
+    "Backend time per client (seconds a minute)": "Время бэкенда на клиента (секунд в минуту)",
+    "Over it a client is challenged, at four times as much it is refused. 0 switches this off.": "Сверх этого клиент получает challenge, при четырёхкратном превышении — отказ. 0 отключает.",
+    "Points for bot-like behaviour": "Баллы за поведение бота",
+    "Random queries, changing User-Agents, pages without their images and many refusals add up within a minute. At this many points a client is challenged. 0 switches this off.": "Случайные query, меняющиеся User-Agent, страницы без картинок и множество отказов суммируются за минуту. При таком числе баллов клиент получает challenge. 0 отключает.",
+    "Nothing is stopped yet. Each domain counts what would have been, under Security rules → Rate limiting.": "Пока ничего не останавливается. Каждый домен считает, что было бы остановлено: Правила безопасности → Rate limiting.",
+    "Longer bans for repeat offenders": "Более долгие баны для рецидивистов",
+    "Each further ban of the same client is {factor} times longer than the one before, up to {days} days.": "Каждый следующий бан того же клиента в {factor} раза дольше предыдущего, максимум дней: {days}.",
+    "Save adaptive protection": "Сохранить адаптивную защиту",
+    "Adaptive protection saved": "Адаптивная защита сохранена",
+    "Use the global setting ({mode})": "Использовать глобальную настройку ({mode})",
+    "{n} requests would have been stopped since the start.": "С момента запуска было бы остановлено запросов: {n}.",
+    "Backend overloaded": "Бэкенд перегружен",
+    "Used too much backend time": "Занял слишком много времени бэкенда",
+    "Behaved like a bot": "Вёл себя как бот",
+    "Protect the backend from overload": "Защитить бэкенд от перегрузки",
+    "adaptive protection": "адаптивная защита",
     "Unidentified": "Не определены",
     "No address matched a country list. Download the lists to see where requests come from.": "Ни один адрес не найден в списках стран. Загрузите списки, чтобы увидеть, откуда приходят запросы.",
     "Unidentified addresses are in none of the country lists on this server. Download more lists to identify them.": "Неопределённых адресов нет ни в одном из списков стран на этом сервере. Загрузите больше списков, чтобы определить их.",
@@ -3970,6 +3990,9 @@
     "Someone changed {scopes} on that node since the last push, so the new settings wait there. Take or discard them on its Clusters page.": "Кто-то изменил {scopes} на этом узле после последней отправки, поэтому новые настройки ждут там. Примите или отклоните их на его странице Clusters.",
     "The node runs {theirs} and this panel {ours}. Update both to the same release.": "Узел работает на {theirs}, а эта панель на {ours}. Обновите оба до одной версии.",
     "The node takes this panel's settings again.": "Узел снова принимает настройки этой панели.",
-    "{node} runs another release": "{node} работает на другой версии"
+    "{node} runs another release": "{node} работает на другой версии",
+    "adaptive protection": "адаптивная защита",
+    "overloaded, taking fewer requests": "перегружен, получает меньше запросов",
+    "Backend": "Бэкенд"
   }
 }

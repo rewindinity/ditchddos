@@ -2,6 +2,26 @@
   "language": "pl",
   "name": "Polski",
   "panel": {
+    "Adaptive protection": "Ochrona adaptacyjna",
+    "Follows what requests cost and how a client behaves, for attacks that stay under the limits on the number of requests.": "Śledzi koszt żądań i zachowanie klienta, by zatrzymać ataki mieszczące się w limitach liczby żądań.",
+    "Protect a struggling backend": "Chroń przeciążony backend",
+    "While the backend is slower and busier than usual, it gets fewer requests at once. New clients are turned away first; those with a clearance or a good record keep their place.": "Gdy backend jest wolniejszy i bardziej obciążony niż zwykle, dostaje mniej żądań naraz. Najpierw odrzucani są nowi klienci; ci z clearance lub dobrą historią zachowują miejsce.",
+    "Backend time per client (seconds a minute)": "Czas backendu na klienta (sekundy na minutę)",
+    "Over it a client is challenged, at four times as much it is refused. 0 switches this off.": "Po przekroczeniu klient dostaje challenge, a przy czterokrotności odmowę. 0 wyłącza.",
+    "Points for bot-like behaviour": "Punkty za zachowanie bota",
+    "Random queries, changing User-Agents, pages without their images and many refusals add up within a minute. At this many points a client is challenged. 0 switches this off.": "Losowe zapytania, zmienne User-Agenty, strony bez obrazów i liczne odmowy sumują się w ciągu minuty. Przy tylu punktach klient dostaje challenge. 0 wyłącza.",
+    "Nothing is stopped yet. Each domain counts what would have been, under Security rules → Rate limiting.": "Nic nie jest jeszcze zatrzymywane. Każda domena liczy, co zostałoby zatrzymane: Reguły bezpieczeństwa → Rate limiting.",
+    "Longer bans for repeat offenders": "Dłuższe bany dla recydywistów",
+    "Each further ban of the same client is {factor} times longer than the one before, up to {days} days.": "Każdy kolejny ban tego samego klienta jest {factor} razy dłuższy od poprzedniego, maksymalnie {days} dni.",
+    "Save adaptive protection": "Zapisz ochronę adaptacyjną",
+    "Adaptive protection saved": "Zapisano ochronę adaptacyjną",
+    "Use the global setting ({mode})": "Użyj ustawienia globalnego ({mode})",
+    "{n} requests would have been stopped since the start.": "Od startu zatrzymano by {n} żądań.",
+    "Backend overloaded": "Backend przeciążony",
+    "Used too much backend time": "Zużył za dużo czasu backendu",
+    "Behaved like a bot": "Zachowywał się jak bot",
+    "Protect the backend from overload": "Chroń backend przed przeciążeniem",
+    "adaptive protection": "ochrona adaptacyjna",
     "Unidentified": "Niezidentyfikowane",
     "No address matched a country list. Download the lists to see where requests come from.": "Żaden adres nie pasuje do list krajów. Pobierz listy, aby zobaczyć, skąd przychodzą żądania.",
     "Unidentified addresses are in none of the country lists on this server. Download more lists to identify them.": "Niezidentyfikowanych adresów nie ma na żadnej z list krajów na tym serwerze. Aby je rozpoznać, zaleca się pobrać więcej list adresów IP.",
@@ -3970,6 +3990,9 @@
     "Someone changed {scopes} on that node since the last push, so the new settings wait there. Take or discard them on its Clusters page.": "Ktoś zmienił {scopes} na tym węźle od ostatniego pushu, więc nowe ustawienia tam czekają. Przyjmij je lub odrzuć na jego stronie Clusters.",
     "The node runs {theirs} and this panel {ours}. Update both to the same release.": "Węzeł działa na {theirs}, a ten panel na {ours}. Zaktualizuj oba do tego samego wydania.",
     "The node takes this panel's settings again.": "Węzeł znów przyjmuje ustawienia tego panelu.",
-    "{node} runs another release": "{node} działa na innym wydaniu"
+    "{node} runs another release": "{node} działa na innym wydaniu",
+    "adaptive protection": "ochrona adaptacyjna",
+    "overloaded, taking fewer requests": "przeciążony, dostaje mniej żądań",
+    "Backend": "Backend"
   }
 }

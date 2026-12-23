@@ -262,8 +262,8 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
             "PUT",
             [
                 "settings",
-                "telemetry" | "ja4" | "scan" | "pages" | "listeners" | "acme" | "cache"
-                | "observability" | "ipv6",
+                "telemetry" | "ja4" | "scan" | "adaptive" | "pages" | "listeners" | "acme"
+                | "cache" | "observability" | "ipv6",
             ]
             | ["streams"]
             | ["templates", ..],

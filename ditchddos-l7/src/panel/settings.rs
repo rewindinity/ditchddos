@@ -613,6 +613,10 @@ impl Panel {
                     Err(refused) => reply(Err::<(), _>(refused)),
                 }
             }
+            (&Method::PUT, ["settings", "adaptive"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_adaptive(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             (&Method::PUT, ["settings", "pages"]) => match json_body::<PagesSettings>(req).await {
                 Ok(update) => reply(self.update_pages(update).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
@@ -698,6 +702,8 @@ impl Panel {
             "ja4_tool_fingerprints": config.ja4_tool_fingerprints,
             "threats": super::threats::settings_view(&config.threats),
             "scan_protection": config.scan_protection,
+            "adaptive": config.adaptive,
+            "repeat_bans": config.repeat_bans,
             "pages": PagesSettings { language: config.page_language.clone() },
         })
     }

@@ -140,6 +140,7 @@ export const api = {
   threats: (limit = 1000) => request("GET", `threats?limit=${limit}`),
   promoteThreats: (selection) => request("POST", "threats/promote", { json: selection }),
   forgetThreats: (selection) => request("POST", "threats/forget", { json: selection }),
+  saveAdaptive: (settings) => request("PUT", "settings/adaptive", { json: settings }),
   saveScanProtection: (settings) => request("PUT", "settings/scan", { json: settings }),
   savePages: (pages) => request("PUT", "settings/pages", { json: pages }),
   saveThreatSettings: (settings) => request("PUT", "settings/threats", { json: settings }),

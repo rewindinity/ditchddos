@@ -148,11 +148,7 @@ impl UnderAttackGate {
         if is_verify_path(request.req.uri().path()) {
             return None;
         }
-        if self
-            .bypass_paths
-            .iter()
-            .any(|matcher| matcher.matches(&request.path.normalized))
-        {
+        if self.is_api_path(request) {
             return (self.api_paths_action == ApiPathsAction::Drop).then(|| {
                 WafDecision::new(
                     UNDER_ATTACK_API_RULE_ID,
@@ -162,21 +158,7 @@ impl UnderAttackGate {
                 )
             });
         }
-        if self
-            .bypass
-            .contains(request.client_ip, request.ip_sets.as_ref())
-        {
-            return None;
-        }
-
-        if self.trusted_window_secs > 0
-            && trust.is_trusted(
-                &domain.domain,
-                request.client_ip,
-                active.since,
-                self.trusted_min_age_secs,
-            )
-        {
+        if self.is_exempt(request) || self.is_trusted(request, trust) {
             return None;
         }
 
@@ -193,12 +175,7 @@ impl UnderAttackGate {
             self.require_fresh.then_some(active.since),
         );
         if cleared {
-            unsolved.forget(
-                &domain.domain,
-                request.client_ip,
-                self.unsolved_window_secs,
-                unix_now(),
-            );
+            self.forgive(request, unsolved);
             return None;
         }
         Some(match self.new_client_policy {
@@ -217,8 +194,51 @@ impl UnderAttackGate {
 }
 
 impl UnderAttackGate {
-    /// Turns a challenge, whichever rule asked for it, into a ban once the client has ignored too
-    /// many of them while the domain is under attack.
+    /// A path whose clients cannot solve a challenge page.
+    pub(super) fn is_api_path(&self, request: &WafRequest<'_>) -> bool {
+        self.bypass_paths
+            .iter()
+            .any(|matcher| matcher.matches(&request.path.normalized))
+    }
+
+    pub(super) fn is_exempt(&self, request: &WafRequest<'_>) -> bool {
+        self.bypass
+            .contains(request.client_ip, request.ip_sets.as_ref())
+    }
+
+    /// Whether the client behaved for long enough before the attack, or until now without one.
+    pub(super) fn is_trusted(&self, request: &WafRequest<'_>, trust: &TrustTracker) -> bool {
+        self.trusted_window_secs > 0
+            && request.ctx.domain().is_some_and(|domain| {
+                let since = domain
+                    .waf
+                    .active_under_attack
+                    .as_ref()
+                    .map_or_else(unix_now, |active| active.since);
+                trust.is_trusted(
+                    &domain.domain,
+                    request.client_ip,
+                    since,
+                    self.trusted_min_age_secs,
+                )
+            })
+    }
+
+    /// The client showed a clearance, so the challenges it was served no longer count.
+    pub(super) fn forgive(&self, request: &WafRequest<'_>, unsolved: &Arc<UnsolvedTracker>) {
+        if let Some(domain) = request.ctx.domain() {
+            unsolved.forget(
+                &domain.domain,
+                request.client_ip,
+                self.unsolved_window_secs,
+                unix_now(),
+            );
+        }
+    }
+
+    /// Turns a challenge into a ban once the client has ignored too many of them: whichever rule
+    /// asked for it while the domain is under attack, and at any time one that its own behaviour
+    /// brought on.
     pub(super) fn escalate(
         &self,
         request: &WafRequest<'_>,
@@ -233,11 +253,10 @@ impl UnderAttackGate {
         {
             return decision;
         }
-        let Some(domain) = request
-            .ctx
-            .domain()
-            .filter(|domain| domain.waf.active_under_attack.is_some())
-        else {
+        let Some(domain) = request.ctx.domain().filter(|domain| {
+            domain.waf.active_under_attack.is_some()
+                || decision.rule_id.starts_with(crate::adaptive::RULE_PREFIX)
+        }) else {
             return decision;
         };
         if !unsolved.note(
@@ -353,7 +372,7 @@ impl BanLog {
             tracing::warn!(
                 %client,
                 host,
-                "Banning a client that keeps ignoring challenges under attack"
+                "Banning a client that keeps ignoring challenges"
             );
             return;
         }
@@ -400,7 +419,7 @@ impl BanLog {
             prefixes = held.len(),
             in_more_prefixes = other,
             top = %top.join(", "),
-            "Banned more clients that kept ignoring challenges under attack than were logged one by one"
+            "Banned more clients that kept ignoring challenges than were logged one by one"
         );
     }
 }

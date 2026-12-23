@@ -52,6 +52,7 @@ pub(super) fn layer_name(l: &Locale, layer: &str) -> String {
         "path rules" => l.tr("path rules"),
         "challenges" => l.tr("challenges"),
         "Under Attack" => l.tr("Under Attack"),
+        "adaptive protection" => l.tr("adaptive protection"),
         "protocol checks" => l.tr("protocol checks"),
         "WAF rules" => l.tr("WAF rules"),
         "none: requests reached the backend" => l.tr("none: requests reached the backend"),
@@ -82,6 +83,15 @@ impl ClusterIncident {
 
     /// The measure that went over its threshold, as it stands now, and that threshold.
     pub(super) fn with_trigger(&self, message: Message, l: &Locale) -> Message {
+        let message = if self.strained {
+            message.field(
+                l.tr("Backend"),
+                l.tr("overloaded, taking fewer requests").to_owned(),
+                false,
+            )
+        } else {
+            message
+        };
         match self.trigger {
             Trigger::Stopped => {
                 let stopped = self.current.blocked_rps + self.current.challenged_rps;

@@ -102,6 +102,10 @@ pub struct DitchConfig {
     pub under_attack: super::UnderAttackConfig,
     pub threats: super::ThreatsConfig,
     pub scan_protection: ScanProtectionConfig,
+    #[serde(skip_serializing_if = "super::AdaptiveConfig::is_default")]
+    pub adaptive: super::AdaptiveConfig,
+    #[serde(skip_serializing_if = "super::RepeatBansConfig::is_default")]
+    pub repeat_bans: super::RepeatBansConfig,
     /// Of challenge and error pages: `auto` follows the visitor's `Accept-Language`. A domain may
     /// set `challenge.page_language`.
     pub page_language: String,
@@ -240,6 +244,8 @@ impl Default for DitchConfig {
             under_attack: super::UnderAttackConfig::default(),
             threats: super::ThreatsConfig::default(),
             scan_protection: ScanProtectionConfig::default(),
+            adaptive: super::AdaptiveConfig::default(),
+            repeat_bans: super::RepeatBansConfig::default(),
             page_language: crate::i18n::AUTO.to_owned(),
             ja4_tool_fingerprints: Vec::new(),
             allow_private_outbound: false,

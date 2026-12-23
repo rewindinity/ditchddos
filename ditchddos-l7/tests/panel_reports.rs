@@ -90,6 +90,7 @@ fn report() -> AttackReport {
             threshold: 200,
             trigger: Trigger::Requests,
             stopped_pct: 0,
+            strained: false,
             current: Rates::default(),
             peak: Rates {
                 rps: 900,

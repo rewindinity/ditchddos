@@ -97,6 +97,7 @@ const LAYERS = {
   "path rules": t("path rules"),
   challenges: t("challenges"),
   "Under Attack": t("Under Attack"),
+  "adaptive protection": t("adaptive protection"),
   "protocol checks": t("protocol checks"),
   "WAF rules": t("WAF rules"),
   "none: requests reached the backend": t("none: requests reached the backend"),

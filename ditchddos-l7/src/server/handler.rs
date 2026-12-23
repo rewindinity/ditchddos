@@ -542,6 +542,9 @@ impl DefaultL7Handler {
             }
         };
 
+        if let Some(admission) = enforcement.admission {
+            req.extensions_mut().insert(admission);
+        }
         let foreign = crate::waf::chosen_by_another_page(req.headers());
         let proxied = ctx
             .domain()
@@ -575,7 +578,21 @@ impl DefaultL7Handler {
         {
             self.waf.note_not_found(&ctx);
         }
-        (response, enforcement.decision, source)
+        if response.status().is_client_error() && source == Source::Content && !foreign {
+            crate::adaptive::note_refused(&ctx);
+        }
+        let held_back = response
+            .extensions()
+            .get::<crate::adaptive::HeldBack>()
+            .map(|_| {
+                WafDecision::new(
+                    crate::adaptive::BACKEND_RULE_ID,
+                    WafVerdict::Drop {
+                        status: response.status(),
+                    },
+                )
+            });
+        (response, held_back.or(enforcement.decision), source)
     }
 }
 

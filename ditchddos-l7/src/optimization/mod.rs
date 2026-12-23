@@ -326,8 +326,14 @@ pub(crate) async fn execute_optimized_request(
         "MISS"
     };
 
+    // A refusal made for one client says nothing about the resource, whatever a `5xx` TTL says.
+    let held_back = resp
+        .extensions()
+        .get::<crate::adaptive::HeldBack>()
+        .is_some();
     if method == Method::GET
         && !req_has_auth
+        && !held_back
         && let Some(policy) = evaluate_rule_policy(
             &client_req_headers,
             &rule_path,

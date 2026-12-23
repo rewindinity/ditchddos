@@ -19,6 +19,7 @@ sections in [system.md](system.md).
 | `PUT /api/settings/telemetry` | `settings: write`; a new `postgres_url` also needs `system: write` |
 | `PUT /api/settings/ja4` | `settings: write` |
 | `PUT /api/settings/scan` | `settings: write` |
+| `PUT /api/settings/adaptive` | `settings: write` |
 | `PUT /api/settings/pages` | `settings: write` |
 | `PUT /api/settings/listeners` | `settings: write` |
 | `PUT /api/settings/acme` | `settings: write` |
@@ -37,6 +38,8 @@ sections in [system.md](system.md).
   "ja4_tool_fingerprints": ["t13d1516h2_8daaf6152771_e5627efa2ab1"],
   "threats": { "report_enabled": false, "report_threshold": 5, "report_cooldown_secs": 86400, "abuseipdb_key_set": false, "sniffcat_key_set": false },
   "scan_protection": { "enabled": true, "threshold": 50, "window_secs": 60, "ban_secs": 3600 },
+  "adaptive": { "mode": "observe", "protect_backend": true, "client_backend_secs": 30, "behaviour_score": 100 },
+  "repeat_bans": { "enabled": false, "factor": 4, "memory_secs": 86400, "max_ban_secs": 604800 },
   "pages": { "language": "en" }
 }
 ```
@@ -82,6 +85,33 @@ override each field in `waf.scan_protection` ([WAF.md](../domain/WAF.md#scan-pro
 | `ban_secs` | `3600` | |
 
 Reply: the new object. Errors: `422` a zero value while enabled.
+
+## `PUT /api/settings/adaptive`
+
+Limits that follow what requests cost and how a client behaves
+([waf.md](../../waf.md#adaptive-protection)). Domains can override each field of `adaptive` in
+`waf.adaptive` ([WAF.md](../domain/WAF.md#adaptive-protection)). Both objects are required; a field
+left out of one takes its default.
+
+```json
+{
+  "adaptive": { "mode": "enforce", "protect_backend": true, "client_backend_secs": 30, "behaviour_score": 100 },
+  "repeat_bans": { "enabled": true, "factor": 4, "memory_secs": 86400, "max_ban_secs": 604800 }
+}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `adaptive.mode` | `observe` | `off`, `observe` (only counts) or `enforce` |
+| `adaptive.protect_backend` | `true` | Fewer requests at once for a strained backend |
+| `adaptive.client_backend_secs` | `30` | Backend seconds a client may use per minute, up to `3600`; `0` is off |
+| `adaptive.behaviour_score` | `100` | Points within a minute that get a client challenged, up to `1000`; `0` is off |
+| `repeat_bans.enabled` | `false` | Each further ban of a client lasts longer |
+| `repeat_bans.factor` | `4` | How many times longer, `2` to `100` |
+| `repeat_bans.memory_secs` | `86400` | How long after a ban the next one counts as a repeat, up to 30 days |
+| `repeat_bans.max_ban_secs` | `604800` | Longest ban this leads to, up to 30 days |
+
+Reply: the new object. Errors: `422` a value out of range.
 
 ## `PUT /api/settings/pages`
 

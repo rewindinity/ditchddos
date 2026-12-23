@@ -48,7 +48,14 @@ const fn parts(scope: SyncScope) -> ScopeParts {
             files: &[],
         },
         SyncScope::Waf => ScopeParts {
-            global: &["scan_protection", "ja4_tool_fingerprints", "agents", "ipv6"],
+            global: &[
+                "scan_protection",
+                "adaptive",
+                "repeat_bans",
+                "ja4_tool_fingerprints",
+                "agents",
+                "ipv6",
+            ],
             domain: &["waf"],
             files: &[FileKind::Agents],
         },

@@ -158,8 +158,9 @@ PUT     /api/settings/ja4 -> update_ja4 (settings.rs L599)
 GET     /api/settings/node -> node_settings (settings.rs L603)
 POST    /api/settings/cluster/rotate-key -> rotate_api_key (settings.rs L607)
 PUT     /api/settings/scan -> update_scan_protection (settings.rs L610)
-PUT     /api/settings/pages -> update_pages (settings.rs L616)
-PUT     /api/settings/threats -> update_threat_settings (settings.rs L620)
+PUT     /api/settings/adaptive -> update_adaptive (settings.rs L616)
+PUT     /api/settings/pages -> update_pages (settings.rs L620)
+PUT     /api/settings/threats -> update_threat_settings (settings.rs L624)
 GET     /api/metrics/guide -> metrics_guide (stats.rs L723)
 GET     /api/overview -> overview (stats.rs L724)
 GET     /api/logs -> logs (stats.rs L725)
@@ -169,9 +170,9 @@ GET     /api/streams -> streams_view (streams.rs L26)
 PUT     /api/streams -> update_streams (streams.rs L27)
 GET     /api/templates/{name} -> read_template (templates.rs L20)
 PUT     /api/templates/{name} -> write_template (templates.rs L21)
-GET     /api/threats -> threats (threats.rs L287)
-POST    /api/threats/promote -> promote_threats (threats.rs L288)
-POST    /api/threats/forget -> forget_threats (threats.rs L292)
+GET     /api/threats -> threats (threats.rs L312)
+POST    /api/threats/promote -> promote_threats (threats.rs L313)
+POST    /api/threats/forget -> forget_threats (threats.rs L317)
 GET     /api/under-attack -> under_attack_view (under_attack.rs L184)
 POST    /api/under-attack -> switch_under_attack (under_attack.rs L185)
 PUT     /api/under-attack/settings -> save_under_attack_settings (under_attack.rs L189)
@@ -264,6 +265,12 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct AccessConfig (L20): {mode: AccessMode, public_paths: Vec<String>, user_header: String, oidc: OidcConfig, client_certificate: ClientCertificateConfig}
 - struct OidcConfig (L46): {issuer: String, client_id: String, client_secret: Option<String>, scopes: String, allowed_emails: Vec<String>, allowed_groups: Vec<String>, groups_claim: String, allow_any_account: bool, session_secs: u64}
 - struct ClientCertificateConfig (L101): {ca_pem: String, allowed: Vec<String>}
+
+### ditchddos-l7/src/config/adaptive.rs
+- enum AdaptiveMode [rename_all=snake_case] (L8): Off | Observe | Enforce
+- struct AdaptiveConfig (settings_with_override!, L21): {mode: AdaptiveMode, protect_backend: bool, client_backend_secs: u64, behaviour_score: u64}
+- struct AdaptiveOverride (settings_with_override!, L24): {mode: Option<AdaptiveMode>, protect_backend: Option<bool>, client_backend_secs: Option<u64>, behaviour_score: Option<u64>}
+- struct RepeatBansConfig (L59): {enabled: bool, factor: u64, memory_secs: u64, max_ban_secs: u64}
 
 ### ditchddos-l7/src/config/agents.rs
 - struct AgentsConfig (L7): {sources: Vec<AgentSourceConfig>}
@@ -415,29 +422,29 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct QuicLimits (L225): {max_concurrent_bidi_streams: u32, max_concurrent_uni_streams: u32, idle_timeout_secs: u64, retry_above_handshakes: usize}
 
 ### ditchddos-l7/src/config/model/mod.rs
-- struct DitchConfig (L65): {setup_completed: bool, role: Option<RoleConfig>, database_config_url: Option<String>, config_poll_secs: u64, node_id: String, server_secret_key: String, listeners: ListenerConfig, ipv6: Ipv6Config, reports: ReportsConfig, global_cache_max_bytes: u64, cache: super::NodeCacheConfig, telemetry: TelemetryConfig, cluster: ClusterConfig, panel: PanelConfig, metrics: MetricsConfig, logging: LoggingConfig, xdp: XdpConfig, acme: AcmeConfig, notifications: super::NotificationsConfig, event_export: super::EventExportConfig, crs_feed: super::CrsFeedConfig, feeds: super::FeedsConfig, agents: super::AgentsConfig, under_attack: super::UnderAttackConfig, threats: super::ThreatsConfig, scan_protection: ScanProtectionConfig, page_language: String, ja4_tool_fingerprints: Vec<String>, allow_private_outbound: bool, streams: Vec<super::StreamConfig>, domains: Vec<DomainConfig>}
+- struct DitchConfig (L65): {setup_completed: bool, role: Option<RoleConfig>, database_config_url: Option<String>, config_poll_secs: u64, node_id: String, server_secret_key: String, listeners: ListenerConfig, ipv6: Ipv6Config, reports: ReportsConfig, global_cache_max_bytes: u64, cache: super::NodeCacheConfig, telemetry: TelemetryConfig, cluster: ClusterConfig, panel: PanelConfig, metrics: MetricsConfig, logging: LoggingConfig, xdp: XdpConfig, acme: AcmeConfig, notifications: super::NotificationsConfig, event_export: super::EventExportConfig, crs_feed: super::CrsFeedConfig, feeds: super::FeedsConfig, agents: super::AgentsConfig, under_attack: super::UnderAttackConfig, threats: super::ThreatsConfig, scan_protection: ScanProtectionConfig, adaptive: super::AdaptiveConfig, repeat_bans: super::RepeatBansConfig, page_language: String, ja4_tool_fingerprints: Vec<String>, allow_private_outbound: bool, streams: Vec<super::StreamConfig>, domains: Vec<DomainConfig>}
 
 ### ditchddos-l7/src/config/model/waf.rs
 - enum WafAction [rename_all=kebab-case] (L4): Pass | Drop | FullDrop | Challenge
 - struct RuleAction (L30): {action: WafAction, ban_secs: Option<u64>, challenge: Option<ChallengeType>}
-- struct DomainWafConfig (L113): {mode: crate::config::WafMode, expression_rules: Vec<crate::config::ExpressionRule>, ip_whitelist: Vec<String>, ip_blacklist: Vec<String>, malicious_ipset_action: RuleAction, malicious_rules: HashMap<String, RuleAction>, full_drop_ban_secs: u64, geoip_rules: HashMap<String, RuleAction>, geoip_default_action: RuleAction, asn_rules: HashMap<String, RuleAction>, anti_bot: AntiBotConfig, path_filter: PathFilterConfig, rate_limit: RateLimitConfig, scan_protection: ScanProtectionOverride, under_attack: crate::config::UnderAttackOverride, active_under_attack: Option<ActiveUnderAttack>, paused: bool, auto_signatures: AutoSignatureConfig, api: crate::config::ApiConfig, crs: crate::config::CrsConfig, decoys: DecoyConfig, login: crate::config::LoginConfig}
-- struct DecoyConfig (L164): {bait_files: bool, ai_labyrinth: bool, tarpit_secs: u32}
-- enum SignatureMode [rename_all=snake_case] (L191): Off | Suggest | Enforce
-- enum SignatureAction [rename_all=snake_case] (L201): Challenge | Drop
-- struct AutoSignatureConfig (L209): {mode: SignatureMode, action: SignatureAction}
-- struct AntiBotConfig (L297): {crawlers_action: RuleAction, scanners_action: RuleAction, seo_action: RuleAction, ai_scrapers_action: RuleAction, cli_tools_action: RuleAction, ja4_mismatch_action: RuleAction, ja4_tool_fingerprints: Vec<String>, custom_user_agents: Vec<CustomUserAgentRule>, unverified_crawler_action: RuleAction, agent_rules: std::collections::BTreeMap<String, RuleAction>}
-- struct CustomUserAgentRule (L342): {id: String, pattern: String, match_type: UserAgentMatch, action: RuleAction}
-- enum UserAgentMatch [rename_all=snake_case] (L351): Contains | Exact | Regex
-- enum PathMatchType [rename_all=snake_case] (L379): Exact | Prefix | Regex
-- struct CustomPathRule (L387): {id: String, match_type: PathMatchType, pattern: String, allowed_sources: Vec<String>, action: RuleAction}
-- struct PathFilterConfig (L397): {builtin_security_filters: bool, builtin_action: RuleAction, custom_rules: Vec<CustomPathRule>, lfi: LfiConfig, sqli: InjectionConfig, xss: InjectionConfig}
-- struct InjectionConfig (L410): {enabled: bool, action: RuleAction, inspect_path: bool, inspect_query: bool, inspect_cookies: bool, inspect_form_body_bytes: u64}
-- struct LfiConfig (L451): {enabled: bool, action: RuleAction, inspect_query: bool, inspect_form_body_bytes: u64, inspect_cookies: bool, extra_targets: Vec<String>}
-- struct ScanProtectionConfig (settings_with_override!, L480): {enabled: bool, threshold: u64, window_secs: u64, ban_secs: u64}
-- struct ScanProtectionOverride (settings_with_override!, L483): {enabled: Option<bool>, threshold: Option<u64>, window_secs: Option<u64>, ban_secs: Option<u64>}
-- struct RateLimitConfig (L503): {enabled: bool, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64, path_rules: Vec<PathRateLimitRule>}
-- struct PathRateLimitRule (L515): {id: String, match_type: PathMatchType, pattern: String, key: RateLimitKey, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64}
-- enum RateLimitKey (L534): ClientIp | Network | Asn | Ja4 | Http2Fingerprint | Cookie | Header
+- struct DomainWafConfig (L113): {mode: crate::config::WafMode, expression_rules: Vec<crate::config::ExpressionRule>, ip_whitelist: Vec<String>, ip_blacklist: Vec<String>, malicious_ipset_action: RuleAction, malicious_rules: HashMap<String, RuleAction>, full_drop_ban_secs: u64, geoip_rules: HashMap<String, RuleAction>, geoip_default_action: RuleAction, asn_rules: HashMap<String, RuleAction>, anti_bot: AntiBotConfig, path_filter: PathFilterConfig, rate_limit: RateLimitConfig, scan_protection: ScanProtectionOverride, adaptive: crate::config::AdaptiveOverride, under_attack: crate::config::UnderAttackOverride, active_under_attack: Option<ActiveUnderAttack>, paused: bool, auto_signatures: AutoSignatureConfig, api: crate::config::ApiConfig, crs: crate::config::CrsConfig, decoys: DecoyConfig, login: crate::config::LoginConfig}
+- struct DecoyConfig (L166): {bait_files: bool, ai_labyrinth: bool, tarpit_secs: u32}
+- enum SignatureMode [rename_all=snake_case] (L193): Off | Suggest | Enforce
+- enum SignatureAction [rename_all=snake_case] (L203): Challenge | Drop
+- struct AutoSignatureConfig (L211): {mode: SignatureMode, action: SignatureAction}
+- struct AntiBotConfig (L300): {crawlers_action: RuleAction, scanners_action: RuleAction, seo_action: RuleAction, ai_scrapers_action: RuleAction, cli_tools_action: RuleAction, ja4_mismatch_action: RuleAction, ja4_tool_fingerprints: Vec<String>, custom_user_agents: Vec<CustomUserAgentRule>, unverified_crawler_action: RuleAction, agent_rules: std::collections::BTreeMap<String, RuleAction>}
+- struct CustomUserAgentRule (L345): {id: String, pattern: String, match_type: UserAgentMatch, action: RuleAction}
+- enum UserAgentMatch [rename_all=snake_case] (L354): Contains | Exact | Regex
+- enum PathMatchType [rename_all=snake_case] (L382): Exact | Prefix | Regex
+- struct CustomPathRule (L390): {id: String, match_type: PathMatchType, pattern: String, allowed_sources: Vec<String>, action: RuleAction}
+- struct PathFilterConfig (L400): {builtin_security_filters: bool, builtin_action: RuleAction, custom_rules: Vec<CustomPathRule>, lfi: LfiConfig, sqli: InjectionConfig, xss: InjectionConfig}
+- struct InjectionConfig (L413): {enabled: bool, action: RuleAction, inspect_path: bool, inspect_query: bool, inspect_cookies: bool, inspect_form_body_bytes: u64}
+- struct LfiConfig (L454): {enabled: bool, action: RuleAction, inspect_query: bool, inspect_form_body_bytes: u64, inspect_cookies: bool, extra_targets: Vec<String>}
+- struct ScanProtectionConfig (settings_with_override!, L483): {enabled: bool, threshold: u64, window_secs: u64, ban_secs: u64}
+- struct ScanProtectionOverride (settings_with_override!, L486): {enabled: Option<bool>, threshold: Option<u64>, window_secs: Option<u64>, ban_secs: Option<u64>}
+- struct RateLimitConfig (L506): {enabled: bool, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64, path_rules: Vec<PathRateLimitRule>}
+- struct PathRateLimitRule (L518): {id: String, match_type: PathMatchType, pattern: String, key: RateLimitKey, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64}
+- enum RateLimitKey (L537): ClientIp | Network | Asn | Ja4 | Http2Fingerprint | Cookie | Header
 
 ### ditchddos-l7/src/config/model/xdp.rs
 - struct XdpConfig (L4): {bpf_pin_dir: PathBuf, preset_ditchddos: bool, preset_ratelimit: bool, preset_geoblock: bool, preset_malicious: bool, preset_anti_amp: bool, preset_tls_anomaly: bool, preset_quic_anomaly: bool, preset_synflood: bool, preset_icmp: bool, preset_fragment: bool, preset_l4_anomaly: bool, preset_byte_rate: bool, xdp_geoblock_sets: Vec<String>, xdp_geoblock_pass_sets: Vec<String>, xdp_malicious_sets: Vec<String>, xdp_malicious_pass_sets: Vec<String>, preset_asn: bool, xdp_asn_sets: Vec<String>, xdp_asn_pass_sets: Vec<String>, trusted_networks: Vec<String>, persist_bans_longer_than_secs: u64, limits: Option<crate::config::XdpLimitsConfig>, node_limits: Option<crate::config::XdpLimitsOverride>, synproxy: crate::config::SynProxyConfig, quic: crate::config::XdpQuicConfig, under_attack: crate::config::XdpUnderAttackConfig, firewall: Option<crate::config::FirewallConfig>, protocols: Option<crate::config::ProtocolsConfig>, observe: Vec<String>, targets: Option<Vec<crate::config::TargetProfile>>, tcp_state: Option<crate::config::TcpStateConfig>, services: Option<crate::config::ServicesConfig>, signatures: Option<crate::config::L3SignatureConfig>, internal_interfaces: Vec<String>}

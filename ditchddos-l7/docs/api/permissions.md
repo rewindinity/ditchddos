@@ -220,6 +220,7 @@ own domains ([authentication.md](authentication.md#domains)).
 | PUT | `/api/settings/telemetry` | write; a new `postgres_url` also needs `system: write` |
 | PUT | `/api/settings/ja4` | write |
 | PUT | `/api/settings/scan` | write |
+| PUT | `/api/settings/adaptive` | write |
 | PUT | `/api/settings/pages` | write |
 | PUT | `/api/settings/listeners` | write |
 | PUT | `/api/settings/acme` | write |

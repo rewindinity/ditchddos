@@ -33,6 +33,7 @@ const DOMAIN_TASKS = [
   ["Turn on Under Attack mode", t("Turn on Under Attack mode"), "ddos flood emergency", "bx-error", "overview"],
   ["Block bots and AI crawlers", t("Block bots and AI crawlers"), "gptbot scraper curl user-agent seo", "bx-bot", "waf/bots"],
   ["Limit requests per visitor", t("Limit requests per visitor"), "rate limit throttle brute force login", "bx-tachometer", "waf/rate"],
+  ["Protect the backend from overload", t("Protect the backend from overload"), "adaptive slow expensive cache busting layer 7 ddos", "bx-pulse", "waf/rate"],
   ["Stop SQL injection and XSS", t("Stop SQL injection and XSS"), "waf owasp crs lfi exploit", "bx-bug", "waf/attacks"],
   ["Change the backend address", t("Change the backend address"), "origin upstream server port proxy", "bx-server", "endpoint/origin"],
   ["Redirect a path or domain", t("Redirect a path or domain"), "301 302 www", "bx-redo", "endpoint/routing"],

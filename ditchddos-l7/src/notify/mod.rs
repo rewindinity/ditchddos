@@ -439,6 +439,7 @@ impl AttackDetector {
                 };
                 let config = engine.snapshot();
                 let now = unix_now();
+                crate::adaptive::tick(&config);
                 detector.tick(&config, now, xdp.as_ref().map(|c| &c[..]));
                 let mut l3_open = false;
                 let open: Vec<OpenIncident> = detector

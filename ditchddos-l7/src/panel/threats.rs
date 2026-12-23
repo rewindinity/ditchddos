@@ -57,6 +57,13 @@ pub(super) struct ThreatSettingsView {
     sniffcat_key_set: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AdaptiveSettings {
+    adaptive: crate::config::AdaptiveConfig,
+    repeat_bans: crate::config::RepeatBansConfig,
+}
+
 pub(super) fn settings_view(config: &ThreatsConfig) -> ThreatSettingsView {
     ThreatSettingsView {
         report_enabled: config.report_enabled,
@@ -95,6 +102,24 @@ impl Panel {
             .map_err(Refusal::unprocessable)?;
         self.edit_config(move |config| {
             config.scan_protection = update;
+            Ok(())
+        })
+        .await?;
+        Ok(update)
+    }
+
+    pub(super) async fn update_adaptive(
+        &self,
+        update: AdaptiveSettings,
+    ) -> Result<AdaptiveSettings, Refusal> {
+        update
+            .adaptive
+            .validate("adaptive")
+            .and_then(|()| update.repeat_bans.validate("repeat_bans"))
+            .map_err(Refusal::unprocessable)?;
+        self.edit_config(move |config| {
+            config.adaptive = update.adaptive;
+            config.repeat_bans = update.repeat_bans;
             Ok(())
         })
         .await?;

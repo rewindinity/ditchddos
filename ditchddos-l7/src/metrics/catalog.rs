@@ -74,6 +74,13 @@ families! {
         L7,
         "Failed backend attempts by kind, including those a failover recovered from."
     );
+    BACKEND_REQUEST_LIMIT = (
+        "ditchddos_backend_request_limit",
+        "gauge",
+        ["domain"],
+        L7,
+        "Requests an overloaded backend gets at once, or would get in observe mode; 0 while it is not limited."
+    );
     HEADER_RULES_SKIPPED_TOTAL = (
         "ditchddos_header_rules_skipped_total",
         "counter",

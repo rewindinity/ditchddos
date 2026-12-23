@@ -27,6 +27,7 @@ import { domainEditor } from "./common.js";
 import { securityLevel } from "./level.js";
 import { expressionSection, modeSwitch, useAgentCategories } from "./expressions.js";
 import { loginSection } from "./login.js";
+import { domainAdaptive } from "../adaptive.js";
 import { t } from "../../i18n.js";
 
 // Filled by render from /api/agents: categories without an action field of their own.
@@ -708,7 +709,7 @@ function botsTab(waf, sets, touch, shared) {
 
 export async function render(root, { domain: name, params }) {
   let sets = [];
-  let shared = { ja4_tool_fingerprints: [], scan_protection: { enabled: true, threshold: 50, window_secs: 60, ban_secs: 3600 } };
+  let shared = { ja4_tool_fingerprints: [], scan_protection: { enabled: true, threshold: 50, window_secs: 60, ban_secs: 3600 }, adaptive: { mode: "observe", protect_backend: true, client_backend_secs: 30, behaviour_score: 100 } };
   try {
     let agents;
     [sets, shared, agents] = await Promise.all([api.ipSets(), api.settings(), api.agents().catch(() => null)]);
@@ -770,7 +771,7 @@ export async function render(root, { domain: name, params }) {
         hint: t("How many requests one client may send before it is challenged or banned."),
         build: (view, touch, context) => {
           const [title, limits, more] = rateGroup(view.domain.waf, touch, shared.scan_protection);
-          return [title, limits, loginSection(view, touch, context.redraw), more];
+          return [title, limits, domainAdaptive(view, touch, context.redraw, shared.adaptive), loginSection(view, touch, context.redraw), more];
         },
       },
     ],

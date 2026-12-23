@@ -1,4 +1,5 @@
 mod protect;
+pub mod repeat;
 pub mod snapshot;
 
 pub(crate) use protect::url_host_ip;
