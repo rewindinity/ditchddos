@@ -7,6 +7,7 @@ import {
   button,
   empty,
   failure,
+  fold,
   header,
   notice,
   panel,
@@ -72,14 +73,8 @@ function storeStatus(telemetry) {
 }
 
 function xdpStatus(xdp) {
-  if (xdp.enforced) return statusDot("good", t("Dropping packets"));
   if (xdp.active && xdp.stale_maps) return statusDot("warn", t("The filter was reloaded; restart ditchddos so L7 uses its new maps"));
-  if (xdp.active && xdp.interfaces?.length && xdp.uncovered?.length) {
-    return statusDot("warn", t("Dropping packets on {attached}; {uncovered} is not covered, so L7 also checks bans", {
-      attached: xdp.interfaces.join(", "),
-      uncovered: (xdp.uncovered ?? []).join(", "),
-    }));
-  }
+  if (xdp.enforced) return statusDot("good", xdp.interfaces?.length ? t("Dropping packets on {attached}", { attached: xdp.interfaces.join(", ") }) : t("Dropping packets"));
   if (xdp.active) return statusDot("warn", t("No interface attached, bans enforced at L7 only"));
   return statusDot("idle", t("Not attached"));
 }
@@ -133,7 +128,7 @@ function emergencyBand(onChanged) {
     node.classList.toggle("engaged", active.length > 0);
 
     const title = active.length === 0
-      ? t("Normal protection")
+      ? t("Under Attack mode is off")
       : globalOn
         ? t("Under Attack on every domain")
         : active.length === 1
@@ -141,7 +136,7 @@ function emergencyBand(onChanged) {
           : tn(active.length, "Under Attack on {n} domain", "Under Attack on {n} domains");
     const automatic = view.settings?.auto ? t("Turns on automatically when the detector opens an incident.") : t("Automatic activation is off.");
     const text = active.length === 0
-      ? t("Challenges only what your rules challenge. {automatic}", { automatic })
+      ? t("Turn it on when a site is slow or flooded: every new visitor then has to pass a short check. {automatic}", { automatic })
       : t("Every visitor without a clearance is challenged, and rate limits are tighter until it turns off.");
 
     const lever = el("input", {
@@ -281,10 +276,10 @@ function domainMatrix() {
                   ? el("div.ua-cell", domainSwitch(row.ua, (next) => {
                       state.ua = next;
                       drawTable();
-                    }), switchPicker(row.name, (next) => {
+                    }), el("div.expert-only", switchPicker(row.name, (next) => {
                       state.ua = next;
                       drawTable();
-                    }))
+                    })))
                   : el("span.hint", t("Unknown")),
               },
             ],
@@ -314,6 +309,103 @@ function postQuantum(data) {
   return metric(t("Post-quantum TLS"), percent(handshakes.post_quantum, handshakes.total), t("of TLS handshakes on this node since it started"));
 }
 
+// What an administrator should look at, worst first: [kind, title, what it means, address, button,
+// address of its own setting].
+function problems({ overview, domains, tls, upstreams }) {
+  const found = [];
+  const add = (kind, title, body, href, action = t("Open"), setting = null) => found.push([kind, title, body, href, action, setting]);
+  const { xdp, telemetry, blocked_share: share } = overview;
+
+  if (telemetry.store.state === "unreachable") {
+    add("bad", t("The statistics database is unreachable"), telemetry.store.error ?? "", "#/settings/statistics");
+  }
+  for (const node of overview.nodes) {
+    if (node.error) add("bad", t("{node} is not syncing", { node: node.node_id ?? node.url }), node.error, "#/clusters");
+  }
+  for (const { domain } of domains) {
+    const name = domain.domain;
+    if (domain.mode.type === "proxy") {
+      const backends = upstreams
+        .flatMap((node) => node.domains ?? [])
+        .filter((entry) => entry.domain === name)
+        .flatMap((entry) => entry.backends ?? []);
+      const down = backends.filter((state) => !state.up || state.probe_healthy === false || state.cooling_down_secs).length;
+      if (down > 0) {
+        add(
+          down === backends.length ? "bad" : "warn",
+          t("The server behind {name} does not answer", { name }),
+          t("Visitors see an error page. Check that it runs and that its address is right."),
+          domainHref(name, "endpoint"),
+          t("Check address"),
+        );
+      }
+    }
+    const row = tls?.get(name);
+    if (row && domain.tls.mode !== "none") {
+      const days = row.held ? Math.floor((row.held.expires_at - Date.now() / 1000) / DAY) : null;
+      if (days === null) add("warn", t("{name} has no certificate yet", { name }), t("Point its DNS at this server, or upload a certificate."), domainHref(name, "ssl"));
+      else if (days < 0) add("bad", t("The certificate of {name} has expired", { name }), t("Browsers warn every visitor until it is renewed."), domainHref(name, "ssl"));
+      else if (days < 14) add("warn", tn(days, "The certificate of {name} expires in {n} day", "The certificate of {name} expires in {n} days", { name }), "", domainHref(name, "ssl"));
+    }
+    if (domain.waf?.paused) {
+      add("warn", t("Protection of {name} is paused", { name }), t("Requests reach the backend without rules or challenges."), domainHref(name, "settings"), t("Resume"));
+    }
+  }
+  if (xdp.active && xdp.stale_maps) add("warn", t("Restart ditchddos"), t("The filter was reloaded; restart ditchddos so L7 uses its new maps"), "#/xdp/status");
+  else if (xdp.active && !xdp.enforced) add("warn", t("The network firewall is not attached"), t("It runs on no network interface, so floods of packets reach the server."), "#/xdp/status");
+  if (share?.exceeded) {
+    add(
+      "warn",
+      t("{percent}% of requests were blocked {range}", { percent: share.percent, range: inRange(share.hours) }),
+      t("{blocked} of {total} requests. This is either an attack or a rule that is too strict.", { blocked: compact(share.blocked), total: compact(share.total) }),
+      "#/analytics",
+      t("See why"),
+      "#/notifications/blocked",
+    );
+  }
+  return found.sort((a, b) => (a[0] === b[0] ? 0 : a[0] === "bad" ? -1 : 1));
+}
+
+// One answer to "is everything all right?", with what to do when it is not.
+function healthCard() {
+  const node = el("section.health", { "aria-live": "polite" }, skeleton(2));
+  let shown = "";
+  return {
+    node,
+    update(data) {
+      const found = problems(data);
+      const worst = found.some(([kind]) => kind === "bad") ? "bad" : found.length > 0 ? "warn" : "good";
+      const line = tn(data.domains.length, "{n} domain", "{n} domains");
+      // The page refreshes on a timer; an unchanged card keeps the focus of its links.
+      const key = JSON.stringify([found, line]);
+      if (key === shown) return;
+      shown = key;
+      node.dataset.kind = worst;
+      node.replaceChildren(
+        el(
+          "div.health-head",
+          icon({ good: "bxs-check-circle", warn: "bxs-error", bad: "bxs-error-circle" }[worst]),
+          el(
+            "div",
+            el("h2", found.length === 0 ? t("Everything is working") : tn(found.length, "{n} thing needs your attention", "{n} things need your attention")),
+            el("p.hint", line),
+          ),
+        ),
+        ...(found.length === 0 ? [] : [el(
+          "ul.health-list",
+          found.map(([kind, title, body, href, action, setting]) => el(
+            "li",
+            { "data-kind": kind },
+            icon(kind === "bad" ? "bx-error-circle" : "bx-error"),
+            el("div", el("strong", title), body && el("span.hint", body), setting && el("a.hint", { href: setting }, t("Change or turn off this notice"))),
+            el("a.button.button-small", { href }, action),
+          )),
+        )]),
+      );
+    },
+  };
+}
+
 const CHECKLIST_HIDDEN = "ditch-checklist-hidden";
 
 // The steps that take a new installation to full protection, each ticked from live state. Steps
@@ -321,11 +413,15 @@ const CHECKLIST_HIDDEN = "ditch-checklist-hidden";
 function gettingStarted() {
   const node = el("section.panel.checklist");
   let notificationChannels = null;
+  let account = null;
+  let backups = null;
   api.notifications()
     .then((view) => {
       notificationChannels = Object.values(view).filter(Array.isArray).reduce((sum, list) => sum + list.length, 0);
     })
     .catch(() => {});
+  api.account().then((view) => { account = view; }).catch(() => {});
+  api.restorePoints().then((view) => { backups = view; }).catch(() => {});
 
   function update({ domains, tls, overview }) {
     if (localStorage.getItem(CHECKLIST_HIDDEN) === "1") {
@@ -334,22 +430,27 @@ function gettingStarted() {
     }
     const names = domains.map(({ domain }) => domain.domain);
     const steps = [
-      [names.length > 0, t("Add a domain"), t("Point it at your backend. It starts with the Medium security level."), "#/domains"],
+      [names.length > 0, t("Add a domain"), t("Point it at your backend. It starts with the Medium security level."), "#/domains/new"],
       tls && names.length > 0
         ? [names.every((name) => tls.get(name)?.held), t("Get certificates"), t("Point each domain's DNS at this node; Let's Encrypt then issues its certificate on its own."), "#/certificates"]
         : null,
+      typeof account?.totp_enabled === "boolean"
+        ? [account.totp_enabled || (account.passkeys ?? []).length > 0, t("Protect your sign-in"), t("Add a second factor, so a stolen password is not enough."), "#/account"]
+        : null,
+      backups ? [backups.schedule.every_hours > 0 || backups.points.length > 0, t("Turn on automatic backups"), t("A restore point every day lets you undo any change."), "#/backup"] : null,
       [Boolean(overview.telemetry.database_configured && overview.telemetry.mode !== "off"), t("Turn on statistics"), t("Connect PostgreSQL to see traffic, attacks and request logs."), "#/settings/statistics"],
       [Boolean(overview.xdp.enforced), t("Attach the network firewall"), t("Attach XDP on each node, so floods are dropped before they reach the WAF."), "#/xdp/status"],
       notificationChannels === null
         ? null
         : [notificationChannels > 0, t("Get notified of attacks"), t("Discord, ntfy or email when an attack starts and ends."), "#/notifications"],
     ].filter(Boolean);
-    const done = steps.filter(([finished]) => finished).length;
-    node.hidden = done === steps.length;
+    const done = steps.filter(([finished]) => finished);
+    const left = steps.filter(([finished]) => !finished);
+    node.hidden = left.length === 0;
     node.replaceChildren(
       el(
         "div.checklist-head",
-        el("div", el("h2", t("Getting started")), el("p.hint", t("{done} of {total} done", { done, total: steps.length }))),
+        el("div", el("h2", t("Getting started")), el("p.hint", t("{done} of {total} done", { done: done.length, total: steps.length }))),
         button(t("Hide"), () => {
           localStorage.setItem(CHECKLIST_HIDDEN, "1");
           node.hidden = true;
@@ -357,14 +458,14 @@ function gettingStarted() {
       ),
       el(
         "ol.checklist-steps",
-        steps.map(([finished, title, hint, href]) =>
-          el(
-            `li${finished ? ".done" : ""}`,
-            icon(finished ? "bxs-check-circle" : "bx-circle"),
-            el("div", el("strong", title), el("span.hint", hint)),
-            finished ? null : el("a.button", { href }, t("Set up")),
-          )),
+        left.map(([, title, hint, href]) => el(
+          "li",
+          icon("bx-circle"),
+          el("div", el("strong", title), el("span.hint", hint)),
+          el("a.button", { href }, t("Set up")),
+        )),
       ),
+      done.length > 0 && el("ul.checklist-done", done.map(([, title]) => el("li", icon("bx-check"), title))) || "",
     );
   }
 
@@ -380,6 +481,7 @@ export function render(root) {
   const statsNote = el("div");
   const l7Metrics = el("div.metrics");
   const l3Metrics = el("div.metrics");
+  const moreMetrics = el("div.metrics");
   const lead = el("p.flow-lead");
   const flow = el("div.flow");
   const flowFoot = el("p.flow-foot");
@@ -393,6 +495,7 @@ export function render(root) {
   const matrix = domainMatrix();
   const band = emergencyBand((view) => matrix.update({ ua: view }));
   const checklist = gettingStarted();
+  const health = healthCard();
 
   root.append(
     header(
@@ -403,24 +506,29 @@ export function render(root) {
         refresh();
       }, t("Time range")),
     ),
+    health.node,
     band.node,
     checklist.node,
     statsNote,
-    el("div.metric-layer", el("span.layer-tag", "L7"), el("h2", t("HTTP and HTTPS"))),
     l7Metrics,
-    el("div.metric-layer", el("span.layer-tag", "L3/L4"), el("h2", t("Network firewall"))),
-    l3Metrics,
-    panel(t("Domains"), t("Click a domain to manage it. The switch turns Under Attack mode on for that domain alone."), matrix.node),
     el("section.panel.hero", lead, flow, flowFoot),
     el(
       "div.charts",
       el("section", el("h2", t("Requests per second")), l7Legend, l7, l7Table),
       el("section", el("h2", t("Packets dropped per second at L3")), l3, l3Table),
     ),
-    el(
-      "div.overview-status",
-      el("section", el("h2", t("Services")), services),
-      el("section", el("h2", t("Nodes")), nodes),
+    panel(t("Domains"), t("Click a domain to manage it. The switch turns Under Attack mode on for that domain alone."), matrix.node),
+    fold(
+      t("Technical details"),
+      t("Bandwidth, packet counters, services and nodes."),
+      moreMetrics,
+      el("div.metric-layer", el("span.layer-tag", "L3/L4"), el("h2", t("Network firewall"))),
+      l3Metrics,
+      el(
+        "div.overview-status",
+        el("section", el("h2", t("Services")), services),
+        el("section", el("h2", t("Nodes")), nodes),
+      ),
     ),
   );
 
@@ -429,10 +537,12 @@ export function render(root) {
     const blocked = summary ? summary.drop + summary.fulldrop : 0;
     l7Metrics.replaceChildren(
       metric(t("Requests"), summary ? compact(summary.total) : "–", rangeName(hours)),
-      metric(t("Allowed"), summary ? compact(summary.pass) : "–"),
-      metric(t("Challenged"), summary ? compact(summary.challenge) : "–"),
+      metric(t("Allowed"), summary ? compact(summary.pass) : "–", t("reached your sites")),
+      metric(t("Challenged"), summary ? compact(summary.challenge) : "–", t("asked to prove they are human")),
       metric(t("Blocked"), summary ? compact(blocked) : "–", summary && summary.fulldrop > 0 ? t("{fulldrop} also banned", { fulldrop: compact(summary.fulldrop) }) : null),
-      metric(t("Bandwidth"), summary ? bytes(summary.bytes) : "–"),
+    );
+    moreMetrics.replaceChildren(
+      metric(t("Bandwidth"), summary ? bytes(summary.bytes) : "–", rangeName(hours)),
       postQuantum(data),
     );
     const drops = data.xdp.drops;
@@ -443,14 +553,12 @@ export function render(root) {
       metric(t("Active bans"), compact(data.xdp.banned)),
       metric(
         "XDP",
-        data.xdp.enforced ? t("Enforcing") : data.xdp.uncovered?.length ? t("Partial") : data.xdp.active ? t("Loaded") : t("Off"),
+        data.xdp.enforced ? t("Enforcing") : data.xdp.active ? t("Loaded") : t("Off"),
         data.xdp.enforced
-          ? t("attached to an interface")
+          ? data.xdp.interfaces?.join(", ") || t("attached to an interface")
           : data.xdp.stale_maps
             ? t("restart ditchddos")
-            : data.xdp.uncovered?.length
-              ? t("not on {uncovered}", { uncovered: data.xdp.uncovered.join(", ") })
-              : t("bans enforced at L7"),
+            : t("bans enforced at L7"),
       ),
     );
   }
@@ -560,8 +668,6 @@ export function render(root) {
       statsNote.replaceChildren(
         notice("info", t("No traffic data yet"), t("Connect a PostgreSQL database and turn statistics on to see traffic here."), settingsLink),
       );
-    } else if (store.state === "unreachable") {
-      statsNote.replaceChildren(notice("bad", t("The statistics database is unreachable"), store.error, null));
     } else if (mode === "off") {
       statsNote.replaceChildren(notice("info", t("Statistics are off"), t("This shows what was recorded before they were turned off."), settingsLink));
     } else {
@@ -573,12 +679,13 @@ export function render(root) {
     clearTimeout(timer);
     root.classList.toggle("refreshing", latest !== null);
     try {
-      const [overviewData, uaData, domainList, traffic, tls] = await Promise.all([
+      const [overviewData, uaData, domainList, traffic, tls, upstreams] = await Promise.all([
         api.overview(hours),
         api.underAttack().catch(() => null),
         api.domains().catch(() => []),
         api.trafficByDomain().catch(() => null),
         api.tls().catch(() => null),
+        api.upstreams().catch(() => []),
       ]);
       latest = overviewData;
       if (stale) return;
@@ -589,11 +696,15 @@ export function render(root) {
         traffic: new Map((traffic?.domains ?? []).map((entry) => [entry.domain, entry.series])),
         tls: new Map((tls?.domains ?? []).map((row) => [row.domain, row])),
       });
-      checklist.update({
+      const state = {
         domains: domainList,
         tls: tls ? new Map(tls.domains.map((row) => [row.domain, row])) : null,
         overview: latest,
-      });
+        upstreams,
+        hours,
+      };
+      health.update(state);
+      checklist.update(state);
       drawStatsNote(latest.telemetry);
       drawMetrics(latest);
       drawTraffic();

@@ -2,7 +2,7 @@ use super::Channels;
 use super::detect::{Incident, IncidentKind, Rates, TopLists, Totals, Trigger};
 use super::discord::{COLOR_INFO, Message, MessageSlot, escape_markdown};
 use super::reports::{AttackReport, ReportStore, Timeline};
-use super::{NodeReport, NodeWatch, unix_now};
+use super::{BlockedShare, NodeReport, NodeWatch, unix_now};
 use crate::cluster::{ClusterManager, NodeStatus};
 use crate::config::{ConfigEngine, DitchConfig, NotificationEvent};
 use crate::i18n::Locale;
@@ -151,6 +151,7 @@ struct Book {
     /// The last word of each node, kept while it does not answer.
     counters: BTreeMap<String, Vec<crate::notify::DomainCounters>>,
     finished_reports: Vec<AttackReport>,
+    blocked_share_alerted: bool,
 }
 
 /// One switch of a domain as the whole cluster saw it.
@@ -562,6 +563,31 @@ impl Notifier {
         let statuses = self.inner.manager.statuses();
         self.observe(&config, &reports, &statuses, now);
         self.follow_cluster_incidents(config, now).await;
+    }
+
+    pub(crate) fn observe_blocked_share(&self, share: &BlockedShare) {
+        let Some(out) = self
+            .inner
+            .book
+            .lock()
+            .ok()
+            .and_then(|mut book| book.blocked_share_alert(share))
+        else {
+            return;
+        };
+        self.inner.channels.send(
+            &self.inner.engine.snapshot().notifications,
+            out.event,
+            None,
+            &*out.message,
+        );
+    }
+
+    /// Switched off: turning it on again tells about a share that is still high.
+    pub(crate) fn forget_blocked_share(&self) {
+        if let Ok(mut book) = self.inner.book.lock() {
+            book.blocked_share_alerted = false;
+        }
     }
 
     async fn follow_cluster_incidents(&self, config: Arc<DitchConfig>, now: u64) {

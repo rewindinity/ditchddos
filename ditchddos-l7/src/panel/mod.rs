@@ -7,6 +7,7 @@ pub(crate) mod assets;
 pub(crate) mod auth;
 mod backup;
 mod bans;
+mod blocked_share;
 mod capabilities;
 mod certificates;
 mod cluster;
@@ -189,6 +190,7 @@ pub struct PanelServer {
     task: JoinHandle<()>,
     sampler: JoinHandle<()>,
     restore_points: JoinHandle<()>,
+    blocked_share: JoinHandle<()>,
     firewall_watch: JoinHandle<()>,
     /// HTTP/3 on the panel's UDP port, when `panel.http3` is on for a TLS panel.
     h3: Option<JoinHandle<()>>,
@@ -328,6 +330,7 @@ impl PanelServer {
         let admission: Arc<dyn Admission> = Arc::clone(&panel) as Arc<dyn Admission>;
         let restore_points =
             restore_points::spawn_schedule(Arc::clone(&panel), shutdown_rx.clone());
+        let blocked_share = blocked_share::spawn_watch(Arc::clone(&panel), shutdown_rx.clone());
         let firewall_watch = xdp::spawn_firewall_watch(Arc::clone(&panel), shutdown_rx.clone());
         let quic = match &panel_tls {
             Some(panel_tls) if config.panel.http3 => panel_quic_endpoint(panel_tls, addr),
@@ -379,6 +382,7 @@ impl PanelServer {
             task,
             sampler,
             restore_points,
+            blocked_share,
             firewall_watch,
             h3,
             notifier: notifier_service,
@@ -396,6 +400,7 @@ impl PanelServer {
         let _ = self.task.await;
         let _ = self.sampler.await;
         let _ = self.restore_points.await;
+        let _ = self.blocked_share.await;
         let _ = self.firewall_watch.await;
         if let Some(h3) = self.h3 {
             let _ = h3.await;

@@ -6,6 +6,7 @@ import {
   advanced,
   button,
   confirmDialog,
+  durationInput,
   empty,
   failure,
   field,
@@ -323,8 +324,8 @@ function tcpStateForm(view, save) {
         "div.field-grid",
         field(t("Unknown packets let through per second"), numberInput(draft.unknown_pps, (value) => { draft.unknown_pps = value; })),
         field(t("Burst"), numberInput(draft.unknown_burst, (value) => { draft.unknown_burst = value; })),
-        field(t("Silent connections stay known for (seconds)"), numberInput(draft.flow_idle_secs, (value) => { draft.flow_idle_secs = value; }, { min: 60 })),
-        field(t("Learning time (seconds)"), numberInput(draft.learn_secs, (value) => { draft.learn_secs = value; })),
+        field(t("Silent connections stay known for"), durationInput(draft.flow_idle_secs, (value) => { draft.flow_idle_secs = value; }, { min: 60 })),
+        field(t("Learning time"), durationInput(draft.learn_secs, (value) => { draft.learn_secs = value; })),
       ),
     ),
     button(t("Save"), () => save({ tcp_state: draft }, t("Saved the TCP state filter")), { kind: "primary", name: "bx-save" }),
@@ -342,7 +343,7 @@ function signaturesForm(view, save, refresh) {
     "div",
     field(t("Mode"), segmented(draft.mode, [["off", t("Off")], ["suggest", t("Suggest")], ["enforce", t("Drop automatically")]], (value) => { draft.mode = value; }, t("Mode")),
       t("A signature drops by itself only when enough normal traffic of the same kind was seen to know it would not be hit.")),
-    field(t("Keep after the attack (seconds)"), numberInput(draft.linger_secs, (value) => { draft.linger_secs = value; }, { max: 86400 })),
+    field(t("Keep after the attack"), durationInput(draft.linger_secs, (value) => { draft.linger_secs = value; })),
     button(t("Save"), () => save({ signatures: draft }, t("Saved packet signatures")), { kind: "primary", name: "bx-save" }),
     rows.length === 0
       ? empty(t("No packet signatures"), t("While a flood lasts, what its packets share and normal ones lack becomes a signature here."))

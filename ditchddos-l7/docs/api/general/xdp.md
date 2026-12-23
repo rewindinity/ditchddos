@@ -94,9 +94,10 @@ Reply: the body of `GET /api/settings`.
   `defaults` shows those values.
 - `trusted_effective` adds the panel and cluster addresses that are always trusted to
   `trusted_networks`.
-- Per node, `status.enforced` is `false` without an attached program or while `uncovered` names an
-  interface with an address that has none (apart from `xdp.internal_interfaces`); XDP still drops
-  on `interfaces` then. `missing_maps` lists maps an older L3 build lacks.
+- Per node, `status.enforced` is `true` while the filter is attached to any interface. `uncovered`
+  names interfaces with an address and no filter (apart from `xdp.internal_interfaces`); it is for
+  information, and L7 checks bans itself for traffic that arrives there. Releases up to v0.0.5
+  report `false` while `uncovered` names one. `missing_maps` lists maps an older L3 build lacks.
 
 ## `PUT /api/xdp/limits`
 

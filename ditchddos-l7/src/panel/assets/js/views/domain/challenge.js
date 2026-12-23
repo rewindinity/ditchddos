@@ -2,6 +2,7 @@ import { api } from "../../api.js";
 import { clear, el } from "../../dom.js";
 import {
   CHALLENGE_TYPES,
+  durationInput,
   editor,
   empty,
   field,
@@ -86,6 +87,11 @@ export async function render(root, { domain: name }) {
         turnstile,
       ),
       section(
+        t("Clearance"),
+        t("How long a solved challenge lets a visitor through."),
+        field(t("Ask again after"), durationInput(challenge.clearance_cookie_ttl_secs, set("clearance_cookie_ttl_secs"))),
+      ),
+      section(
         t("Difficulty"),
         t("Each extra zero makes proof of work about 16 times slower."),
         el(
@@ -93,11 +99,6 @@ export async function render(root, { domain: name }) {
           field(t("Proof-of-work zeros"), numberInput(challenge.pow_difficulty_zeros, set("pow_difficulty_zeros"), { min: 1, max: 8 })),
           field(t("Fastest allowed answer (ms)"), numberInput(challenge.min_solve_time_ms, set("min_solve_time_ms"))),
         ),
-      ),
-      section(
-        t("Clearance"),
-        t("How long a solved challenge lets a visitor through."),
-        field(t("Cookie lifetime (seconds)"), numberInput(challenge.clearance_cookie_ttl_secs, set("clearance_cookie_ttl_secs"))),
         toggle(
           challenge.clearance_strict_transport,
           set("clearance_strict_transport"),

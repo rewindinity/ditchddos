@@ -1,5 +1,5 @@
 import { el } from "../../dom.js";
-import { field, input, linesInput, notice, numberInput, section, select, textarea, toggle } from "../../ui.js";
+import { durationInput, field, input, linesInput, notice, section, select, textarea, toggle } from "../../ui.js";
 import { domainEditor, domainHref } from "./common.js";
 import { t } from "../../i18n.js";
 
@@ -67,7 +67,7 @@ function oidcSection(view, access, touch) {
       el(
         "div.field-grid",
         field(t("Claim with the groups"), text("groups_claim", { class: "input mono" })),
-        field(t("Session length (seconds)"), numberInput(oidc.session_secs, set("session_secs"), { min: 300, max: 2592000 })),
+        field(t("Session length"), durationInput(oidc.session_secs, set("session_secs"), { min: 300 })),
       ),
     ),
   ];

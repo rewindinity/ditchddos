@@ -4,7 +4,9 @@ import { ago, bytes, count, duration, percent } from "../../format.js";
 import {
   advanced,
   button,
+  durationInput,
   field,
+  fold,
   formDialog,
   input,
   linesInput,
@@ -239,9 +241,9 @@ export function upstreamEditor(domain, touch, health) {
           "div.field-grid",
           field(t("Balancing"), select(proxy.balancing ?? "round_robin", BALANCING, set("balancing"))),
           field(t("Errors before taking one out"), numberInput(proxy.max_fails ?? 3, set("max_fails")), t("Connect errors, timeouts or 5xx in a row. 0 turns passive checks off.")),
-          field(t("Kept out for (seconds)"), numberInput(proxy.fail_cooldown_secs ?? 10, set("fail_cooldown_secs"))),
+          field(t("Kept out for"), durationInput(proxy.fail_cooldown_secs ?? 10, set("fail_cooldown_secs"))),
           field(t("Health check path"), input(proxy.health_path ?? "", (value) => set("health_path")(value.trim() || null), { class: "input mono", placeholder: t("Off") }), t("A GET every interval while the domain has traffic.")),
-          field(t("Health check every (seconds)"), numberInput(proxy.health_interval_secs ?? 10, set("health_interval_secs"), { min: 1 })),
+          field(t("Health check every"), durationInput(proxy.health_interval_secs ?? 10, set("health_interval_secs"), { min: 1 })),
         ),
       ),
       advanced(
@@ -414,13 +416,13 @@ export function limitsSection(domain, touch) {
     t("Requests over a limit are refused before they reach the backend."),
     el(
       "div.field-grid",
-      field(t("Largest request body (MiB)"), numberInput(limits.max_request_body_size / MIB, set("max_request_body_size", MIB), { step: "any" })),
+      field(t("Largest upload (MiB)"), numberInput(limits.max_request_body_size / MIB, set("max_request_body_size", MIB), { step: "any" }), t("Raise it when large uploads fail with error 413.")),
       field(t("Connect timeout (ms)"), numberInput(limits.connect_timeout_ms, set("connect_timeout_ms"))),
       field(t("Read timeout (ms)"), numberInput(limits.read_timeout_ms, set("read_timeout_ms"))),
       field(t("Write timeout (ms)"), numberInput(limits.write_timeout_ms, set("write_timeout_ms")), t("Also how long a client may take nothing of a response before its connection is closed.")),
-      field(t("Longest response (seconds)"), numberInput(limits.max_response_secs ?? 0, set("max_response_secs"), { min: 0 }), t("However steadily it moves. 0 is unlimited.")),
+      field(t("Longest response"), durationInput(limits.max_response_secs ?? 0, set("max_response_secs"), { min: 0 }), t("However steadily it moves. 0 is unlimited.")),
       field(t("Slowest request body (bytes/s)"), numberInput(limits.body_min_rate_bytes ?? 512, set("body_min_rate_bytes"), { min: 0 }), t("The average a request body must keep after its grace, or it gets a 408 and the connection is closed. 0 is unlimited.")),
-      field(t("Request body grace (seconds)"), numberInput(limits.body_grace_secs ?? 10, set("body_grace_secs"), { min: 0 }), t("Also before the response rate below applies.")),
+      field(t("Request body grace"), durationInput(limits.body_grace_secs ?? 10, set("body_grace_secs"), { min: 0 }), t("Also before the response rate below applies.")),
       field(t("Slowest response (bytes/s)"), numberInput(limits.send_min_rate_bytes ?? 1024, set("send_min_rate_bytes"), { min: 0 }), t("A client taking a response slower than this, over 30 seconds of waiting on it, has its connection reset. Waiting on the backend does not count. 0 is unlimited.")),
     ),
   );
@@ -511,8 +513,8 @@ export function waitingRoomSection(domain, touch) {
     el(
       "div.field-grid",
       field(t("Visitors inside at once"), numberInput(room.max_active ?? 500, set("max_active"), { min: 1 }), t("Per node.")),
-      field(t("A visitor leaves after (seconds)"), numberInput(room.session_secs ?? 300, set("session_secs"), { min: 10 }), t("Counted from their last request.")),
-      field(t("The queue page checks every (seconds)"), numberInput(room.refresh_secs ?? 15, set("refresh_secs"), { min: 5, max: 300 })),
+      field(t("A visitor leaves after"), durationInput(room.session_secs ?? 300, set("session_secs"), { min: 10 }), t("Counted from their last request.")),
+      field(t("The queue page checks every"), durationInput(room.refresh_secs ?? 15, set("refresh_secs"), { min: 5 })),
       field(t("Paths that never wait"), linesInput(room.exempt_paths ?? [], set("exempt_paths"), { class: "input mono", rows: 3, placeholder: "/api\n/webhooks" }), t("One prefix per line, such as an API, webhooks or health checks. Requests that do not take HTML get 503 with Retry-After instead of the page.")),
     ),
   );
@@ -649,7 +651,7 @@ function editCacheRuleDialog(existing, onSave) {
         ["respect_origin", t("Respect origin Cache-Control (with fallback)")],
         ["override", t("Override origin TTL")],
       ], (v) => { edgeMode = v; })),
-      field(t("Edge TTL (seconds)"), numberInput(edgeSecs, (v) => { edgeSecs = Math.max(0, v); })),
+      field(t("Edge TTL"), durationInput(edgeSecs, (v) => { edgeSecs = Math.max(0, v); })),
       field(t("Browser TTL mode"), select(browserMode, [
         ["respect", t("Keep origin Cache-Control")],
         ["override", t("Rewrite client Cache-Control max-age")],
@@ -781,7 +783,6 @@ export function optimizationSection(view, touch) {
     ? el("p.hint", t("No cache hits or misses recorded for this domain yet."))
     : el(
         "div",
-        el("p.hint", t("Domain hit ratio: {ratio} (hits: {hits}, misses: {misses})", { ratio: percent(totalHits, totalHits + totalMisses), hits: count(totalHits), misses: count(totalMisses) })),
         table(
           [
             { title: t("Rule"), mono: true, cell: (r) => r.rule },
@@ -802,7 +803,7 @@ export function optimizationSection(view, touch) {
     const rules = optimization.cache.rules ?? [];
     rulesHolder.replaceChildren(
       rules.length === 0
-        ? el("p.hint", t("No explicit cache rules configured; using the legacy extension list above."))
+        ? el("p.hint", t("No rules of your own: the file types above are kept."))
         : table(
             [
               { title: "#", cell: (r) => String(rules.indexOf(r) + 1) },
@@ -894,13 +895,30 @@ export function optimizationSection(view, touch) {
   };
   drawRules();
 
-  return section(
-    t("Speed & Cache Rules"),
-    t("Rules are evaluated top-to-bottom and the first match decides. Without explicit rules, the cached file types list acts as one rule."),
-    toggle(optimization.gzip_enabled, set("gzip_enabled"), t("Compress text responses with gzip")),
+  const ownRules = (optimization.cache.rules ?? []).length > 0;
+  return [section(
+    t("Speed"),
+    t("Keeps copies of images, styles and scripts on this server, so pages load faster and your backend does less. Pages themselves are not kept unless a rule says so."),
+    toggle(optimization.cache_enabled, set("cache_enabled"), t("Keep static files in the cache")),
+    toggle(optimization.gzip_enabled, set("gzip_enabled"), t("Compress text before sending it"), t("Smaller pages, styles and scripts for every visitor.")),
+    ownRules
+      ? el("p.hint", t("Your own cache rules decide what is kept, so the file types below do not apply."))
+      : el(
+          "div.field-grid",
+          field(t("Keep files for"), durationInput(optimization.cache_ttl_secs, set("cache_ttl_secs")), t("Unless the backend says otherwise.")),
+          field(t("File types to keep"), linesInput(optimization.cached_extensions, set("cached_extensions"), { rows: 3 }), t("One per line, such as .css")),
+        ),
+    el("p.hint", statsRows.length === 0
+      ? t("No cache hits or misses recorded for this domain yet.")
+      : t("Domain hit ratio: {ratio} (hits: {hits}, misses: {misses})", { ratio: percent(totalHits, totalHits + totalMisses), hits: count(totalHits), misses: count(totalMisses) })),
+  ), fold(
+    t("Cache rules and fine-tuning"),
+    t("Rules per path, what happens when the backend fails, more compression formats and a rule tester."),
+    section(
+    t("Fine-tuning"),
+    null,
     toggle(optimization.brotli_enabled ?? true, set("brotli_enabled"), t("Also keep cached text as Brotli")),
     toggle(optimization.zstd_enabled ?? true, set("zstd_enabled"), t("Also keep cached text as Zstandard")),
-    toggle(optimization.cache_enabled, set("cache_enabled"), t("Enable response cache")),
     toggle(
       optimization.override_cache_control,
       set("override_cache_control"),
@@ -909,13 +927,11 @@ export function optimizationSection(view, touch) {
     el(
       "div.field-grid",
       field(t("Compress responses over (bytes)"), numberInput(optimization.gzip_min_bytes, set("gzip_min_bytes"))),
-      field(t("Legacy cache lifetime (seconds)"), numberInput(optimization.cache_ttl_secs, set("cache_ttl_secs"))),
-      field(t("Legacy cached file types"), linesInput(optimization.cached_extensions, set("cached_extensions"), { rows: 3 }), t("One per line, such as .css")),
-      field(t("Stale-while-revalidate (seconds)"), numberInput(optimization.cache.serve_stale.while_revalidate_secs, (v) => {
+      field(t("Stale-while-revalidate"), durationInput(optimization.cache.serve_stale.while_revalidate_secs, (v) => {
         optimization.cache.serve_stale.while_revalidate_secs = Math.max(0, v);
         touch();
       })),
-      field(t("Stale-if-error (seconds)"), numberInput(optimization.cache.serve_stale.if_error_secs, (v) => {
+      field(t("Stale-if-error"), durationInput(optimization.cache.serve_stale.if_error_secs, (v) => {
         optimization.cache.serve_stale.if_error_secs = Math.max(0, v);
         touch();
       })),
@@ -932,16 +948,15 @@ export function optimizationSection(view, touch) {
       optimization.cache.collapse_misses = v;
       touch();
     }, t("Collapse concurrent cache misses to one origin request")),
-    el("h3.subhead", t("Ordered cache rules")),
-    rulesHolder,
-    el("h3.subhead", t("Cache performance")),
-    statsBox,
-    cacheRuleTester(domain.domain),
-    el(
-      "div.row-actions",
-      button(t("Purge cache…"), () => purgeCacheDialog(domain.domain), { name: "bx-refresh" }),
     ),
-  );
+    section(
+      t("Cache rules"),
+      t("Rules are evaluated top-to-bottom and the first match decides. Without explicit rules, the cached file types list acts as one rule."),
+      rulesHolder,
+      cacheRuleTester(domain.domain),
+    ),
+    section(t("Cache performance"), null, statsBox),
+  )];
 }
 
 // Which lists name the monitors, and for feeds how fresh they are, so that a stale feed explains
@@ -1022,7 +1037,7 @@ export function uptimeSection(domain, touch) {
         ["ip_and_ua", t("Both")],
       ], set("verify_mode"))),
       field(t("Health check path"), input(monitor.healthcheck_path, set("healthcheck_path"))),
-      field(t("Reuse a result for (seconds)"), numberInput(monitor.cache_ttl_secs, set("cache_ttl_secs"))),
+      field(t("Reuse a result for"), durationInput(monitor.cache_ttl_secs, set("cache_ttl_secs"))),
     ),
     sources.box,
   );

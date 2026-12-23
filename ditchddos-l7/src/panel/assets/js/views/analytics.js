@@ -2,7 +2,8 @@ import { api } from "../api.js";
 import { ACTION_COLORS, bars, drawLines, legend, seriesTable } from "../charts.js";
 import { el } from "../dom.js";
 import { bytes, compact, percent, rangeName } from "../format.js";
-import { header, notice, panel, segmented, select, skeleton } from "../ui.js";
+import { ruleName } from "../explain.js";
+import { fold, header, notice, paneTabs, panel, segmented, select, skeleton } from "../ui.js";
 import { logViewer } from "./logs.js";
 import { domainHref } from "./domain/common.js";
 import {
@@ -28,7 +29,7 @@ function bucketUnit(secs) {
   return t("requests per {minutes} min", { minutes: secs / 60 });
 }
 
-export async function render(root) {
+export async function render(root, [tab, wanted] = []) {
   let hours = 24;
   let domain = "";
   let stale = false;
@@ -63,52 +64,64 @@ export async function render(root) {
     actions: el("div"),
     key_exchanges: el("div"),
   };
-  const viewer = logViewer();
+  const viewer = logViewer({ ip: tab === "ip" ? wanted ?? "" : "" });
+  const tabs = paneTabs([
+    ["traffic", t("Statistics"), t("How much traffic came in, and who and what was stopped.")],
+    ["logs", t("Request logs"), t("Single requests, newest first, with the reason for each answer.")],
+  ], tab === "ip" ? "logs" : tab);
+  const range = segmented(String(hours), LONG_RANGES, (value) => {
+    hours = Number(value);
+    refresh();
+  }, t("Time range"));
+  const scope = select("", [["", t("Every domain")], ...domains.map(({ domain: entry }) => [entry.domain, entry.domain])], (value) => {
+    domain = value;
+    refresh();
+  }, { "aria-label": t("Domain") });
 
   root.append(
     header(
       t("Analytics & logs"),
       t("Who reached your domains, who was stopped, and by which rule. Recording is set under Settings."),
-      select("", [["", t("Every domain")], ...domains.map(({ domain: entry }) => [entry.domain, entry.domain])], (value) => {
-        domain = value;
-        refresh();
-      }, { "aria-label": t("Domain") }),
-      segmented(String(hours), LONG_RANGES, (value) => {
-        hours = Number(value);
-        refresh();
-      }, t("Time range")),
     ),
     note,
+    ...tabs.nodes,
+  );
+  tabs.pane("logs").append(viewer.node);
+  tabs.pane("traffic").append(
+    el("div.table-tools", scope, range),
     metrics,
     panel(t("Requests over time"), null, chartHint, chartLegend, chart, chartTable),
-    panel(
-      t("Encryption and post-quantum TLS"),
-      t("Requests by how their connection was secured. Post-quantum TLS uses the X25519MLKEM768 key exchange, which a future quantum computer cannot break."),
-      encryptionLegend,
-      encryption,
-      encryptionTable,
-    ),
     panel(t("Domains"), t("Every domain in this range, busiest first. Open one for its own statistics."), domainList),
     nodesPanel,
     el(
-      "div.grid-2",
-      panel(t("Most attacked domains"), t("By requests stopped."), tops.domains),
+      "div.grid-3",
+      panel(t("Why requests were stopped"), null, tops.rules),
+      panel(t("Top clients"), null, tops.clients),
       panel(t("Top countries"), t("By requests stopped."), tops.countries),
     ),
-    el(
-      "div.grid-3",
-      panel(t("Top networks (AS)"), null, tops.asns),
-      panel(t("Top clients"), null, tops.clients),
-      panel(t("Top paths"), null, tops.paths),
+    fold(
+      t("Technical details"),
+      t("Paths, networks, status codes and encryption."),
+      el(
+        "div.grid-2",
+        panel(t("Most attacked domains"), t("By requests stopped."), tops.domains),
+        panel(t("Top paths"), null, tops.paths),
+      ),
+      el(
+        "div.grid-3",
+        panel(t("Top networks (AS)"), null, tops.asns),
+        panel(t("Status codes"), null, tops.statuses),
+        panel(t("Actions taken"), null, tops.actions),
+      ),
+      panel(
+        t("Encryption and post-quantum TLS"),
+        t("Requests by how their connection was secured. Post-quantum TLS uses the X25519MLKEM768 key exchange, which a future quantum computer cannot break."),
+        encryptionLegend,
+        encryption,
+        encryptionTable,
+      ),
+      panel(t("TLS key exchanges"), t("From request logs, for requests over TLS."), tops.key_exchanges),
     ),
-    el(
-      "div.grid-3",
-      panel(t("Rules that stopped most"), null, tops.rules),
-      panel(t("Status codes"), null, tops.statuses),
-      panel(t("Actions taken"), null, tops.actions),
-    ),
-    panel(t("TLS key exchanges"), t("From request logs, for requests over TLS."), tops.key_exchanges),
-    viewer.node,
   );
 
   async function refresh() {
@@ -184,15 +197,24 @@ export async function render(root) {
     tops.asns.replaceChildren(bars(top.asns ?? [], { mono: true }));
     tops.clients.replaceChildren(bars(top.clients ?? [], { mono: true }));
     tops.paths.replaceChildren(bars(top.paths ?? [], { mono: true }));
-    tops.rules.replaceChildren(bars(top.rules ?? [], { mono: true }));
+    tops.rules.replaceChildren(bars(top.rules ?? [], { label: (entry) => ruleName(entry.key) }));
     tops.statuses.replaceChildren(bars(top.statuses ?? [], { label: (entry) => `${entry.key} ${STATUS_NAMES[entry.key] ?? ""}`.trim() }));
     tops.actions.replaceChildren(bars(top.actions ?? [], { label: (entry) => ACTION_NAMES[entry.key] ?? entry.key }));
     tops.key_exchanges.replaceChildren(bars(top.key_exchanges ?? [], { label: (entry) => keyExchangeName(entry.key) }));
   }
 
-  refresh();
+  // A chart drawn while its tab is hidden has no width.
+  let drawn = tabs.active === "traffic";
+  const onTab = () => {
+    if (drawn || tabs.active !== "traffic") return;
+    drawn = true;
+    refresh();
+  };
+  window.addEventListener("tab-changed", onTab);
+  if (drawn) refresh();
   viewer.start();
   return () => {
     stale = true;
+    window.removeEventListener("tab-changed", onTab);
   };
 }

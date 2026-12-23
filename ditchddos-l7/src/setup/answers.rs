@@ -627,7 +627,7 @@ impl SetupAnswers {
     }
 }
 
-fn apply_domain(
+pub(crate) fn apply_domain(
     config: &mut DitchConfig,
     answers: &DomainAnswers,
     layout: &DirectoryLayout,

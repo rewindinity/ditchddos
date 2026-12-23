@@ -404,7 +404,7 @@ fn xdp_and_telemetry_alerts_need_two_failing_polls() {
 }
 
 #[test]
-fn xdp_missing_one_interface_warns_without_calling_it_an_outage() {
+fn xdp_on_some_interfaces_is_working_whatever_release_reports_it() {
     let mut book = Book::default();
     let config = config();
     let mut partial = report("edge-1", Vec::new());
@@ -414,24 +414,40 @@ fn xdp_missing_one_interface_warns_without_calling_it_an_outage() {
         report.xdp_uncovered = vec!["wg0".to_string()];
     }
 
+    for now in 1..=4 {
+        assert!(
+            book.node_alerts(&config, &[partial.clone()], &[], now)
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn a_high_blocked_share_is_told_once_until_it_falls() {
+    let mut book = Book::default();
+    let share = |blocked| {
+        crate::notify::BlockedShare::new(crate::config::BlockedShareConfig::default(), blocked, 200)
+    };
+
+    assert!(book.blocked_share_alert(&share(100)).is_none());
+    let fired = book.blocked_share_alert(&share(130)).expect("alert");
+    let message = (fired.message)(crate::i18n::source());
+    assert_eq!(message.title, "65% of requests are being blocked");
     assert!(
-        book.node_alerts(&config, &[partial.clone()], &[], 1)
-            .is_empty()
-    );
-    let fired = book.node_alerts(&config, &[partial], &[], 2);
-    assert_eq!(fired.len(), 1);
-    let message = (fired[0].message)(crate::i18n::source());
-    assert_eq!(
-        message.title,
-        "XDP does not cover every interface on edge\\-1"
-    );
-    assert!(
-        message.description.contains("wg0"),
+        message
+            .description
+            .starts_with("130 of 200 requests in the last 24 hours."),
         "{}",
         message.description
     );
-    assert_eq!(message.color, crate::notify::discord::COLOR_WARNING);
-    assert!(!message.mention);
+    assert!(book.blocked_share_alert(&share(180)).is_none());
+    assert!(book.blocked_share_alert(&share(98)).is_none(), "hovering");
+    let over = book.blocked_share_alert(&share(60)).expect("resolved");
+    assert_eq!(
+        (over.message)(crate::i18n::source()).color,
+        crate::notify::discord::COLOR_RESOLVED
+    );
+    assert!(book.blocked_share_alert(&share(60)).is_none());
 }
 
 #[test]
@@ -601,7 +617,7 @@ fn alerts_are_written_in_each_language() {
     assert!(
         summary
             .description
-            .contains("wykryty przez: **limity żądań**")
+            .contains("wykryty przez: **rate limiting**")
     );
     assert_eq!(summary.fields[0].0, "Węzły");
 

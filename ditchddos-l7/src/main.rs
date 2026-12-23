@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use ditchddos_l7::cli::{AdminCommand, CertCommand, FeedsCommand, UnderAttackAction};
+use ditchddos_l7::cli::{
+    AdminCommand, CertCommand, DomainCommand, FeedsCommand, UnderAttackAction,
+};
 use ditchddos_l7::config::{ConfigCheck, ConfigEngine, LogFormat, spawn_database_watch};
 use ditchddos_l7::config_check::{check_config, validate_config};
 use ditchddos_l7::layout::DirectoryLayout;
@@ -30,7 +32,14 @@ fn main() -> Result<ExitCode> {
     ditchddos_l7::supervise::install_panic_hook();
     if matches!(
         args.command,
-        Some(Command::Setup(_) | Command::Admin { .. } | Command::Cluster { .. })
+        Some(
+            Command::Setup(_)
+                | Command::Admin { .. }
+                | Command::Cluster { .. }
+                | Command::Domain {
+                    action: DomainCommand::Add { .. } | DomainCommand::Remove { .. }
+                }
+        )
     ) && !act_as_base_owner(&args)
     {
         return Ok(ExitCode::FAILURE);
@@ -55,6 +64,23 @@ fn main() -> Result<ExitCode> {
             *for_secs,
         )),
         Some(Command::Admin { action }) => Ok(run_admin(&args, action)),
+        #[cfg(unix)]
+        Some(
+            Command::Status
+            | Command::Doctor
+            | Command::Panel
+            | Command::Reload
+            | Command::Menu
+            | Command::Domain { .. }
+            | Command::Ban { .. }
+            | Command::Unban { .. }
+            | Command::Bans { .. },
+        ) => Ok(ditchddos_l7::operate::run(&args)),
+        #[cfg(not(unix))]
+        Some(_) => {
+            eprintln!("this command needs a Unix system");
+            Ok(ExitCode::FAILURE)
+        }
         Some(Command::Cluster { action }) => Ok(run_cluster(&args, action)),
         Some(Command::Setup(setup)) => {
             let outcome = tokio::runtime::Runtime::new()
@@ -68,6 +94,8 @@ fn main() -> Result<ExitCode> {
                 }
             })
         }
+        #[cfg(unix)]
+        None if ditchddos_l7::operate::already_running(&args) => Ok(ExitCode::FAILURE),
         None => {
             let runtime =
                 tokio::runtime::Runtime::new().context("failed to start the async runtime")?;
@@ -440,7 +468,7 @@ fn run_admin(args: &CliArgs, action: &AdminCommand) -> ExitCode {
     match outcome {
         Ok(()) => {
             println!(
-                "A running node applies it on reload (SIGHUP), or at once where its \
+                "A running node applies it with `ditchddos reload`, or at once where its \
                  configuration comes from PostgreSQL."
             );
             ExitCode::SUCCESS
@@ -527,7 +555,7 @@ fn run_cert_renew(args: &CliArgs, domain: &str) -> ExitCode {
             eprintln!("{domain}: renewal failed: {error}");
             ExitCode::FAILURE
         }
-        Ok(ControlReply::FeedsUpdated { .. } | ControlReply::UnderAttack { .. }) => {
+        Ok(_) => {
             eprintln!("{domain}: the node answered a different request");
             ExitCode::FAILURE
         }
@@ -641,7 +669,7 @@ fn run_feeds_update(args: &CliArgs, name: Option<&str>) -> ExitCode {
             eprintln!("feeds: {error}");
             return ExitCode::FAILURE;
         }
-        Ok(ControlReply::Renewed { .. } | ControlReply::UnderAttack { .. }) => {
+        Ok(_) => {
             eprintln!("feeds: the node answered a different request");
             return ExitCode::FAILURE;
         }
@@ -757,7 +785,9 @@ async fn run(mut args: CliArgs) -> Result<()> {
 
     let late_refresh: LateRefresh = Arc::default();
     #[cfg(unix)]
-    spawn_reload_on_sighup(&runtime, manager.clone(), Arc::clone(&late_refresh));
+    let reload = reloader(&runtime, manager.clone(), Arc::clone(&late_refresh));
+    #[cfg(unix)]
+    spawn_reload_on_sighup(Arc::clone(&reload));
     spawn_database_follower(&runtime, manager.clone(), Arc::clone(&late_refresh));
 
     if runtime.mode.runs_waf() {
@@ -811,8 +841,13 @@ async fn run(mut args: CliArgs) -> Result<()> {
             None
         };
         #[cfg(unix)]
-        let control =
-            start_control(&runtime, server.acme_manager().cloned(), manager.clone()).await;
+        let control = start_control(
+            &runtime,
+            server.acme_manager().cloned(),
+            manager.clone(),
+            reload,
+        )
+        .await;
         let metrics = start_metrics(
             &runtime,
             Some(runtime.bans.clone()),
@@ -889,7 +924,8 @@ async fn run(mut args: CliArgs) -> Result<()> {
         let metrics = start_metrics(&runtime, None, None, manager.clone()).await?;
         let (acme, acme_stop, acme_task) = panel_only_acme(&runtime);
         #[cfg(unix)]
-        let control = start_control(&runtime, Some(Arc::clone(&acme)), manager.clone()).await;
+        let control =
+            start_control(&runtime, Some(Arc::clone(&acme)), manager.clone(), reload).await;
         let certificates = PanelCertificates {
             registry: Arc::clone(&runtime.panel_certs),
             acme: Some(acme),
@@ -934,6 +970,7 @@ async fn start_control(
     runtime: &RuntimeContext,
     acme: Option<Arc<AcmeManager>>,
     manager: Option<ClusterManager>,
+    reload: ditchddos_l7::control::Reload,
 ) -> Option<ditchddos_l7::control::ControlServer> {
     let targets = ditchddos_l7::control::ControlTargets {
         acme,
@@ -941,15 +978,22 @@ async fn start_control(
         under_attack: Some(ditchddos_l7::control::ControlUnderAttack {
             state: runtime.under_attack.clone(),
             engine: runtime.config_engine.clone(),
+            manager: manager.clone(),
+        }),
+        bans: Some(ditchddos_l7::control::ControlBans {
+            store: runtime.manual_bans.clone(),
+            engine: runtime.config_engine.clone(),
+            backend: runtime.mode.runs_waf().then(|| runtime.bans.clone()),
             manager,
         }),
+        reload: Some(reload),
     };
     match ditchddos_l7::control::ControlServer::start_with(runtime.layout.control_socket(), targets)
         .await
     {
         Ok(control) => Some(control),
         Err(err) => {
-            error!(%err, "Running without the control socket; `ditchddos cert renew` and `ditchddos feeds update` cannot reach this node");
+            error!(%err, "Running without the control socket; commands such as `ditchddos status` and `ditchddos ban` cannot reach this node");
             None
         }
     }
@@ -1034,17 +1078,75 @@ async fn start_panel(
     .context("failed to start the management panel")
 }
 
-/// Rereads `config.json` in every mode, besides the `.cidr` files and error pages. The handler is
-/// installed before this returns, because `SIGHUP` would otherwise terminate the process. A file
-/// that fails the checks this node runs at startup leaves the active configuration in place.
+/// Rereads `config.json` in every mode, besides the `.cidr` files and error pages, and returns what
+/// was refused. A file that fails the checks this node runs at startup leaves the active
+/// configuration in place.
 #[cfg(unix)]
-fn spawn_reload_on_sighup(
+fn reloader(
     runtime: &RuntimeContext,
     manager: Option<ClusterManager>,
     late_refresh: LateRefresh,
-) {
+) -> ditchddos_l7::control::Reload {
+    let ip_sets = runtime.ip_sets.clone();
+    let manual_bans = runtime.manual_bans.clone();
+    let error_pages = runtime.error_pages.clone();
+    let config_engine = runtime.config_engine.clone();
+    let (layout, mode) = (runtime.layout.clone(), runtime.mode);
+    let check: Arc<ConfigCheck> = Arc::new(move |config| check_config(config, &layout, mode));
+    Arc::new(move || {
+        let (ip_sets, manual_bans) = (ip_sets.clone(), manual_bans.clone());
+        let (error_pages, config_engine) = (error_pages.clone(), config_engine.clone());
+        let (check, manager) = (Arc::clone(&check), manager.clone());
+        let late_refresh = Arc::clone(&late_refresh);
+        Box::pin(async move {
+            let mut errors = Vec::new();
+            match config_engine.reload(&check).await {
+                Ok(applied) => {
+                    info!("Reloaded the configuration");
+                    if let Some(refresh) = late_refresh.get() {
+                        refresh.refresh(applied).await;
+                    }
+                }
+                Err(err) => {
+                    error!(%err, "Configuration reload failed; keeping the active configuration");
+                    errors.push(format!("configuration: {err}"));
+                }
+            }
+
+            match ip_sets.reload().await {
+                Ok(report) => info!(?report, "Reloaded IP sets"),
+                Err(err) => {
+                    error!(%err, "IP set reload failed; keeping the active sets");
+                    errors.push(format!("IP sets: {err}"));
+                }
+            }
+
+            let manual = manual_bans.clone();
+            match tokio::task::spawn_blocking(move || manual.reload()).await {
+                Ok(Ok(())) => info!("Reloaded the manual bans"),
+                Ok(Err(err)) => {
+                    error!(%err, "Manual ban reload failed; keeping the active list");
+                    errors.push(format!("manual bans: {err}"));
+                }
+                Err(err) => error!(%err, "The manual ban reload task failed"),
+            }
+
+            let report = error_pages.reload(config_engine.snapshot()).await;
+            info!(?report, "Reloaded custom error pages");
+
+            if let Some(manager) = &manager {
+                manager.request_sync();
+            }
+            errors
+        })
+    })
+}
+
+/// The handler is installed before this returns, because `SIGHUP` would otherwise terminate the
+/// process.
+#[cfg(unix)]
+fn spawn_reload_on_sighup(reload: ditchddos_l7::control::Reload) {
     use tokio::signal::unix::{SignalKind, signal};
-    use tracing::error;
 
     let mut sighup = match signal(SignalKind::hangup()) {
         Ok(sighup) => sighup,
@@ -1053,45 +1155,9 @@ fn spawn_reload_on_sighup(
             return;
         }
     };
-
-    let ip_sets = runtime.ip_sets.clone();
-    let manual_bans = runtime.manual_bans.clone();
-    let error_pages = runtime.error_pages.clone();
-    let config_engine = runtime.config_engine.clone();
-    let (layout, mode) = (runtime.layout.clone(), runtime.mode);
-    let check: Arc<ConfigCheck> = Arc::new(move |config| check_config(config, &layout, mode));
     tokio::spawn(async move {
         while sighup.recv().await.is_some() {
-            match config_engine.reload(&check).await {
-                Ok(applied) => {
-                    info!("Reloaded the configuration on SIGHUP");
-                    if let Some(refresh) = late_refresh.get() {
-                        refresh.refresh(applied).await;
-                    }
-                }
-                Err(err) => {
-                    error!(%err, "Configuration reload failed; keeping the active configuration");
-                }
-            }
-
-            match ip_sets.reload().await {
-                Ok(report) => info!(?report, "Reloaded IP sets on SIGHUP"),
-                Err(err) => error!(%err, "IP set reload failed; keeping the active sets"),
-            }
-
-            let manual = manual_bans.clone();
-            match tokio::task::spawn_blocking(move || manual.reload()).await {
-                Ok(Ok(())) => info!("Reloaded the manual bans on SIGHUP"),
-                Ok(Err(err)) => error!(%err, "Manual ban reload failed; keeping the active list"),
-                Err(err) => error!(%err, "The manual ban reload task failed"),
-            }
-
-            let report = error_pages.reload(config_engine.snapshot()).await;
-            info!(?report, "Reloaded custom error pages on SIGHUP");
-
-            if let Some(manager) = &manager {
-                manager.request_sync();
-            }
+            reload().await;
         }
     });
 }

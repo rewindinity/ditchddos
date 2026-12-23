@@ -2,8 +2,9 @@ use super::Panel;
 use super::api::{MAX_JSON_BYTES, json_body};
 use super::tokens::TokenGrant;
 use crate::config::{
-    AttackDetectionConfig, DiscordWebhookConfig, EmailConfig, GenericWebhookConfig, MatrixConfig,
-    Mention, NotificationEvent, NtfyConfig, NtfyPriority, SlackConfig, SmtpTls, WebhookMethod,
+    AttackDetectionConfig, BlockedShareConfig, DiscordWebhookConfig, EmailConfig,
+    GenericWebhookConfig, MatrixConfig, Mention, NotificationEvent, NtfyConfig, NtfyPriority,
+    SlackConfig, SmtpTls, WebhookMethod,
 };
 use crate::notify::{ChannelKind, ClusterIncident, TestDelivery};
 use crate::server::admin::Refusal;
@@ -100,6 +101,7 @@ pub(super) struct NotificationsView {
     matrix: Vec<MatrixView>,
     generic_webhooks: Vec<GenericWebhookView>,
     attack_detection: AttackDetectionConfig,
+    blocked_share: BlockedShareConfig,
     language: String,
     incidents: Vec<ClusterIncident>,
 }
@@ -264,6 +266,8 @@ pub(super) struct NotificationsUpdate {
     generic_webhooks: Option<Vec<GenericWebhookUpdate>>,
     #[serde(default)]
     attack_detection: Option<AttackDetectionConfig>,
+    #[serde(default)]
+    blocked_share: Option<BlockedShareConfig>,
     #[serde(default)]
     language: Option<String>,
 }
@@ -619,6 +623,7 @@ impl Panel {
                 })
                 .collect(),
             attack_detection: notifications.attack_detection.clone(),
+            blocked_share: notifications.blocked_share,
             language: notifications.language.clone(),
             incidents: self.notifier.incidents(),
         }
@@ -697,6 +702,9 @@ impl Panel {
             notifications.discord = webhooks;
             if let Some(detection) = update.attack_detection {
                 notifications.attack_detection = detection;
+            }
+            if let Some(blocked_share) = update.blocked_share {
+                notifications.blocked_share = blocked_share;
             }
             if let Some(language) = given(update.language) {
                 notifications.language = language;

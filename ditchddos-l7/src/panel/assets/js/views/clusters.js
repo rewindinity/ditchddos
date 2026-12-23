@@ -2,7 +2,8 @@ import { ApiError, api } from "../api.js";
 import { el } from "../dom.js";
 import { ago, dateTime } from "../format.js";
 import {
-  button, confirmDialog, copyButton, empty, field, formDialog, header, infoDialog, input, notice,
+  button, confirmDialog, copyButton, durationInput,
+  empty, field, formDialog, header, infoDialog, input, notice,
   numberInput, paneTabs, panel, pill, searchInput, section, segmented, select, skeleton, table, toast, toggle,
 } from "../ui.js";
 import { t } from "../i18n.js";
@@ -842,7 +843,7 @@ function advancedSection(overview, reload) {
     el(
       "div.field-grid",
       field(t("Cluster API address"), input(draft.api_bind, (value) => { draft.api_bind = value; }, { class: "input mono" }), t("Where a worker listens for its panel.")),
-      field(t("Sync every (seconds)"), numberInput(draft.sync_interval_secs, (value) => { draft.sync_interval_secs = value; }, { min: 1 })),
+      field(t("Sync every"), durationInput(draft.sync_interval_secs, (value) => { draft.sync_interval_secs = value; }, { min: 1 })),
     ),
     el("h3.subhead", t("Mutual TLS")),
     overview.managed_tls ? el("p.hint", t("The panel keeps these certificates and the cluster CA in certs/cluster.")) : "",

@@ -10,7 +10,8 @@ A first start without `config.json` runs the setup before anything else binds:
 - **Without one**, as under systemd, it serves a browser wizard on `0.0.0.0:8998` with a self-signed
   certificate. The URL and the certificate's fingerprint are in the journal; the page asks for the
   one-time token in `/etc/ditchddos/setup-token`, which stays out of the journal. Once finished, the
-  node carries on booting.
+  node carries on booting. **Quick** asks for the panel's address, the admin account and a first
+  domain, and leaves the rest at its defaults; **Every setting** asks for all of it.
 - **Unattended**, `ditchddos setup --non-interactive` takes the answers from flags and writes the file:
 
 ```sh

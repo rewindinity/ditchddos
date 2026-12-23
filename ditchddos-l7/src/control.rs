@@ -1,12 +1,19 @@
+use crate::bans::{
+    BanScope, BanTarget, EditError, ManualBan, ManualBans, ProtectedNetworks, is_too_broad,
+    local_addresses,
+};
 use crate::cluster::ClusterManager;
 use crate::config::ConfigEngine;
 use crate::feeds::{Feeds, RunSummary};
 use crate::tls::{AcmeManager, RenewalStatus};
 use crate::under_attack::{ALL_DOMAINS, DomainStatus, Scope, Switch, UnderAttack};
+use crate::xdp::{BanBackend, BanList, XdpControl};
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -42,15 +49,57 @@ pub enum ControlRequest {
         #[serde(default)]
         for_secs: Option<u64>,
     },
+    /// Bans an address or network by hand, or gives an existing ban this length. Without
+    /// `for_secs` it is permanent.
+    Ban {
+        target: String,
+        #[serde(default)]
+        for_secs: Option<u64>,
+        #[serde(default)]
+        note: String,
+        /// Bans it even when it covers this server, a trusted proxy or a cluster node.
+        #[serde(default)]
+        force: bool,
+    },
+    /// Lifts the ban of an address or network, whoever set it.
+    Unban {
+        target: String,
+    },
+    Bans {
+        limit: usize,
+    },
+    /// Rereads what `SIGHUP` rereads, and reports what was refused.
+    Reload,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ControlReply {
-    Renewed { status: RenewalStatus },
-    FeedsUpdated { runs: Vec<RunSummary> },
-    UnderAttack { domains: Vec<DomainStatus> },
-    Failed { error: String },
+    Renewed {
+        status: RenewalStatus,
+    },
+    FeedsUpdated {
+        runs: Vec<RunSummary>,
+    },
+    UnderAttack {
+        domains: Vec<DomainStatus>,
+    },
+    Banned {
+        ban: ManualBan,
+    },
+    Unbanned {
+        removed: bool,
+    },
+    Bans {
+        manual: Vec<ManualBan>,
+        listed: Option<BanList>,
+    },
+    Reloaded {
+        errors: Vec<String>,
+    },
+    Failed {
+        error: String,
+    },
 }
 
 /// What the socket can reach on this node.
@@ -59,6 +108,20 @@ pub struct ControlTargets {
     pub acme: Option<Arc<AcmeManager>>,
     pub feeds: Option<Feeds>,
     pub under_attack: Option<ControlUnderAttack>,
+    pub bans: Option<ControlBans>,
+    pub reload: Option<Reload>,
+}
+
+/// Rereads the node's files and returns what went wrong.
+pub type Reload = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Vec<String>> + Send>> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ControlBans {
+    pub store: ManualBans,
+    pub engine: ConfigEngine,
+    /// `None` on a node that filters nothing itself.
+    pub backend: Option<BanBackend>,
+    pub manager: Option<ClusterManager>,
 }
 
 /// A node that runs the panel changes the switches it pushes to every worker; a worker changes only
@@ -113,8 +176,7 @@ impl ControlServer {
             path,
             ControlTargets {
                 acme: Some(acme),
-                feeds: None,
-                under_attack: None,
+                ..ControlTargets::default()
             },
         )
         .await
@@ -216,6 +278,29 @@ async fn serve(stream: UnixStream, targets: &ControlTargets) -> io::Result<()> {
                 error: "this node serves no domains".to_string(),
             },
         },
+        Ok(ControlRequest::Reload) => match &targets.reload {
+            Some(reload) => {
+                info!("Reload requested on the control socket");
+                ControlReply::Reloaded {
+                    errors: reload().await,
+                }
+            }
+            None => ControlReply::Failed {
+                error: "this node cannot reload".to_string(),
+            },
+        },
+        Ok(
+            request @ (ControlRequest::Ban { .. }
+            | ControlRequest::Unban { .. }
+            | ControlRequest::Bans { .. }),
+        ) => match &targets.bans {
+            Some(control) => bans(control, request)
+                .await
+                .unwrap_or_else(|error| ControlReply::Failed { error }),
+            None => ControlReply::Failed {
+                error: "this node keeps no bans".to_string(),
+            },
+        },
         Err(err) => ControlReply::Failed {
             error: format!("unreadable request: {err}"),
         },
@@ -224,6 +309,137 @@ async fn serve(stream: UnixStream, targets: &ControlTargets) -> io::Result<()> {
     bytes.push(b'\n');
     write.write_all(&bytes).await?;
     write.shutdown().await
+}
+
+async fn bans(control: &ControlBans, request: ControlRequest) -> Result<ControlReply, String> {
+    match request {
+        ControlRequest::Ban {
+            target,
+            for_secs,
+            note,
+            force,
+        } => {
+            let target: BanTarget = target.parse()?;
+            let edited = control.clone();
+            let ban =
+                tokio::task::spawn_blocking(move || ban(&edited, target, for_secs, note, force))
+                    .await
+                    .map_err(|err| err.to_string())??;
+            info!(%target, "Banned on the control socket");
+            if let Some(manager) = &control.manager {
+                manager.request_sync();
+            }
+            Ok(ControlReply::Banned { ban })
+        }
+        ControlRequest::Unban { target } => {
+            let target: BanTarget = target.parse()?;
+            let edited = control.clone();
+            let listed = tokio::task::spawn_blocking(move || {
+                edit(&edited.store, |bans, _| {
+                    let before = bans.len();
+                    bans.retain(|ban| ban.target != target);
+                    bans.len() != before
+                })
+            })
+            .await
+            .map_err(|err| err.to_string())??;
+            // The workers get the shorter list first, so that none puts the ban back from its copy.
+            if listed && let Some(manager) = &control.manager {
+                manager.sync_now().await;
+            }
+            let mut removed = listed;
+            if let BanTarget::Address(ip) = target {
+                removed |= control
+                    .backend
+                    .as_ref()
+                    .is_some_and(|backend| backend.unban(ip));
+                if let Some(manager) = &control.manager {
+                    removed |= manager
+                        .unban(ip)
+                        .await
+                        .iter()
+                        .any(|reply| reply.result.as_ref().is_ok_and(|reply| reply.removed));
+                }
+            }
+            info!(%target, removed, "Unbanned on the control socket");
+            Ok(ControlReply::Unbanned { removed })
+        }
+        ControlRequest::Bans { limit } => {
+            let now = crate::challenge::unix_now();
+            let manual = control
+                .store
+                .snapshot()
+                .iter()
+                .filter(|ban| ban.is_live(now))
+                .cloned()
+                .collect();
+            let backend = control.backend.clone();
+            let listed =
+                tokio::task::spawn_blocking(move || backend.map(|backend| backend.bans(limit)))
+                    .await
+                    .map_err(|err| err.to_string())?;
+            Ok(ControlReply::Bans { manual, listed })
+        }
+        _ => Err("not a ban request".to_string()),
+    }
+}
+
+/// Blocking, as are the edits it makes.
+fn ban(
+    control: &ControlBans,
+    target: BanTarget,
+    for_secs: Option<u64>,
+    note: String,
+    force: bool,
+) -> Result<ManualBan, String> {
+    if let BanTarget::Network(network) = target
+        && is_too_broad(&network)
+    {
+        return Err(format!("`{network}` is too broad to block"));
+    }
+    if !force {
+        let maps = match &control.backend {
+            Some(BanBackend::Xdp(maps)) => Some(Arc::clone(maps)),
+            _ => None,
+        };
+        let config = control.engine.snapshot();
+        let protected =
+            ProtectedNetworks::gather(&config, maps.as_deref(), &local_addresses(), None);
+        if let Some(conflict) = protected.conflict(target) {
+            return Err(format!("{conflict}; add --force to ban it anyway"));
+        }
+    }
+    edit(&control.store, move |bans, now| {
+        bans.retain(|existing| existing.target != target);
+        let ban = ManualBan {
+            target,
+            expires_at: for_secs
+                .filter(|secs| *secs > 0)
+                .map(|secs| now.saturating_add(secs)),
+            note,
+            scope: BanScope::All,
+            created_at: now,
+            created_by: Some("cli".to_string()),
+        };
+        bans.push(ban.clone());
+        ban
+    })
+}
+
+fn edit<T>(
+    store: &ManualBans,
+    change: impl FnOnce(&mut Vec<ManualBan>, u64) -> T,
+) -> Result<T, String> {
+    store
+        .edit(|bans| {
+            let now = crate::challenge::unix_now();
+            bans.retain(|ban| ban.is_live(now));
+            Ok::<_, String>(change(bans, now))
+        })
+        .map_err(|err| match err {
+            EditError::Refused(message) | EditError::Invalid(message) => message,
+            EditError::Store(err) => err.to_string(),
+        })
 }
 
 async fn under_attack(

@@ -4,7 +4,6 @@ use crate::config::{ConfigEngine, DitchConfig, MIN_METRICS_TOKEN_BYTES, normaliz
 use crate::panel::single_cert_acceptor;
 use crate::server::admin::{AdminLimits, ApiResponse, run_admin_listener};
 use crate::tls::{CertRegistry, CertSource};
-use crate::waf::BanLookup;
 use crate::xdp::{BanBackend, DROP_SLOTS as XDP_DROP_SLOTS, PASSED_SLOTS as XDP_PASSED_SLOTS};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
@@ -337,7 +336,7 @@ fn render_bans(out: &mut Exposition, bans: &BanBackend) {
     out.sample(
         catalog::XDP_ENFORCED.name,
         &[],
-        u8::from(bans.enforced_at_l3()),
+        u8::from(bans.filters_at_l3()),
     );
 
     let BanBackend::Xdp(maps) = bans else {

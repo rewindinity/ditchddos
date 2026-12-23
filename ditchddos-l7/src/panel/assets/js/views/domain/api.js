@@ -1,6 +1,7 @@
 import { api } from "../../api.js";
 import { clear, el } from "../../dom.js";
 import {
+  durationInput,
   editor,
   field,
   header,
@@ -120,7 +121,7 @@ export async function render(root, { domain: name }) {
         })),
         field(t("Issuer"), input(auth.issuer, text("issuer"))),
         field(t("Audience"), input(auth.audience, text("audience"))),
-        field(t("Clock leeway (seconds)"), numberInput(auth.leeway_secs ?? 60, (value) => {
+        field(t("Clock leeway"), durationInput(auth.leeway_secs ?? 60, (value) => {
           auth.leeway_secs = value;
           form.touch();
         })),
@@ -154,7 +155,7 @@ export async function render(root, { domain: name }) {
       };
       fields.append(
         field(t("Requests"), numberInput(limit.requests, set("requests"), { min: 1 })),
-        field(t("Window (seconds)"), numberInput(limit.window_secs, set("window_secs"), { min: 1 })),
+        field(t("Counted over"), durationInput(limit.window_secs, set("window_secs"), { min: 1 })),
         field(t("Callers tracked at once"), numberInput(limit.max_subjects ?? 100000, set("max_subjects"), { min: 1 })),
       );
     }

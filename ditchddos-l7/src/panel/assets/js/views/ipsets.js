@@ -7,6 +7,7 @@ import {
   confirmDialog,
   empty,
   field,
+  fold,
   formDialog,
   header,
   input,
@@ -1236,15 +1237,15 @@ function customSetSection(refresh) {
 }
 
 const TABS = [
-  ["asn", t("ASN sets"), ["asn"]],
+  ["feeds", t("Feeds & presets"), []],
+  ["custom", t("Your IP sets"), ["malicious"], (set) => !set.feed],
   ["countries", t("Countries"), ["geoip"]],
   ["threats", t("Bad networks"), ["malicious"], (set) => Boolean(set.feed)],
   ["bots", t("Known bots"), ["bots"]],
   ["uptime", t("Uptime monitors"), ["uptime"]],
-  ["proxies", t("Trusted proxies"), ["proxies"]],
-  ["custom", t("Your IP sets"), ["malicious"], (set) => !set.feed],
   ["agents", t("User-Agent sets"), []],
-  ["feeds", t("Feeds & presets"), []],
+  ["asn", t("ASN sets"), ["asn"]],
+  ["proxies", t("Trusted proxies"), ["proxies"]],
 ];
 
 const TAB_NOTES = {
@@ -1358,13 +1359,17 @@ export async function render(root, [requested]) {
     : null;
 
   root.append(
-    header(t("IP sets"), t("Named address lists that WAF rules and XDP use, and the feeds that keep them current.")),
+    header(t("IP sets"), t("Lists of addresses your rules can use: ready-made ones that update themselves, countries, and your own.")),
     tabBar,
     feedLink ?? "",
     ...sections.map((part) => part.node),
     key === "custom" ? customSetSection(draw) : "",
     lists,
-    uploadsHere ? uploadSection(draw, uploadCategory) : "",
+    uploadsHere
+      ? key === "proxies"
+        ? uploadSection(draw, uploadCategory)
+        : fold(t("Upload a list"), t("Add a file of addresses by hand instead of a list that updates itself."), uploadSection(draw, uploadCategory))
+      : "",
   );
 
   await refreshSets();

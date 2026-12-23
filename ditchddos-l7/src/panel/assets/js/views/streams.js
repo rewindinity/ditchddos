@@ -5,6 +5,7 @@ import {
   advanced,
   button,
   confirmDialog,
+  durationInput,
   empty,
   field,
   formDialog,
@@ -83,7 +84,7 @@ function streamDialog(view, index, save) {
         el(
           "div.field-grid",
           field(t("Nodes"), input((stream.nodes ?? []).join(", "), (value) => { stream.nodes = words(value); }, { class: "input mono", placeholder: view.node_id }), t("Node IDs that open this port. Empty means every node with a proxy.")),
-          field(t("Wait for a backend (seconds)"), numberInput(stream.connect_timeout_secs, (value) => { stream.connect_timeout_secs = value; }, { min: 1, max: 60 })),
+          field(t("Wait for a backend"), durationInput(stream.connect_timeout_secs, (value) => { stream.connect_timeout_secs = value; }, { min: 1 })),
         ),
       ),
     ],

@@ -5,6 +5,7 @@ import {
   advanced,
   CHALLENGE_TYPES,
   button,
+  durationInput,
   empty,
   failure,
   field,
@@ -118,7 +119,7 @@ function parseBypassPaths(lines) {
 const formatBypassPaths = (paths) => (paths ?? []).map((path) => `${path.match_type} ${path.pattern}`);
 
 function secondsField(label, draft, key, hint, props = {}) {
-  return field(label, numberInput(draft[key], (value) => { draft[key] = value; }, props), hint);
+  return field(label, durationInput(draft[key], (value) => { draft[key] = value; }, props), hint);
 }
 
 function settingFields(draft) {
@@ -128,26 +129,26 @@ function settingFields(draft) {
     toggle(draft.cluster_wide, (on) => { draft.cluster_wide = on; }, t("Across the cluster"), t("This panel turns the mode on for every node when any node reports the incident.")),
     el(
       "div.field-grid",
-      secondsField(t("Stays on at least (seconds)"), draft, "min_active_secs"),
-      secondsField(t("Turns off after the incident (seconds)"), draft, "auto_off_after_secs"),
+      secondsField(t("Stays on at least"), draft, "min_active_secs"),
+      secondsField(t("Turns off after the incident"), draft, "auto_off_after_secs"),
       field(t("Challenge"), select(draft.challenge, CHALLENGE_TYPES, (value) => { draft.challenge = value; })),
       secondsField(t("Extra proof-of-work zeros"), draft, "pow_extra_zeros", t("Added to the domain's difficulty, at most 4."), { max: 4 }),
-      secondsField(t("Clearance lifetime (seconds)"), draft, "clearance_ttl_secs", t("For clearances issued while on. 0 keeps the domain's.")),
+      secondsField(t("Clearance lifetime"), draft, "clearance_ttl_secs", t("For clearances issued while on. 0 keeps the domain's.")),
       field(t("Rate limit factor"), numberInput(draft.rate_limit_factor, (value) => { draft.rate_limit_factor = value; }, { step: 0.05, max: 1 }), t("Soft and hard limits are multiplied by this.")),
-      secondsField(t("Cache anonymous HTML (seconds)"), draft, "cache_anonymous_html_secs", t("Pages for requests without cookies. 0 is off.")),
+      secondsField(t("Cache anonymous HTML"), draft, "cache_anonymous_html_secs", t("Pages for requests without cookies. 0 is off.")),
     ),
     toggle(draft.require_fresh, (on) => { draft.require_fresh = on; }, t("Require a fresh clearance"), t("Clearances issued before the mode turned on are refused.")),
     el(
       "div.field-grid",
-      secondsField(t("Trust clean clients seen within (seconds)"), draft, "trusted_window_secs", t("Clients with no violation in this long before the mode turned on are never challenged, for apps that cannot solve one. 0 is off.")),
-      secondsField(t("Trusted clients seen clean for at least (seconds)"), draft, "trusted_min_age_secs", t("Clients first seen shortly before the mode turned on are usually part of the attack, so they are challenged.")),
+      secondsField(t("Trust clean clients seen within"), draft, "trusted_window_secs", t("Clients with no violation in this long before the mode turned on are never challenged, for apps that cannot solve one. 0 is off.")),
+      secondsField(t("Trusted clients seen clean for at least"), draft, "trusted_min_age_secs", t("Clients first seen shortly before the mode turned on are usually part of the attack, so they are challenged.")),
       field(t("Everyone else without a clearance"), select(draft.new_client_policy, NEW_CLIENT_POLICIES, (value) => { draft.new_client_policy = value; })),
     ),
     el(
       "div.field-grid",
       secondsField(t("Ban after unsolved challenges"), draft, "unsolved_challenges", t("A client served more challenges than this without solving one is banned. 0 is off.")),
-      secondsField(t("Counted over (seconds)"), draft, "unsolved_window_secs"),
-      secondsField(t("Ban length (seconds)"), draft, "unsolved_ban_secs"),
+      secondsField(t("Counted over"), draft, "unsolved_window_secs"),
+      secondsField(t("Ban length"), draft, "unsolved_ban_secs"),
     ),
     field(
       t("Paths never challenged"),

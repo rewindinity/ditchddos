@@ -513,6 +513,7 @@ show_setup_hint() {
 		say "Finish the setup in a browser:"
 		journalctl -u ditchddos -n 60 --no-pager -o cat 2>/dev/null | grep -iE 'setup|fingerprint' | tail -n 4 || true
 		echo "  setup token: $(cat "$token")"
+		echo "Afterwards: 'sudo ditchddos status' shows whether everything works, 'sudo ditchddos menu' the everyday tasks."
 	fi
 }
 
@@ -624,6 +625,8 @@ EOF
        systemctl enable --now ditchddos
        journalctl -u ditchddos     # the setup URL and its certificate fingerprint
        cat $CONFDIR/setup-token
+  3. Check that everything works:
+       ditchddos doctor
 EOF
 	fi
 }

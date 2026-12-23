@@ -10,7 +10,7 @@ impl XdpControl for XdpMaps {
         if limit == 0 {
             return BanList {
                 total: self.ban_summary().total,
-                enforced: self.check_enforcement(),
+                enforced: self.check_filtering(),
                 interfaces,
                 uncovered,
                 stale_maps: !self.opened_maps_are_current(),
@@ -43,7 +43,7 @@ impl XdpControl for XdpMaps {
 
         BanList {
             total,
-            enforced: self.check_enforcement(),
+            enforced: self.check_filtering(),
             interfaces,
             uncovered,
             stale_maps: !self.opened_maps_are_current(),
@@ -57,7 +57,7 @@ impl XdpControl for XdpMaps {
         let attached_indexes = self.attached_interfaces();
         let mut status = XdpStatus {
             loaded: true,
-            enforced: self.check_enforcement(),
+            enforced: self.check_filtering(),
             uncovered: if attached_indexes.is_empty() {
                 Vec::new()
             } else {

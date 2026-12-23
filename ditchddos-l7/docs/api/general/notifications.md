@@ -22,10 +22,11 @@ shared with every node, since each WAF node detects attacks for itself.
 | `cert_expiring` | A certificate is close to expiry |
 | `node_down` | A worker stopped answering |
 | `cluster_sync` | A push waits for review on a node, a node runs another release, or its cluster certificate ends soon and cannot be renewed |
-| `xdp_not_enforced` | A node runs without its XDP program |
+| `xdp_not_enforced` | A node's XDP program runs on no interface |
 | `telemetry_down` | The statistics database is unreachable |
 | `feed_update_failed` | A feed or RIPEstat job failed |
 | `feed_held` | A guard held a feed result back |
+| `blocked_share` | More requests than `blocked_share.percent` were blocked, and once when it is over. Sent only with `blocked_share.mode` `notify` |
 
 ## `GET /api/notifications`
 
@@ -43,6 +44,7 @@ shared with every node, since each WAF node detects attacks for itself.
       "from": "ditchddos@example.com", "to": ["noc@example.com"], "events": ["node_down"], "domains": [], "language": null }
   ],
   "attack_detection": { "mode": "baseline", "min_rps": 200, "…": "see below" },
+  "blocked_share": { "mode": "panel", "percent": 50, "hours": 24 },
   "language": "en",
   "incidents": [ { "…": "open incidents across the cluster" } ]
 }
@@ -64,6 +66,7 @@ Replaces the channel lists and, optionally, the detection settings and alert lan
 | `matrix` | array | Optional; left out keeps the stored list |
 | `generic_webhooks` | array | Optional; left out keeps the stored list |
 | `attack_detection` | object | Optional |
+| `blocked_share` | object | Optional; left out keeps the stored one |
 | `language` | string | Optional; default alert language |
 
 Secrets are never read back, so each channel keeps its stored secret when the field is left out or
@@ -180,6 +183,16 @@ duplicate name, or an unknown event.
 | `end_after_secs` | `300` | Quiet time before it closes |
 | `update_every_secs` | `60` | How often an open incident's alert is updated |
 | `overrides` | `{}` | Per domain: `mode`, `min_rps`, `baseline_multiplier`, `blocked_ratio` |
+
+## Many blocked requests
+
+| Field | Default | Meaning |
+|---|---|---|
+| `mode` | `panel` | `off`, `panel` (a notice on the overview) or `notify` (also the event `blocked_share` to channels) |
+| `percent` | `50` | Share of blocked requests above which the notice shows, 1 to 99 |
+| `hours` | `24` | Window it is measured over: `1`, `6` or `24` |
+
+Counted over every domain, without challenges, from the statistics database.
 
 ## `POST /api/notifications/test`
 

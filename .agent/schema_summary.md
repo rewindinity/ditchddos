@@ -144,9 +144,9 @@ GET     /api/ipsets -> ip_sets (ipsets.rs L134)
 PUT     /api/ipsets/{category}/{file} -> upload_ip_set (ipsets.rs L135)
 DELETE  /api/ipsets/{category}/{file} -> delete_ip_set (ipsets.rs L138)
 PUT     /api/ipsets/{category}/{file}/xdp -> set_ip_set_xdp (ipsets.rs L142)
-GET     /api/notifications -> notifications (notifications.rs L779)
-PUT     /api/notifications -> update_notifications (notifications.rs L780)
-POST    /api/notifications/test -> is_empty (notifications.rs L784)
+GET     /api/notifications -> notifications (notifications.rs L787)
+PUT     /api/notifications -> update_notifications (notifications.rs L788)
+POST    /api/notifications/test -> is_empty (notifications.rs L792)
 GET     /api/reports -> reports (reports.rs L197)
 PUT     /api/reports/settings -> update_report_settings (reports.rs L198)
 GET     /api/reports/{id} -> report (reports.rs L202)
@@ -160,11 +160,11 @@ POST    /api/settings/cluster/rotate-key -> rotate_api_key (settings.rs L607)
 PUT     /api/settings/scan -> update_scan_protection (settings.rs L610)
 PUT     /api/settings/pages -> update_pages (settings.rs L616)
 PUT     /api/settings/threats -> update_threat_settings (settings.rs L620)
-GET     /api/metrics/guide -> metrics_guide (stats.rs L681)
-GET     /api/overview -> overview (stats.rs L682)
-GET     /api/logs -> logs (stats.rs L683)
-GET     /api/analytics -> analytics (stats.rs L684)
-GET     /api/traffic/domains -> traffic_by_domain (stats.rs L688)
+GET     /api/metrics/guide -> metrics_guide (stats.rs L695)
+GET     /api/overview -> overview (stats.rs L696)
+GET     /api/logs -> logs (stats.rs L697)
+GET     /api/analytics -> analytics (stats.rs L698)
+GET     /api/traffic/domains -> traffic_by_domain (stats.rs L702)
 GET     /api/streams -> streams_view (streams.rs L26)
 PUT     /api/streams -> update_streams (streams.rs L27)
 GET     /api/templates/{name} -> read_template (templates.rs L20)
@@ -443,20 +443,22 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct XdpConfig (L4): {bpf_pin_dir: PathBuf, preset_ditchddos: bool, preset_ratelimit: bool, preset_geoblock: bool, preset_malicious: bool, preset_anti_amp: bool, preset_tls_anomaly: bool, preset_quic_anomaly: bool, preset_synflood: bool, preset_icmp: bool, preset_fragment: bool, preset_l4_anomaly: bool, preset_byte_rate: bool, xdp_geoblock_sets: Vec<String>, xdp_geoblock_pass_sets: Vec<String>, xdp_malicious_sets: Vec<String>, xdp_malicious_pass_sets: Vec<String>, preset_asn: bool, xdp_asn_sets: Vec<String>, xdp_asn_pass_sets: Vec<String>, trusted_networks: Vec<String>, persist_bans_longer_than_secs: u64, limits: Option<crate::config::XdpLimitsConfig>, node_limits: Option<crate::config::XdpLimitsOverride>, synproxy: crate::config::SynProxyConfig, quic: crate::config::XdpQuicConfig, under_attack: crate::config::XdpUnderAttackConfig, firewall: Option<crate::config::FirewallConfig>, protocols: Option<crate::config::ProtocolsConfig>, observe: Vec<String>, targets: Option<Vec<crate::config::TargetProfile>>, tcp_state: Option<crate::config::TcpStateConfig>, services: Option<crate::config::ServicesConfig>, signatures: Option<crate::config::L3SignatureConfig>, internal_interfaces: Vec<String>}
 
 ### ditchddos-l7/src/config/notify.rs
-- struct NotificationsConfig (L20): {discord: Vec<DiscordWebhookConfig>, ntfy: Vec<NtfyConfig>, email: Vec<EmailConfig>, slack: Vec<SlackConfig>, matrix: Vec<MatrixConfig>, generic_webhooks: Vec<GenericWebhookConfig>, attack_detection: AttackDetectionConfig, language: String}
-- enum NotificationEvent [rename_all=snake_case] (L59): AttackL7 | AttackL3 | CertRenewalFailed | CertExpiring | NodeDown | ClusterSync | XdpNotEnforced | TelemetryDown | FeedUpdateFailed | FeedHeld | UnderAttackOn | UnderAttackOff
-- struct DiscordWebhookConfig (L226): {name: String, webhook_url: String, events: Vec<NotificationEvent>, domains: Vec<String>, mentions: Vec<Mention>, language: Option<String>}
-- enum NtfyPriority [rename_all=snake_case] (L258): Min | Low | Default | High | Urgent
-- struct NtfyConfig (L280): {name: String, server_url: String, topic: String, access_token: Option<String>, username: Option<String>, password: Option<String>, priority: NtfyPriority, tags: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
-- struct SlackConfig (L322): {name: String, webhook_url: String, mentions: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
-- struct MatrixConfig (L348): {name: String, homeserver_url: String, access_token: String, room_id: String, mentions: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
-- enum WebhookMethod [rename_all=UPPERCASE] (L378): Post | Put
-- struct GenericWebhookConfig (L388): {name: String, url: String, method: WebhookMethod, headers: BTreeMap<String, String>, secret: Option<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
-- enum SmtpTls [rename_all=snake_case] (L547): Tls | Starttls | None
-- struct EmailConfig (L563): {name: String, smtp_host: String, smtp_port: u16, tls: SmtpTls, username: Option<String>, password: Option<String>, from: String, to: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
-- enum DetectionMode [rename_all=snake_case] (L729): Baseline | Fixed
-- struct AttackDetectionConfig (L784): {mode: DetectionMode, min_rps: u64, baseline_multiplier: Ratio, blocked_ratio: Ratio, xdp_min_pps: u64, start_after_secs: u32, end_after_secs: u32, update_every_secs: u32, overrides: BTreeMap<String, DetectionOverride>}
-- struct DetectionOverride (L817): {mode: Option<DetectionMode>, min_rps: Option<u64>, baseline_multiplier: Option<Ratio>, blocked_ratio: Option<Ratio>}
+- struct NotificationsConfig (L20): {discord: Vec<DiscordWebhookConfig>, ntfy: Vec<NtfyConfig>, email: Vec<EmailConfig>, slack: Vec<SlackConfig>, matrix: Vec<MatrixConfig>, generic_webhooks: Vec<GenericWebhookConfig>, attack_detection: AttackDetectionConfig, blocked_share: BlockedShareConfig, language: String}
+- enum NotificationEvent [rename_all=snake_case] (L62): AttackL7 | AttackL3 | CertRenewalFailed | CertExpiring | NodeDown | ClusterSync | XdpNotEnforced | TelemetryDown | FeedUpdateFailed | FeedHeld | UnderAttackOn | UnderAttackOff | BlockedShare
+- struct DiscordWebhookConfig (L232): {name: String, webhook_url: String, events: Vec<NotificationEvent>, domains: Vec<String>, mentions: Vec<Mention>, language: Option<String>}
+- enum NtfyPriority [rename_all=snake_case] (L264): Min | Low | Default | High | Urgent
+- struct NtfyConfig (L286): {name: String, server_url: String, topic: String, access_token: Option<String>, username: Option<String>, password: Option<String>, priority: NtfyPriority, tags: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- struct SlackConfig (L328): {name: String, webhook_url: String, mentions: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- struct MatrixConfig (L354): {name: String, homeserver_url: String, access_token: String, room_id: String, mentions: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- enum WebhookMethod [rename_all=UPPERCASE] (L384): Post | Put
+- struct GenericWebhookConfig (L394): {name: String, url: String, method: WebhookMethod, headers: BTreeMap<String, String>, secret: Option<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- enum SmtpTls [rename_all=snake_case] (L553): Tls | Starttls | None
+- struct EmailConfig (L569): {name: String, smtp_host: String, smtp_port: u16, tls: SmtpTls, username: Option<String>, password: Option<String>, from: String, to: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- enum DetectionMode [rename_all=snake_case] (L735): Baseline | Fixed
+- enum BlockedShareMode [rename_all=snake_case] (L790): Off | Panel | Notify
+- struct BlockedShareConfig (L805): {mode: BlockedShareMode, percent: u8, hours: u32}
+- struct AttackDetectionConfig (L841): {mode: DetectionMode, min_rps: u64, baseline_multiplier: Ratio, blocked_ratio: Ratio, xdp_min_pps: u64, start_after_secs: u32, end_after_secs: u32, update_every_secs: u32, overrides: BTreeMap<String, DetectionOverride>}
+- struct DetectionOverride (L874): {mode: Option<DetectionMode>, min_rps: Option<u64>, baseline_multiplier: Option<Ratio>, blocked_ratio: Option<Ratio>}
 
 ### ditchddos-l7/src/config/panel.rs
 - enum PanelTheme [rename_all=snake_case] (L4): Dark | Oled | Light

@@ -174,7 +174,7 @@ with XDP, the ACME ones only for ACME domains.
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `ditchddos_bans_active` | gauge | `preset` | Live bans by the preset that issued them. |
-| `ditchddos_xdp_enforced` | gauge | — | 1 while an attached XDP program drops banned addresses, 0 while L7 rejects them itself. |
+| `ditchddos_xdp_enforced` | gauge | — | 1 while XDP drops banned addresses on any interface, 0 while it runs on none and L7 rejects them itself. |
 | `ditchddos_xdp_packets_total` | counter | `verdict` | Packets XDP let through, since its maps were created. |
 | `ditchddos_xdp_dropped_packets_total` | counter | `preset` | Packets XDP dropped by preset, since its maps were created. |
 | `ditchddos_xdp_observed_packets_total` | counter | `preset` | Packets a preset that only observes would have dropped, since the maps were created. |

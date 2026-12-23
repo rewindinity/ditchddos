@@ -1,9 +1,11 @@
 import { api } from "../api.js";
 import { addBanDialog } from "../bans.js";
 import { clear, el } from "../dom.js";
+import { ruleCell, ruleName, rulePage } from "../explain.js";
 import { dateTime } from "../format.js";
 import {
   actionName,
+  advanced,
   button,
   confirmDialog,
   empty,
@@ -104,6 +106,18 @@ function addJa4(row) {
       toast(t("Fingerprint added"));
     },
   });
+}
+
+// Why the request got its answer, in words, with the way to the setting behind it.
+function reason(row) {
+  const id = row.matched_rule_id;
+  if (!id || row.action_taken === "pass") return "";
+  const page = rulePage(id);
+  return el(
+    "p.log-reason",
+    el("strong", `${actionName(row.action_taken)}: ${ruleName(id)}`),
+    page && el("a", { href: `#/d/${encodeURIComponent(row.domain)}/${page}` }, t("Open this setting")),
+  );
 }
 
 function detailRow(row) {
@@ -247,8 +261,8 @@ function quickActions(row, sets) {
 }
 
 // The request log, for every domain or one. With `domain`, its filter is fixed.
-export function logViewer({ domain = null } = {}) {
-  const filters = { domain: domain ?? "", ip: "", path: "", country: "", asn: "", action: "", rule: "" };
+export function logViewer({ domain = null, ip = "" } = {}) {
+  const filters = { domain: domain ?? "", ip, path: "", country: "", asn: "", action: "", rule: "" };
   const results = el("div");
   const message = el("div");
   const more = el("div");
@@ -272,15 +286,15 @@ export function logViewer({ domain = null } = {}) {
           cell: (row) => (row.proxy_ip ? el("span", row.client_ip, el("span.hint", t(" via {proxy}", { proxy: row.proxy_ip }))) : row.client_ip),
         },
         { title: t("Country"), cell: (row) => row.country_code ?? "" },
-        { title: "AS", mono: true, cell: (row) => row.asn ?? "" },
         {
           title: t("Request"),
           cell: (row) =>
             el(
               "details.log-request",
               el("summary", el("span.mono", `${row.method} ${row.url_path}`)),
-              detailRow(row),
+              reason(row),
               quickActions(row, sets),
+              detailRow(row),
             ),
         },
         {
@@ -288,7 +302,7 @@ export function logViewer({ domain = null } = {}) {
           cell: (row) =>
             el("span.log-result", { "data-action": row.action_taken }, `${actionName(row.action_taken)}, ${row.status_code}`),
         },
-        { title: t("Rule"), mono: true, cell: (row) => row.matched_rule_id ?? "" },
+        { title: t("Reason"), cell: (row) => ruleCell(row.matched_rule_id) },
         {
           title: "",
           cell: (row) =>
@@ -347,13 +361,22 @@ export function logViewer({ domain = null } = {}) {
     }
     form.replaceChildren(
       !domain && field(t("Domain"), select("", [["", t("Any domain")], ...domains.map(({ domain: entry }) => [entry.domain, entry.domain])], set("domain"))),
-      field(t("IP or subnet"), input("", set("ip"), { class: "input mono" })),
+      field(t("Result"), select("", ACTIONS, (value) => {
+        filters.action = value;
+        search();
+      })),
+      field(t("IP or subnet"), input(filters.ip, set("ip"), { class: "input mono" })),
       field(t("Path contains"), input("", set("path"), { class: "input mono" })),
-      field(t("Country"), input("", set("country"), { maxlength: 8, placeholder: "DE" })),
-      field("AS", input("", set("asn"), { class: "input mono", maxlength: 12, placeholder: "AS16509" })),
-      field(t("Action"), select("", ACTIONS, set("action"))),
-      field(t("Rule"), input("", set("rule"), { class: "input mono" })),
       el("button.button.button-primary", { type: "submit" }, t("Search")),
+      advanced(
+        t("More filters"),
+        el(
+          "div.field-grid",
+          field(t("Country"), input("", set("country"), { maxlength: 8, placeholder: "DE" })),
+          field("AS", input("", set("asn"), { class: "input mono", maxlength: 12, placeholder: "AS16509" })),
+          field(t("Rule"), input("", set("rule"), { class: "input mono", placeholder: "bot:cli-tool" })),
+        ),
+      ),
     );
     await search();
   }

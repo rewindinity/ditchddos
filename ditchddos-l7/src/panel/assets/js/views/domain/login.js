@@ -1,5 +1,5 @@
 import { el } from "../../dom.js";
-import { button, field, input, notice, numberInput, section, segmented, select, verdictControl } from "../../ui.js";
+import { button, durationInput, field, input, notice, numberInput, section, segmented, select, verdictControl } from "../../ui.js";
 import { count } from "../../format.js";
 import { t } from "../../i18n.js";
 
@@ -70,6 +70,7 @@ export function loginSection(view, touch, redraw) {
       set("mode")(value);
       redraw();
     }, t("Login protection")),
+    login.mode === "off" && login.endpoints.length === 0 ? "" : [
     login.mode === "observe" ? notice("info", t("Only observing"), t("{n} sign-ins would have been stopped since the start.", { n: count(observed) })) : "",
     el("div.field-groups", endpoints),
     button(t("Add a sign-in address"), () => {
@@ -82,8 +83,9 @@ export function loginSection(view, touch, redraw) {
       field(t("Failures of one account"), numberInput(login.account_failures, set("account_failures"), { min: 0 }), t("From any address. 0 switches this off.")),
       field(t("Then"), verdictControl(login.account_action, set("account_action"), t("After too many failures of one account"), { allow: ["challenge", "js", "captcha", "drop"] }), t("Refusing lets anyone lock an account out by failing on it; a challenge does not.")),
       field(t("Failures of one client"), numberInput(login.client_failures, set("client_failures"), { min: 0 }), t("On any account. 0 switches this off.")),
-      field(t("Then"), verdictControl(login.client_action, set("client_action"), t("After too many failures of one client"), { defaultBanSecs: waf.rate_limit.hard_limit_ban_secs, allow: ["challenge", "js", "captcha", "drop", "full-drop"] })),
-      field(t("Counted over (seconds)"), numberInput(login.window_secs, set("window_secs"), { min: 1, max: 86400 })),
+      field(t("Then"), verdictControl(login.client_action, set("client_action"), t("After too many failures of one client"), { allow: ["challenge", "js", "captcha", "drop", "full-drop"] })),
+      field(t("Counted over"), durationInput(login.window_secs, set("window_secs"), { min: 1 })),
     ),
+    ],
   );
 }

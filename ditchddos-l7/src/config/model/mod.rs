@@ -172,6 +172,7 @@ impl DitchConfig {
                 matrix: local.notifications.matrix.clone(),
                 generic_webhooks: local.notifications.generic_webhooks.clone(),
                 language: local.notifications.language.clone(),
+                blocked_share: local.notifications.blocked_share,
                 ..self.notifications
             },
             ..self

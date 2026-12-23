@@ -928,7 +928,8 @@ fn l7_reads_live_bans_and_whether_xdp_drops_them() {
     ban(&maps, "192.0.2.31", Duration::ZERO, BanPreset::DitchDdos);
     let enforced = maps.bans(LISTED).enforced;
 
-    assert_eq!(maps.is_enforcing(), enforced);
+    assert_eq!(maps.is_filtering(), enforced);
+    assert!(enforced || !maps.is_enforcing());
     assert_eq!(maps.live_ban(ip("192.0.2.30")), Some(BanPreset::RateLimit));
     assert_eq!(
         maps.live_ban(ip("::ffff:192.0.2.30")),

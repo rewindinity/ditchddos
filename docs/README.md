@@ -7,6 +7,7 @@ DitchDDoS has two layers with their own documentation, and this folder for the s
 | Document | For whom | Contents |
 |---|---|---|
 | [getting-started.md](getting-started.md) | Everyone | Requirements, install, first setup, first domain, the emergency switch |
+| [homelab.md](homelab.md) | Beginners | One server and a few sites: setup, everyday tasks in the panel and on the command line |
 | [architecture.md](architecture.md) | Operators, contributors | How L3 and L7 work together, request and packet paths, clusters, where state lives |
 | [development.md](development.md) | Contributors | Repository layout, building, tests, code map, OpenAPI, CI and releases |
 

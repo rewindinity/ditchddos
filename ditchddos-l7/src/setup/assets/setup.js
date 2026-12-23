@@ -1,6 +1,6 @@
 import { clear, el, svg } from "./dom.js";
 import { LANGUAGES, language, rememberLanguage, t, tn } from "./i18n.js";
-import { field, input, linesInput, notice, numberInput, segmented, select, toggle } from "./ui.js";
+import { advanced, field, input, linesInput, notice, numberInput, segmented, select, toggle } from "./ui.js";
 
 const app = document.getElementById("app");
 
@@ -35,21 +35,28 @@ let answers = null;
 let current = 0;
 let repeatPassword = "";
 
+let quick = true;
+
 const runsPanel = () => answers.role !== "waf-only";
 const runsWaf = () => answers.role !== "panel-only";
 const isIp = (host) => /^[0-9.]+$/.test(host) || host.includes(":");
 
+// Quick setup asks only what has no good default; the full one asks for everything.
+const full = (show) => () => !quick && show();
+const always = () => true;
+
 const STEPS = [
-  { title: t("Role"), show: () => true, draw: drawRole },
+  { title: t("Kind of setup"), show: always, draw: drawKind },
+  { title: t("Role"), show: full(always), draw: drawRole },
   { title: t("Panel address"), show: runsPanel, draw: drawPanelAddress, check: checkPanelAddress },
-  { title: t("Panel TLS"), show: runsPanel, draw: drawPanelTls },
+  { title: t("Panel TLS"), show: full(runsPanel), draw: drawPanelTls },
   { title: t("Admin account"), show: runsPanel, draw: drawAdmin, check: checkAdmin },
-  { title: t("Certificate renewal"), show: () => true, draw: drawRenewal },
-  { title: t("Statistics"), show: () => true, draw: drawStatistics },
-  { title: t("Cluster"), show: () => true, draw: drawCluster },
-  { title: t("Notifications"), show: runsPanel, draw: drawNotifications },
+  { title: t("Certificate renewal"), show: full(always), draw: drawRenewal },
+  { title: t("Statistics"), show: full(always), draw: drawStatistics },
+  { title: t("Cluster"), show: full(always), draw: drawCluster },
+  { title: t("Notifications"), show: full(runsPanel), draw: drawNotifications },
   { title: t("First protected domain"), show: runsPanel, draw: drawDomain },
-  { title: t("Summary"), show: () => true, draw: drawSummary },
+  { title: t("Summary"), show: always, draw: drawSummary },
 ];
 
 function visibleSteps() {
@@ -58,6 +65,27 @@ function visibleSteps() {
 
 function result(kind, title, body) {
   return notice(kind, title, body);
+}
+
+function drawKind() {
+  const hint = el("p.hint");
+  const drawHint = () => {
+    hint.textContent = quick
+      ? t("Four short steps: the panel's address, your account, a first domain and a summary. Everything else gets sensible defaults, and you can change it in the panel later.")
+      : t("Asks about everything: the node's role, certificates, statistics, a cluster and notifications.");
+  };
+  drawHint();
+  return [
+    field(t("How do you want to set it up?"), segmented(quick ? "quick" : "full", [
+      ["quick", t("Quick (recommended)")],
+      ["full", t("Every setting")],
+    ], (value) => {
+      quick = value === "quick";
+      drawHint();
+      drawSteps();
+    }, t("Kind of setup"))),
+    hint,
+  ];
 }
 
 function drawRole() {
@@ -106,13 +134,13 @@ function drawPanelAddress() {
       answers.panel.host = value.trim();
     }, { placeholder: state.detected.hostname ?? "panel.example.com", spellcheck: "false" }),
     t("The name browsers use to reach the panel. An IP address takes a self-signed certificate.")),
-    field(t("Bind address"), input(answers.panel.bind, (value) => { answers.panel.bind = value.trim(); }, {
+    advanced(t("Listening address and who may connect"), field(t("Bind address"), input(answers.panel.bind, (value) => { answers.panel.bind = value.trim(); }, {
       spellcheck: "false",
     }), t("Ports 80 and 443 stay with the WAF.")),
     field(t("Who may open the panel"), linesInput(answers.panel.allowed_networks, (value) => { answers.panel.allowed_networks = value; }, {
       rows: 3,
       spellcheck: "false",
-    }), t("Addresses or CIDRs, one per line; filled in with the network this browser connects from. Empty lets anyone. Loopback always may, so an SSH tunnel still works.")),
+    }), t("Addresses or CIDRs, one per line; filled in with the network this browser connects from. Empty lets anyone. Loopback always may, so an SSH tunnel still works."))),
     hostWarning,
   ];
 }
@@ -551,6 +579,8 @@ async function start() {
     return;
   }
   answers = state.answers;
+  // A worker has no panel to finish the rest in.
+  quick = answers.role !== "waf-only";
   render();
 }
 

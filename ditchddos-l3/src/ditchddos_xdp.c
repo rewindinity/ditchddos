@@ -250,60 +250,128 @@ static void fail(const char *format, ...)
 	exit(1);
 }
 
+static const char short_help[] =
+	"ditchddos-xdp: drops attack packets before they reach this server\n"
+	"\n"
+	"Everyday commands:\n"
+	"  status                    what is attached, and what it dropped\n"
+	"  bans                      who is banned\n"
+	"  ban IP [SECONDS]          ban an address; without SECONDS until unbanned\n"
+	"  unban IP                  let an address back in\n"
+	"  firewall status           which ports are open\n"
+	"  attach IFACE              start filtering a network card, such as eth0\n"
+	"  detach                    stop filtering\n"
+	"\n"
+	"More: limits, SYN proxy, QUIC, protected services, captures\n"
+	"  ditchddos-xdp help all    every command and option\n"
+	"  ditchddos-xdp help NAME   one command, such as firewall\n"
+	"\n"
+	"Locked out of this server? ditchddos-off turns all filtering off.\n";
+
+static const char full_help[] =
+	"usage: ditchddos-xdp [-d pin_dir] COMMAND\n"
+	"  attach [-o object] [-P preset,...|none] [-B] [-L] [-g group] [-m 1|2|4|8|16] IFACE...\n"
+	"  detach [IFACE...]\n"
+	"  status\n"
+	"  limit [NAME VALUE]...\n"
+	"  guard [pps|pps_burst|ban_after|ban_window_secs|ban_secs VALUE]...   (0 = off)\n"
+	"  amp add|del PORT\n"
+	"  preset NAME on|off|observe    (observe counts what it would drop)\n"
+	"  ban IP [SECONDS] [ditchddos|ratelimit|manual]   (0 or no SECONDS = permanent)\n"
+	"  unban IP\n"
+	"  bans\n"
+	"  flush ditchddos|ratelimit|manual\n"
+	"  cidr add pass|trust|geoblock|malicious|asn|manual PREFIX [SET_ID]\n"
+	"  cidr del PREFIX\n"
+	"  cidr load pass|trust|geoblock|malicious|asn|manual SET_ID FILE\n"
+	"  synproxy on|off|auto|status\n"
+	"  synproxy budget PPS [BURST]   (0 = unlimited)\n"
+	"  synproxy validated PPS [BURST]  (SYNs per validated address that skip it)\n"
+	"  synproxy port add|del PORT\n"
+	"  quic on|off|status\n"
+	"  quic ports PORT...\n"
+	"  quic initial PPS [BURST]\n"
+	"  quic unknown PPS [BURST]      (0 drops versions other than 1 and 2)\n"
+	"  quic cid PPS [BURST]          (packets per connection ID we issued)\n"
+	"  firewall status|list|confirm\n"
+	"  firewall mode no_block|allow_selected|deny_selected\n"
+	"  firewall ssh PORT [-f]        (enforces; -f without a listener on PORT)\n"
+	"  firewall icmp allow|limit|deny\n"
+	"  firewall allow|deny tcp|udp|tcp_udp PORT[-PORT] [SOURCE]\n"
+	"  firewall del tcp|udp|tcp_udp PORT[-PORT] [SOURCE]\n"
+	"  firewall admin add|del PREFIX (passes every rule)\n"
+	"  target list\n"
+	"  target add PROFILE PREFIX [tcp|udp|tcp_udp [PORT[-PORT]]]\n"
+	"  target del PREFIX\n"
+	"  target profile PROFILE [SETTING VALUE]...  (limits, guard, presets on|off|host,\n"
+	"          observe|ignore_lists|allow_only|syn_reset|no_tcp_state on|off)\n"
+	"  target allow|deny|unlist PROFILE PREFIX    (sources, for this target alone)\n"
+	"  service list\n"
+	"  service port add NAME PORT[-PORT]\n"
+	"  service port del tcp|udp PORT[-PORT]\n"
+	"  service NAME rate|packets|total PER_SECOND [BURST]   (0 = off)\n"
+	"  tcpstate on|off|observe|status\n"
+	"  tcpstate budget PPS [BURST]   (segments of no connection that still pass)\n"
+	"  signature list|clear\n"
+	"  capture -w FILE|- [-s SECONDS] [-d drop|pass|both] [-P preset] [-p port] [-r proto]\n"
+	"          [-n one_in] [-m max_pps]   (pcap, the first 128 bytes of each packet)\n"
+	"  -B: do not trust local address space, for untrusted private segments\n"
+	"  -L: attach the TC programs through clsact even where tcx exists\n"
+	"  -g: group that may open the pins (default: " SERVICE_GROUP " if it exists)\n"
+	"  -m: divide the ban and rate tables, about 360 MB whole (default: by the RAM size)\n";
+
+/* The command being parsed, so that a mistake in it shows its own lines and not everyone's. */
+static const char *current_command;
+
+/* Prints the lines of one command, each with its continuation lines, or returns 0 without any. */
+static int command_help(FILE *out, const char *command)
+{
+	size_t length = strlen(command);
+	const char *line = full_help;
+	int found = 0, inside = 0;
+
+	while (length && *line) {
+		const char *end = strchr(line, '\n') + 1;
+		int continues = !strncmp(line, "   ", 3);
+
+		if (!continues)
+			inside = !strncmp(line, "  ", 2) && !strncmp(line + 2, command, length) &&
+				 (line[2 + length] == ' ' || line[2 + length] == '\n');
+		/* The options at the end of the list are all of `attach`. */
+		if (!strncmp(line, "  -", 3))
+			inside = !strcmp(command, "attach");
+		if (inside) {
+			if (!found++)
+				fputs("usage: ditchddos-xdp [-d pin_dir] COMMAND\n", out);
+			fwrite(line, 1, (size_t)(end - line), out);
+		}
+		line = end;
+	}
+	return found;
+}
+
 static void usage(void)
 {
-	fputs("usage: ditchddos-xdp [-d pin_dir] COMMAND\n"
-	      "  attach [-o object] [-P preset,...|none] [-B] [-L] [-g group] [-m 1|2|4|8|16] IFACE...\n"
-	      "  detach [IFACE...]\n"
-	      "  status\n"
-	      "  limit [NAME VALUE]...\n"
-	      "  guard [pps|pps_burst|ban_after|ban_window_secs|ban_secs VALUE]...   (0 = off)\n"
-	      "  amp add|del PORT\n"
-	      "  preset NAME on|off|observe    (observe counts what it would drop)\n"
-	      "  ban IP [SECONDS] [ditchddos|ratelimit|manual]   (0 or no SECONDS = permanent)\n"
-	      "  unban IP\n"
-	      "  bans\n"
-	      "  flush ditchddos|ratelimit|manual\n"
-	      "  cidr add pass|trust|geoblock|malicious|asn|manual PREFIX [SET_ID]\n"
-	      "  cidr del PREFIX\n"
-	      "  cidr load pass|trust|geoblock|malicious|asn|manual SET_ID FILE\n"
-	      "  synproxy on|off|auto|status\n"
-	      "  synproxy budget PPS [BURST]   (0 = unlimited)\n"
-	      "  synproxy validated PPS [BURST]  (SYNs per validated address that skip it)\n"
-	      "  synproxy port add|del PORT\n"
-	      "  quic on|off|status\n"
-	      "  quic ports PORT...\n"
-	      "  quic initial PPS [BURST]\n"
-	      "  quic unknown PPS [BURST]      (0 drops versions other than 1 and 2)\n"
-	      "  quic cid PPS [BURST]          (packets per connection ID we issued)\n"
-	      "  firewall status|list|confirm\n"
-	      "  firewall mode no_block|allow_selected|deny_selected\n"
-	      "  firewall ssh PORT [-f]        (enforces; -f without a listener on PORT)\n"
-	      "  firewall icmp allow|limit|deny\n"
-	      "  firewall allow|deny tcp|udp|tcp_udp PORT[-PORT] [SOURCE]\n"
-	      "  firewall del tcp|udp|tcp_udp PORT[-PORT] [SOURCE]\n"
-	      "  firewall admin add|del PREFIX (passes every rule)\n"
-	      "  target list\n"
-	      "  target add PROFILE PREFIX [tcp|udp|tcp_udp [PORT[-PORT]]]\n"
-	      "  target del PREFIX\n"
-	      "  target profile PROFILE [SETTING VALUE]...  (limits, guard, presets on|off|host,\n"
-	      "          observe|ignore_lists|allow_only|syn_reset|no_tcp_state on|off)\n"
-	      "  target allow|deny|unlist PROFILE PREFIX    (sources, for this target alone)\n"
-	      "  service list\n"
-	      "  service port add NAME PORT[-PORT]\n"
-	      "  service port del tcp|udp PORT[-PORT]\n"
-	      "  service NAME rate|packets|total PER_SECOND [BURST]   (0 = off)\n"
-	      "  tcpstate on|off|observe|status\n"
-	      "  tcpstate budget PPS [BURST]   (segments of no connection that still pass)\n"
-	      "  signature list|clear\n"
-	      "  capture -w FILE|- [-s SECONDS] [-d drop|pass|both] [-P preset] [-p port] [-r proto]\n"
-	      "          [-n one_in] [-m max_pps]   (pcap, the first 128 bytes of each packet)\n"
-	      "  -B: do not trust local address space, for untrusted private segments\n"
-	      "  -L: attach the TC programs through clsact even where tcx exists\n"
-	      "  -g: group that may open the pins (default: " SERVICE_GROUP " if it exists)\n"
-	      "  -m: divide the ban and rate tables, about 360 MB whole (default: by the RAM size)\n",
-	      stderr);
+	if (!current_command) {
+		fputs(short_help, stderr);
+	} else if (!command_help(stderr, current_command)) {
+		fprintf(stderr, "unknown command: %s\n\n", current_command);
+		fputs(short_help, stderr);
+	}
 	exit(2);
+}
+
+static int cmd_help(int argc, char **argv)
+{
+	if (argc < 2) {
+		fputs(short_help, stdout);
+	} else if (!strcmp(argv[1], "all")) {
+		fputs(full_help, stdout);
+	} else if (!command_help(stdout, argv[1])) {
+		fprintf(stderr, "unknown command: %s\n", argv[1]);
+		return 2;
+	}
+	return 0;
 }
 
 static void pin_path(char *path, size_t size, const char *name)
@@ -3322,6 +3390,8 @@ int main(int argc, char **argv)
 	const char *command;
 	int opt;
 
+	if (argc > 1 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")))
+		return cmd_help(1, argv);
 	while ((opt = getopt(argc, argv, "+d:")) != -1) {
 		if (opt == 'd')
 			pin_dir = optarg;
@@ -3334,6 +3404,9 @@ int main(int argc, char **argv)
 	command = argv[optind];
 	argc -= optind;
 	argv += optind;
+	if (!strcmp(command, "help"))
+		return cmd_help(argc, argv);
+	current_command = command;
 
 	if (!strcmp(command, "attach"))
 		return cmd_attach(argc, argv);

@@ -841,9 +841,8 @@ async fn the_control_socket_runs_every_feed_and_reports_each() {
     let control = ControlServer::start_with(
         &socket,
         ControlTargets {
-            acme: None,
             feeds: Some(node.feeds.clone()),
-            under_attack: None,
+            ..ControlTargets::default()
         },
     )
     .await

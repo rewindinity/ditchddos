@@ -3,7 +3,8 @@ import { clear, el, icon } from "./dom.js";
 import { getPasskey, passkeyError, passkeysAvailable } from "./passkey.js";
 import { language, LANGUAGES, t, tn } from "./i18n.js";
 import { adopt, keepInBrowser, choose, chooseLanguage, current, darkVariant } from "./theme.js";
-import { confirmDialog, failure, field, input, pill, select } from "./ui.js";
+import { openSearch } from "./search.js";
+import { confirmDialog, expertView, failure, field, input, pill, select, viewSwitch } from "./ui.js";
 import * as account from "./views/account.js";
 import * as activity from "./views/activity.js";
 import * as analytics from "./views/analytics.js";
@@ -38,13 +39,15 @@ import { loadNodeNames } from "./nodes.js";
 
 const BADGE_REFRESH_MS = 30_000;
 
-// [route, label, icon, module]
+// [route, label, icon, module]. The simple view keeps the pages of MORE in a folded group of their
+// own; the expert view shows every group in full.
 const GLOBAL_NAV = [
   [null, [
     ["overview", t("Overview"), "bx-grid-alt", overview],
     ["domains", t("Domains"), "bx-globe", domains],
   ]],
   [t("Security"), [
+    ["bans", t("Blocked addresses"), "bx-block", firewall],
     ["xdp", t("Network firewall"), "bx-chip", firewall],
     ["streams", t("TCP and UDP streams"), "bx-transfer", streams],
     ["ipsets", t("IP sets"), "bx-network-chart", ipsets],
@@ -73,7 +76,7 @@ const DOMAIN_NAV = [
     ["overview", t("Overview"), "bx-grid-alt", domainOverview],
   ]],
   [t("Security"), [
-    ["waf", t("WAF rules"), "bx-shield-quarter", domainWaf],
+    ["waf", t("Security rules"), "bx-shield-quarter", domainWaf],
     ["challenge", t("Challenges"), "bx-key", domainChallenge],
     ["api", t("API protection"), "bx-code-curly", domainApi],
     ["access", t("Access gate"), "bx-id-card", domainAccess],
@@ -93,9 +96,15 @@ const DOMAIN_NAV = [
   ]],
 ];
 
+const GLOBAL_MORE = new Set(["streams", "ipsets", "threats", "activity", "clusters"]);
+const DOMAIN_MORE = new Set(["api", "access", "edge"]);
+
+// Entries of the menu that open a tab of another page.
+const NAV_TABS = { bans: "xdp/bans" };
+
 // The API area each page reads; a panel user sees only the pages their permissions reach.
 const GLOBAL_AREAS = {
-  overview: "stats", domains: "domains", ipsets: "datasets", threats: "threats", xdp: "xdp",
+  overview: "stats", domains: "domains", ipsets: "datasets", threats: "threats", xdp: "xdp", bans: "xdp",
   certificates: "certificates", check: "simulation", analytics: "stats", reports: "reports",
   activity: "activity", notifications: "notifications", backup: "backup", settings: "settings",
   clusters: "system", streams: "settings",
@@ -128,6 +137,7 @@ const LEGACY = {
   edge: (name) => (name ? domainHref(name, "edge") : "#/domains"),
   domains: (name) => (name && name !== "new" ? domainHref(name) : null),
   firewall: () => "#/xdp",
+  bans: () => "#/xdp/bans",
   logs: () => "#/analytics",
 };
 
@@ -137,6 +147,7 @@ let unsaved = false;
 let currentHash = "";
 let frame = null;
 let domainNames = [];
+let lastDomain = null;
 
 window.addEventListener("dirty", (event) => {
   unsaved = event.detail;
@@ -271,26 +282,65 @@ function showLogin(message) {
   user.focus();
 }
 
-function navLinks(nav, href) {
+function navLinks(nav, href, more) {
   const links = [];
-  const groups = nav.map(([label, items]) =>
-    el(
-      "div.nav-group",
-      label && el("p.nav-label", label),
-      items.map(([key, text, iconName]) => {
-        const link = el(
-          "a.nav-link",
-          { href: href(key), "data-view": key, title: text, "aria-label": text },
-          icon(iconName),
-          el("span", text),
-        );
-        links.push(link);
-        return link;
-      }),
-    ),
-  );
+  const draw = ([key, text, iconName]) => {
+    const link = el(
+      "a.nav-link",
+      { href: href(key), "data-view": key, title: text, "aria-label": text },
+      icon(iconName),
+      el("span", text),
+    );
+    links.push(link);
+    return link;
+  };
+  const group = (label, items) => el("div.nav-group", label && el("p.nav-label", label), items.map(draw));
+  if (expertView()) return { groups: nav.map(([label, items]) => group(label, items)), links };
+
+  const extra = flat(nav).filter(([key]) => more.has(key));
+  const groups = nav
+    .map(([label, items]) => [label, items.filter(([key]) => !more.has(key))])
+    .filter(([, items]) => items.length > 0)
+    .map(([label, items]) => group(label, items));
+  if (extra.length > 0) {
+    groups.push(el(
+      "details.nav-group.nav-more",
+      el("summary.nav-link", { title: t("More tools"), "aria-label": t("More tools") }, icon("bx-dots-horizontal-rounded"), el("span", t("More tools"))),
+      extra.map(draw),
+    ));
+  }
   return { groups, links };
 }
+
+function sidebarFoot(frame) {
+  return el(
+    "div.sidebar-foot",
+    el("div.view-switch", { title: t("Simple folds the settings most people never need. Nothing is turned off by it.") }, viewSwitch()),
+    el("p", t("Node"), " ", el("strong", frame.session.node_id ?? "")),
+  );
+}
+
+// The pages this user may open, for the search, around the domain that is open or the only one.
+function searchScope() {
+  const route = parseHash();
+  const own = flat(reachable(DOMAIN_NAV, "domain")).map(([key, label, glyph]) => [key, label, glyph]);
+  const global = [...flat(reachable(GLOBAL_NAV, "global")), ...GLOBAL_HIDDEN].map(([key, label, glyph]) => [key, label, glyph]);
+  return {
+    domain: route.context === "domain" ? route.domain : lastDomain ?? domainNames[0] ?? null,
+    domains: domainNames,
+    global,
+    own,
+  };
+}
+
+window.addEventListener("keydown", (event) => {
+  if (!frame || document.querySelector("dialog[open]")) return;
+  const typing = event.target instanceof Element && event.target.closest("input, textarea, select");
+  if (((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") || (event.key === "/" && !typing)) {
+    event.preventDefault();
+    openSearch(searchScope());
+  }
+});
 
 function shell(session) {
   const sidebar = el("aside.sidebar", { id: "sidebar", "aria-label": t("Navigation") });
@@ -341,6 +391,13 @@ function shell(session) {
         menuButton,
         crumbs,
         el(
+          "button.search-button",
+          { type: "button", "aria-label": t("Search the panel"), title: t("Search the panel"), onclick: () => openSearch(searchScope()) },
+          icon("bx-search"),
+          el("span", t("Search or jump to…")),
+          el("kbd", "Ctrl K"),
+        ),
+        el(
           "div.topbar-end",
           uaChip,
           languagePicker({ save: true }),
@@ -387,17 +444,17 @@ function closeButton(frame) {
 }
 
 function drawGlobalSidebar(frame) {
-  const { groups, links } = navLinks(reachable(GLOBAL_NAV, "global"), (key) => `#/${key}`);
+  const { groups, links } = navLinks(reachable(GLOBAL_NAV, "global"), (key) => `#/${NAV_TABS[key] ?? key}`, GLOBAL_MORE);
   frame.sidebar.replaceChildren(
     el("div.sidebar-head", brand(), closeButton(frame)),
     el("nav.side-nav", groups),
-    el("div.sidebar-foot", el("span", t("Node")), el("strong", frame.session.node_id ?? "")),
+    sidebarFoot(frame),
   );
   frame.links = links;
 }
 
 function drawDomainSidebar(frame, name) {
-  const { groups, links } = navLinks(reachable(DOMAIN_NAV, "domain"), (key) => domainHref(name, key));
+  const { groups, links } = navLinks(reachable(DOMAIN_NAV, "domain"), (key) => domainHref(name, key), DOMAIN_MORE);
   const names = domainNames.includes(name) ? domainNames : [name, ...domainNames];
   const switcher = select(name, names.map((entry) => [entry, entry]), (value) => {
     const view = parseHash().name;
@@ -413,7 +470,7 @@ function drawDomainSidebar(frame, name) {
       frame.domainState,
     ),
     el("nav.side-nav", groups),
-    el("div.sidebar-foot", el("span", t("Node")), el("strong", frame.session.node_id ?? "")),
+    sidebarFoot(frame),
   );
   frame.links = links;
 }
@@ -466,7 +523,7 @@ function drawUnderAttack() {
     const row = rows.find((entry) => entry.domain === frame.domain);
     const attacked = Boolean(row && isActive(row));
     frame.domainState.replaceChildren(
-      attacked ? pill("bad", t("Under Attack")) : frame.paused ? pill("warn", t("Protection paused")) : pill("good", t("Protected")),
+      attacked ? pill("bad", t("Under Attack")) : frame.paused ? pill("warn", t("Protection paused")) : "",
     );
   }
 }
@@ -492,13 +549,35 @@ window.addEventListener("domains-changed", async () => {
     drawDomainState(frame, route.domain);
   }
 });
+window.addEventListener("view-changed", () => {
+  if (!frame) return;
+  const route = parseHash();
+  if (frame.context === "domain") {
+    drawDomainSidebar(frame, route.domain);
+    drawUnderAttack();
+  } else {
+    drawGlobalSidebar(frame);
+  }
+  markCurrent(frame, route.name);
+});
+window.addEventListener("tab-changed", () => {
+  if (frame) markCurrent(frame, parseHash().name);
+});
 // Automatic activations happen without anyone here, so the badge looks again on its own.
 setInterval(refreshUnderAttack, BADGE_REFRESH_MS);
 
 function markCurrent(frame, name) {
+  const { context, params } = parseHash();
+  const tab = context === "global" && Object.entries(NAV_TABS).find(([, path]) => path === `${name}/${params[0]}`);
+  const wanted = tab ? tab[0] : name;
   for (const link of frame.links) {
-    if (link.dataset.view === name) link.setAttribute("aria-current", "page");
-    else link.removeAttribute("aria-current");
+    if (link.dataset.view === wanted) {
+      link.setAttribute("aria-current", "page");
+      const folded = link.closest("details");
+      if (folded) folded.open = true;
+    } else {
+      link.removeAttribute("aria-current");
+    }
   }
 }
 
@@ -528,6 +607,7 @@ async function route() {
 
   if (frame.context !== parsed.context || frame.domain !== parsed.domain) {
     if (parsed.context === "domain") {
+      lastDomain = parsed.domain;
       if (domainNames.length === 0) await loadDomainNames();
       drawDomainSidebar(frame, parsed.domain);
       drawDomainState(frame, parsed.domain);

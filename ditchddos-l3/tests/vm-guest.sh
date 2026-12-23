@@ -538,11 +538,12 @@ JSON
 	ip link add w0 type veth peer name w1
 	ip addr add 10.98.0.1/24 dev w0
 	ip link set w0 up
-	check "an addressed interface without XDP ends node-wide enforcement" \
-		eventually api_has '"enforced":false'
-	check "L7 names the uncovered interface" output_has 'interfaces=\["w0"\]' cat /tmp/l7/log
+	check "the API names an addressed interface without XDP" eventually api_has '"uncovered":\["w0"\]'
+	check "XDP on another interface still counts as working" api_has '"enforced":true'
+	check "and in the metrics" metrics_has '^ditchddos_xdp_enforced 1$'
+	check "L7 logs the uncovered interface" output_has 'interfaces=\["w0"\]' cat /tmp/l7/log
 	ip link del w0
-	check "enforcement is back once every interface is covered" eventually api_has '"enforced":true'
+	check "the interface leaves the list with its address" eventually api_has '"uncovered":\[\]'
 	check "the API lists the preset" api_has '"preset":"ditchddos"'
 	check "the API names the rule that banned" api_has '"creator":\{"kind":"rule","rule":"[^"]+"\}'
 	check "the API fills in dropped packets" eventually dropped_packets_recorded

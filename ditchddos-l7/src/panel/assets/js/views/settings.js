@@ -6,6 +6,7 @@ import { telemetrySection } from "./logs.js";
 import {
   button,
   copyButton,
+  durationInput,
   field,
   header,
   infoDialog,
@@ -164,7 +165,7 @@ function listenersSection(settings, reload) {
       t("Now {count}. Empty derives it from the open file limit and memory. Past three quarters of it, idle and header timeouts are halved.", { count: settings.max_connections_effective })),
       number(draft, "max_connections_per_ip", t("Per address or IPv6 /{client_prefix}", { client_prefix: settings.ipv6.client_prefix }), t("0 is unlimited. Trusted proxies are exempt.")),
       number(draft.connection_flood_ban, "factor", t("Ban after refusals of"), t("Times the per-address limit within 10 seconds. 0 is off.")),
-      number(draft.connection_flood_ban, "ban_secs", t("Flood ban length (seconds)")),
+      field(t("Flood ban length"), durationInput(draft.connection_flood_ban.ban_secs, (value) => { draft.connection_flood_ban.ban_secs = value; })),
     ),
     el("h3.subhead", "HTTP/1.1"),
     el(
@@ -257,7 +258,7 @@ function panelSection(settings, reload) {
       "div.field-grid",
       field(t("Panel address"), input(draft.panel_bind, (value) => { draft.panel_bind = value; }, { class: "input mono" })),
       field(t("Reached at"), input(draft.host ?? "", (value) => { draft.host = value; }, { placeholder: t("panel.example.com or 203.0.113.7") }), t("Named by the self-signed certificate.")),
-      field(t("Sessions last (seconds)"), numberInput(draft.session_ttl_secs, (value) => { draft.session_ttl_secs = value; }, { min: 60 })),
+      field(t("Sessions last"), durationInput(draft.session_ttl_secs, (value) => { draft.session_ttl_secs = value; }, { min: 60 })),
     ),
     field(t("Who may connect"), linesInput(draft.allowed_networks ?? [], (values) => { draft.allowed_networks = values; }, { class: "input mono", rows: 3, placeholder: "203.0.113.7\n2001:db8::/48" }),
       t("Addresses or CIDRs, one per line. Empty lets anyone. Loopback always may, so an SSH tunnel still reaches the panel. Takes effect at once.")),

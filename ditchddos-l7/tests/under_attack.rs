@@ -10,7 +10,7 @@ use ditchddos_l7::control::{
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, crypto_provider, load_certified_key_from_pem_bytes};
 use ditchddos_l7::under_attack::{Scope, Source, Switch};
 use ditchddos_l7::waf::{BanPreset, WafEngine};
 use ditchddos_l7::xdp::{BanCreator, BanTable, XdpControl};
@@ -423,13 +423,12 @@ async fn the_control_socket_switches_and_reports_the_mode() {
     let control = ControlServer::start_with(
         &socket,
         ControlTargets {
-            acme: None,
-            feeds: None,
             under_attack: Some(ControlUnderAttack {
                 state: edge.server.under_attack().clone(),
                 engine: edge.engine.clone(),
                 manager: None,
             }),
+            ..ControlTargets::default()
         },
     )
     .await

@@ -22,6 +22,8 @@ pub mod layout;
 pub mod metrics;
 pub mod net;
 pub mod notify;
+#[cfg(unix)]
+pub mod operate;
 pub mod optimization;
 pub mod panel;
 pub mod postgres_tls;

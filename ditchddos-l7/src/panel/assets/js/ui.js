@@ -115,7 +115,8 @@ let nextId = 0;
 export function field(label, control, hint) {
   nextId += 1;
   const id = `field-${nextId}`;
-  control.id = id;
+  // A control of several inputs is named through its first one.
+  (control.classList.contains("duration") ? control.querySelector("input") : control).id = id;
   return el(
     "div.field",
     el("label", { for: id }, label),
@@ -141,6 +142,35 @@ export function numberInput(value, onChange, props = {}) {
     ...props,
     oninput: (event) => onChange(Number(event.target.value)),
   });
+}
+
+const DURATION_UNITS = [
+  ["1", t("seconds")],
+  ["60", t("minutes")],
+  ["3600", t("hours")],
+  ["86400", t("days")],
+];
+
+// Seconds shown in the largest unit that keeps them whole: 3600 reads "1 hours", not "3600".
+export function durationInput(value, onChange, { min = 0, label } = {}) {
+  const secs = Number(value) || 0;
+  let unit = [86_400, 3600, 60].find((size) => secs >= size && secs % size === 0) ?? 1;
+  let amount = secs / unit;
+  const emit = () => onChange(Math.round(amount * unit));
+  const least = () => Math.ceil(min / unit);
+  const number = numberInput(amount, (next) => {
+    amount = next;
+    emit();
+  }, { min: least(), step: "any", "aria-label": label });
+  return el(
+    "div.duration",
+    number,
+    select(String(unit), DURATION_UNITS, (next) => {
+      unit = Number(next);
+      number.min = least();
+      emit();
+    }, { "aria-label": t("Unit") }),
+  );
 }
 
 export function textarea(value, onChange, props = {}) {
@@ -521,26 +551,48 @@ function verdictOf(rule) {
   return challenge === "js_pow" ? "js" : "captcha";
 }
 
+const BAN_LENGTHS = [
+  ["", t("Default ban length")],
+  ["600", t("10 minutes")],
+  ["3600", t("1 hour")],
+  ["86400", t("24 hours")],
+  ["604800", t("7 days")],
+  ["custom", t("Custom")],
+];
+
+// The usual ban lengths as a menu; any other length is typed. `null` follows the domain's default.
+function banLength(secs, onChange, label) {
+  const name = t("{label}: ban length", { label });
+  const holder = el("div.ban-length");
+  const custom = (value) => holder.replaceChildren(durationInput(value, onChange, { min: 1, label: name }));
+  const known = secs === null || BAN_LENGTHS.some(([value]) => value === String(secs));
+  if (!known) {
+    custom(secs);
+    return holder;
+  }
+  holder.append(select(secs === null ? "" : String(secs), BAN_LENGTHS, (value) => {
+    if (value !== "custom") {
+      onChange(value === "" ? null : Number(value));
+      return;
+    }
+    custom(7200);
+    onChange(7200);
+  }, { "aria-label": name }));
+  return holder;
+}
+
 // The rule matrix's action as a menu, its colour showing how strict it is, plus the ban length or the
 // captcha kind where those apply. Emits the same shapes as `actionControl`.
-export function verdictControl(rule, onChange, label, { defaultBanSecs, allow = VERDICTS.map(([value]) => value) } = {}) {
+export function verdictControl(rule, onChange, label, { allow = VERDICTS.map(([value]) => value) } = {}) {
   const current = actionOf(rule);
   let verdict = verdictOf(rule);
   let banSecs = current.ban_secs ?? null;
   let captcha = current.challenge && current.challenge !== "js_pow" ? current.challenge : "total_basic";
 
-  const seconds = el("input.input.input-number", {
-    type: "number",
-    min: 0,
-    placeholder: defaultBanSecs ? `${defaultBanSecs}s` : t("seconds"),
-    value: banSecs ?? "",
-    title: t("Ban length in seconds. Leave empty for the domain default."),
-    "aria-label": t("{label}: ban length in seconds", { label }),
-    oninput: (event) => {
-      banSecs = event.target.value === "" ? null : Number(event.target.value);
-      emit();
-    },
-  });
+  const seconds = banLength(banSecs, (value) => {
+    banSecs = value;
+    emit();
+  }, label);
   const kind = select(captcha, CAPTCHAS, (value) => {
     captcha = value;
     emit();
@@ -577,6 +629,7 @@ function keepTab(key) {
   const parts = location.hash.replace(/^#\/?/, "").split("/");
   const base = parts[0] === "d" ? parts.slice(0, 3) : parts.slice(0, 1);
   history.replaceState(null, "", `#/${[...base, key].join("/")}`);
+  window.dispatchEvent(new CustomEvent("tab-changed"));
 }
 
 // Tabs that only show and hide their panes: everything stays drawn, so saving works the same as on
@@ -624,9 +677,51 @@ export function paneTabs(items, current) {
   };
 }
 
+const root = document.documentElement;
+
+export const expertView = () => root.dataset.view === "expert";
+
+// The simple view folds what most people never change; the expert view opens it all. Nothing is
+// drawn again, so switching keeps unsaved edits.
+export function setView(view) {
+  root.dataset.view = view;
+  try {
+    localStorage.setItem("ditch.view", view);
+  } catch {
+    // Private windows refuse storage; the choice then lasts until a reload.
+  }
+  for (const part of document.querySelectorAll("details.advanced")) part.open = view === "expert";
+  window.dispatchEvent(new CustomEvent("view-changed"));
+}
+
+export function viewSwitch() {
+  return segmented(expertView() ? "expert" : "simple", [["simple", t("Simple")], ["expert", t("Expert")]], setView, t("Panel view"));
+}
+
+// Parts opened by hand stay open when a save draws the page again.
+const opened = new Set();
+const foldProps = (title) => ({
+  open: expertView() || opened.has(title),
+  ontoggle: (event) => {
+    if (event.target !== event.currentTarget) return;
+    if (event.target.open) opened.add(title);
+    else opened.delete(title);
+  },
+});
+
 // Settings most people never change, folded away until someone opens them.
 export function advanced(summary, ...content) {
-  return el("details.advanced", el("summary", icon("bx-slider-alt"), summary), el("div.advanced-body", content));
+  return el("details.advanced", foldProps(summary), el("summary", icon("bx-slider-alt"), summary), el("div.advanced-body", content));
+}
+
+// Whole sections folded the same way, with a line that says what is inside.
+export function fold(title, hint, ...content) {
+  return el(
+    "details.advanced.fold",
+    foldProps(title),
+    el("summary", icon("bx-slider-alt"), el("span.fold-title", el("strong", title), hint && el("span.hint", hint))),
+    el("div.fold-body", content),
+  );
 }
 
 export function matrixRow(name, hint, control) {

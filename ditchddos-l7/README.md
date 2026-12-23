@@ -137,6 +137,13 @@ talk to a running node use the control socket there, so they need the same base 
 
 | Command                                                  | What it does                                                                                                      |
 | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `status`                                                 | Whether everything works, the domains, and what needs attention. Always exits zero when it can read the config.   |
+| `doctor`                                                 | Checks configuration, backends, certificates, DNS, XDP and the database; exits non-zero when a part is broken.    |
+| `menu`                                                   | The everyday tasks as a list to choose from.                                                                      |
+| `domain list\|add\|remove`                               | `add NAME TARGET` takes `host:port`, a URL or a directory, and applies it at once.                                |
+| `ban ADDRESS [--for 1h]`, `unban`, `bans`                | Manual bans on the running node, sent to the workers of a panel.                                                  |
+| `panel`                                                  | The panel's address and how to recover the account.                                                               |
+| `reload`                                                 | What `systemctl reload` does, and reports what was refused.                                                       |
 | `check-config`                                           | Runs every check the node would run for its role and exits non-zero on the first error. Writes nothing.           |
 | `setup [--non-interactive …]`                            | Runs the setup in the console, or from flags, and writes `config.json`. `ditchddos setup --help` lists the flags. |
 | `admin reset-password [--password-file F \| --generate]` | Sets a new panel password and revokes API tokens and sessions.                                                    |

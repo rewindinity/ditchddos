@@ -23,11 +23,26 @@ impl OperatingMode {
     }
 }
 
+const NODE_OPTIONS: &str = "Options for running the node";
+
+const EXAMPLES: &str = "\
+Everyday use (with sudo on an installed server):
+  ditchddos status                                         is everything all right?
+  ditchddos doctor                                         check everything and say how to fix it
+  ditchddos menu                                           pick what to do from a list
+  ditchddos domain add shop.example.com 192.168.1.20:8080  protect a site
+  ditchddos ban 203.0.113.7 --for 1h                       keep someone out
+  ditchddos under-attack on --for 1h                       check every visitor for an hour
+  ditchddos panel                                          the address of the web panel
+
+Without a command, ditchddos runs the node itself; the service does that for you.";
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "ditchddos",
     version,
-    about = "DitchDDoS L7 WAF, Reverse Proxy, XDP Integration, and Control Plane",
+    about = "DitchDDoS: protects your websites and this server from attacks",
+    after_help = EXAMPLES,
     group(
         ArgGroup::new("mode")
             .args(["all", "waf_only", "panel_only"])
@@ -36,19 +51,19 @@ impl OperatingMode {
 )]
 pub struct CliArgs {
     /// Launches the L7 WAF/Proxy engine, XDP integration, and the Management Panel server (default).
-    #[arg(long = "all", global = true, conflicts_with_all = ["waf_only", "panel_only"])]
+    #[arg(long = "all", help_heading = NODE_OPTIONS, global = true, conflicts_with_all = ["waf_only", "panel_only"])]
     pub all: bool,
 
     /// Launches exclusively the L7 WAF/Proxy engine and XDP integration (worker node).
-    #[arg(long = "waf-only", global = true, conflicts_with = "panel_only")]
+    #[arg(long = "waf-only", help_heading = NODE_OPTIONS, global = true, conflicts_with = "panel_only")]
     pub waf_only: bool,
 
     /// Launches exclusively the Management Panel and cluster API (disables XDP requirement).
-    #[arg(long = "panel-only", global = true)]
+    #[arg(long = "panel-only", help_heading = NODE_OPTIONS, global = true)]
     pub panel_only: bool,
 
     /// Runs exclusively at the L7 layer without loading eBPF or requiring `/sys/fs/bpf`.
-    #[arg(long = "no-xdp", global = true)]
+    #[arg(long = "no-xdp", help_heading = NODE_OPTIONS, global = true)]
     pub no_xdp: bool,
 
     /// Base directory for DitchDDoS configuration, ipsets, certs, templates and state.
@@ -66,7 +81,7 @@ pub struct CliArgs {
 
     /// Where the browser setup listens when the first start finds no configuration and no
     /// terminal.
-    #[arg(long = "setup-bind", default_value = "0.0.0.0:8998", global = true)]
+    #[arg(long = "setup-bind", help_heading = NODE_OPTIONS, default_value = "0.0.0.0:8998", global = true)]
     pub setup_bind: std::net::SocketAddr,
 
     #[command(subcommand)]
@@ -75,6 +90,47 @@ pub struct CliArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
+    /// Shows whether everything works, and what to do when it does not.
+    Status,
+    /// Checks the configuration, backends, certificates, DNS and network filter one by one.
+    ///
+    /// Every problem comes with a way to fix it. Exits non-zero when something is broken.
+    Doctor,
+    /// Offers the everyday tasks as a list to choose from.
+    Menu,
+    /// Lists, adds or removes protected domains.
+    Domain {
+        #[command(subcommand)]
+        action: DomainCommand,
+    },
+    /// Keeps an address or network out of the whole server.
+    Ban {
+        /// Such as `203.0.113.7` or `203.0.113.0/24`.
+        address: String,
+        /// How long, such as `15m`, `1h` or `7d`; without it, until unbanned.
+        #[arg(long = "for", value_parser = parse_duration)]
+        for_secs: Option<u64>,
+        /// Why, for the list of bans.
+        #[arg(long, default_value = "")]
+        note: String,
+        /// Bans it even when it covers this server, a trusted proxy or a cluster node.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Lets a banned address or network back in.
+    Unban { address: String },
+    /// Lists who is banned now.
+    Bans {
+        /// How many automatic bans to list.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Shows the address of the web panel and how to get back in.
+    Panel,
+    /// Applies changes made to `config.json` and the lists by hand, without a restart.
+    Reload,
+    /// Checks `config.json` without applying it.
+    ///
     /// Runs every check a node applies to its configuration, for the role chosen with `--all`,
     /// `--waf-only` or `--panel-only`, and exits non-zero with the first error. Nothing is written.
     /// Keys that nothing reads are listed and fail the check too.
@@ -83,18 +139,19 @@ pub enum Command {
         #[arg(long)]
         allow_unknown: bool,
     },
-    /// Asks the node running from the same base directory about its certificates.
+    /// Renews a certificate now.
     Cert {
         #[command(subcommand)]
         action: CertCommand,
     },
-    /// Asks the node running from the same base directory to update its IP set feeds now.
+    /// Updates the IP set feeds now.
     Feeds {
         #[command(subcommand)]
         action: FeedsCommand,
     },
-    /// Asks the node running from the same base directory to switch Under Attack mode, or reports
-    /// it. Without a domain, `on`, `off` and `auto` switch every domain at once.
+    /// Turns Under Attack mode on or off: every new visitor passes a short check first.
+    ///
+    /// Without a domain, `on`, `off` and `auto` switch every domain at once; `status` only reports.
     UnderAttack {
         #[arg(value_enum)]
         action: UnderAttackAction,
@@ -103,19 +160,44 @@ pub enum Command {
         #[arg(long = "for", value_parser = parse_duration)]
         for_secs: Option<u64>,
     },
-    /// Walks through the setup in the console, or with `--non-interactive` takes it from flags,
-    /// then writes `config.json` and exits. An existing configuration is edited, keeping secrets
+    /// Walks through the setup in the console.
+    ///
+    /// With `--non-interactive` it takes the answers from flags. Either way it writes
+    /// `config.json` and exits. An existing configuration is edited, keeping secrets
     /// that are not replaced.
     Setup(Box<SetupArgs>),
-    /// Recovers the panel's admin account by editing `config.json` directly.
+    /// Resets the panel password or two-factor sign-in.
     Admin {
         #[command(subcommand)]
         action: AdminCommand,
     },
-    /// Shows or changes how this edge takes pushes from another edge, in `state/cluster-sync.json`.
+    /// Joins or leaves a cluster of nodes.
     Cluster {
         #[command(subcommand)]
         action: ClusterCommand,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum DomainCommand {
+    /// Lists the protected domains, where they lead and their certificates.
+    List,
+    /// Protects a domain and applies it at once, with the settings a new domain gets in the panel.
+    Add {
+        /// The name visitors use, such as `shop.example.com`.
+        domain: String,
+        /// Where the site runs, such as `192.168.1.20:8080`, `https://10.0.0.5` or `/var/www/html`.
+        target: String,
+        /// Orders no Let's Encrypt certificate, for a name that is not reachable from the internet.
+        #[arg(long)]
+        no_certificate: bool,
+    },
+    /// Stops serving a domain. Its settings are lost; its certificate files stay.
+    Remove {
+        domain: String,
+        /// Does not ask.
+        #[arg(long, short)]
+        yes: bool,
     },
 }
 
@@ -409,6 +491,35 @@ mod tests {
                 .command,
             None
         );
+    }
+
+    #[test]
+    fn everyday_commands_parse() {
+        let command = |argv: &[&str]| {
+            CliArgs::try_parse_from(argv)
+                .map(|args| args.command)
+                .expect("valid args")
+        };
+        assert_eq!(
+            command(&["ditchddos", "ban", "203.0.113.7", "--for", "1h"]),
+            Some(Command::Ban {
+                address: "203.0.113.7".into(),
+                for_secs: Some(3600),
+                note: String::new(),
+                force: false,
+            })
+        );
+        assert_eq!(
+            command(&["ditchddos", "domain", "add", "a.example", "10.0.0.5:80"]),
+            Some(Command::Domain {
+                action: DomainCommand::Add {
+                    domain: "a.example".into(),
+                    target: "10.0.0.5:80".into(),
+                    no_certificate: false,
+                }
+            })
+        );
+        assert_eq!(command(&["ditchddos", "status"]), Some(Command::Status));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod blocked_share;
 mod detect;
 mod discord;
 pub(crate) mod hooks;
@@ -9,6 +10,7 @@ mod reports;
 mod smtp;
 mod topk;
 
+pub use blocked_share::BlockedShare;
 pub(crate) use detect::DetectorSlot;
 pub use detect::{
     AttackDetector, Incident, IncidentKind, Observation, Rates, SavedBaseline, SavedBaselines,
@@ -133,7 +135,6 @@ impl Channels {
 use crate::telemetry::Telemetry;
 use crate::tls::{AcmeManager, CertRegistry, RenewalStatus};
 use crate::under_attack::{OpenIncident, Scope, Source, UnderAttack};
-use crate::waf::BanLookup;
 use crate::xdp::BanBackend;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -158,8 +159,8 @@ pub struct NodeReport {
     pub xdp_active: bool,
     /// `None` without XDP.
     pub xdp_enforced: Option<bool>,
-    /// While `xdp_enforced` is `false` only because XDP misses these interfaces. Older nodes leave
-    /// it out.
+    /// Only from nodes up to v0.0.5, whose `xdp_enforced` was `false` while XDP ran on some
+    /// interfaces and missed these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub xdp_uncovered: Vec<String>,
     pub telemetry_failing: bool,
@@ -280,13 +281,10 @@ impl NodeWatch {
             incidents: self.label_clients(self.detector.incidents(unix_now())),
             xdp_active,
             xdp_enforced: match &self.bans {
-                Some(bans) if xdp_active => Some(bans.enforced_at_l3()),
+                Some(bans) if xdp_active => Some(bans.filters_at_l3()),
                 _ => None,
             },
-            xdp_uncovered: match &self.bans {
-                Some(bans) if xdp_active => bans.uncovered_interfaces(),
-                _ => Vec::new(),
-            },
+            xdp_uncovered: Vec::new(),
             telemetry_failing: self.telemetry.is_failing(),
             certificates: acme.map(AcmeManager::renewal_statuses).unwrap_or_default(),
             feeds: self
@@ -323,7 +321,7 @@ impl NodeWatch {
     /// bans that dropped the most.
     fn label_clients(&self, mut incidents: Vec<Incident>) -> Vec<Incident> {
         use crate::waf::BanLookup;
-        let enforced = self.bans.as_ref().is_some_and(BanLookup::enforced_at_l3);
+        let enforced = self.bans.as_ref().is_some_and(BanBackend::filters_at_l3);
         let banned = if enforced {
             Mitigation::BannedXdp
         } else {

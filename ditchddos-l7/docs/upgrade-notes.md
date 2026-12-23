@@ -6,6 +6,21 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.6: XDP counts as working on a node once it is attached to **any** interface. A node that
+  filters on `eth0` and not on `wg0` no longer raises an alert or shows as partly covered;
+  `enforced` in the API and `ditchddos_xdp_enforced` are true for it. L7 still checks bans itself for
+  the interfaces without XDP, and Network firewall → Interfaces lists them. An alert rule that relied
+  on the metric being 0 for partial coverage has to watch the attached interfaces instead.
+- To v0.0.6: the overview says when more than half of all requests of the last 24 hours were
+  blocked. Change the share, the window (1, 6 or 24 hours) or turn it off under **Notifications →
+  Many blocked requests**. It is sent to channels only when you choose so there; existing channels do
+  not receive the new event `blocked_share` until then. Update a node before you push or restore a
+  `config.json` with `notifications.blocked_share` to it.
+- To v0.0.6: the panel starts in a **Simple** view that folds rarely used settings and lists fewer
+  pages; **Expert**, at the bottom of the menu, shows everything as before. No setting was removed or
+  changed, and old page addresses still work. WAF rules is now called **Security rules**, and the
+  server-wide bans are **Blocked addresses**. `ditchddos-xdp` without a command prints the everyday
+  commands; `ditchddos-xdp help all` prints every one. Nothing needs doing.
 - To v0.0.6: protected targets, service filters, the TCP state filter, packet signatures and observe
   mode need the ditchddos-l3 object of this release: reload `ditchddos-xdp@*`, which the installer does.
   Everything is off until configured. The TCP state filter has to see both directions of forwarded

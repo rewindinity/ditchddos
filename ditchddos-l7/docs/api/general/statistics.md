@@ -66,12 +66,18 @@ Domain-limited tokens cannot use this route, since `xdp` and `nodes` describe th
       "warnings": []
     }
   ],
-  "local_node": "edge-1"
+  "local_node": "edge-1",
+  "blocked_share": { "hours": 24, "threshold_percent": 50, "percent": 6, "blocked": 10309, "total": 182311, "exceeded": false }
 }
 ```
 
+- `blocked_share` is the share of requests blocked on every domain over
+  `notifications.blocked_share.hours`, whatever `hours` is; challenges do not count as blocked.
+  `exceeded` needs at least 100 requests. `null` without a database, when the notice is off, or in
+  replies limited to one `domain`.
 - `summary` is `null` without a database. `series` points are requests per second in each bucket.
-- `xdp.enforced` is `false` when bans exist only in memory and L7 enforces them itself; `active` is
+- `xdp.enforced` is `true` while XDP runs on any interface, and `false` when bans exist only in
+  memory and L7 enforces them itself; `active` is
   `null` on a panel-only node.
 - `local_node` is `null` when the panel node does not filter traffic.
 - `tls_handshakes` counts this node's completed public handshakes since it started, with or

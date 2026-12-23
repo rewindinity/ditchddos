@@ -36,7 +36,10 @@ export function currentLevel(waf) {
   return "custom";
 }
 
-function apply(waf, name) {
+export const LEVEL_CHOICES = [["low", t("Low")], ["medium", t("Medium")], ["high", t("High")]];
+export const levelName = (level) => LEVEL_CHOICES.find(([value]) => value === level)?.[1] ?? t("Custom");
+
+export function applyLevel(waf, name) {
   Object.assign(waf.anti_bot, LEVELS[name].bots);
   Object.assign(waf.rate_limit, LEVELS[name].rate);
 }
@@ -82,7 +85,7 @@ export function securityLevel(domain, touch, context) {
             "data-level": value,
             "aria-checked": value === current ? "true" : "false",
             onclick: () => {
-              apply(waf, value);
+              applyLevel(waf, value);
               touch();
               context.redraw();
             },

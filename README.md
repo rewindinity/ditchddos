@@ -153,6 +153,18 @@ panel's access list stay. `ditchddos-emergency status` shows the state.
 ## Everyday operation
 
 ```sh
+sudo ditchddos status                        # is everything all right, and what to do if not
+sudo ditchddos doctor                        # check every part and say how to fix it
+sudo ditchddos menu                          # pick what to do from a list
+sudo ditchddos domain add shop.example.com 192.168.1.20:8080
+sudo ditchddos ban 203.0.113.7 --for 1h      # and `unban`, `bans`
+sudo ditchddos panel                         # the panel's address, and how to get back in
+```
+
+In the panel, `Ctrl K` finds any page, task, domain or address. Its **Simple** view folds rare
+settings away; **Expert** shows them all. New to this? Read [the homelab guide](docs/homelab.md).
+
+```sh
 sudo systemctl reload ditchddos              # reread config.json, sets, bans and error pages
 sudo systemctl reload ditchddos-xdp@eth0     # load a new BPF object without a gap
 ditchddos check-config                       # validate the configuration, write nothing

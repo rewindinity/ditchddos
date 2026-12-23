@@ -86,6 +86,13 @@ Each notification channel names its `events` and, optionally, the `domains` it i
 Discord messages of an attack are edited in place while it lasts; ntfy and email get its start and
 its summary. Secrets are write-only in the panel and redacted in exports. Messages are written in
 `notifications.language` (`en`), or in the `language` a channel names.
+
+`notifications.blocked_share` tells you when a large share of all requests was blocked: `mode` (`off`,
+`panel` for a notice on the overview, the default, or `notify` to also send the event `blocked_share`
+to channels that list it), `percent` (50) above which it shows, and `hours` (24), the window: 1, 6
+or 24. It needs the statistics database and at least 100 requests; challenges do not count as blocked.
+It stays on the panel node.
+
 `listeners.post_quantum` (`true`) offers the hybrid X25519MLKEM768 key exchange (X25519 with
 ML-KEM-768, FIPS 203) first on every TLS connection of the node: the public HTTPS and HTTP/3
 listeners, the panel, the cluster API and outgoing connections such as PostgreSQL, SMTP, feeds and

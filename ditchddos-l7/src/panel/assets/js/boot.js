@@ -16,4 +16,5 @@
   root.setAttribute("data-theme", themes.indexOf(theme) >= 0 ? theme : "dark");
   root.setAttribute("data-accent", accents.indexOf(accent) >= 0 ? accent : "orange");
   root.setAttribute("data-width", width === "full" ? "full" : "centered");
+  root.setAttribute("data-view", read("view") === "expert" ? "expert" : "simple");
 })();

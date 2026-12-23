@@ -432,6 +432,20 @@ impl Stats {
         Ok((summary, fill_series(&rows, unix_secs(SystemTime::now()))))
     }
 
+    /// Every domain's totals over the last `hours`.
+    pub(super) async fn totals(&self, hours: u32) -> Result<Summary, StatsError> {
+        let sql = self
+            .source(hours)
+            .sql("SELECT {sums} FROM {table} WHERE {time} >= now() - make_interval(hours => $1)");
+        let hours = i32::try_from(hours).unwrap_or(i32::MAX);
+        let client = self.take_client().await?;
+        let row = tokio::time::timeout(QUERY_TIMEOUT, client.query_one(&sql, &[&hours]))
+            .await
+            .map_err(|_| StatsError::Timeout)??;
+        self.keep_client(client).await;
+        Ok(Summary::from_row(&row, 0))
+    }
+
     /// The live window of every domain at once, for the small charts beside each one.
     pub(super) async fn domain_series(&self) -> Result<Vec<DomainSeries>, StatsError> {
         let client = self.take_client().await?;
@@ -722,9 +736,15 @@ impl Panel {
             ),
         };
 
+        let blocked_share = match (&summary, domain) {
+            (Some(summary), None) => self.blocked_share(Some((hours, summary))).await,
+            _ => None,
+        };
+
         json!({
             "hours": hours,
             "bucket_secs": super::stats::BUCKET_SECS,
+            "blocked_share": blocked_share,
             "telemetry": { "mode": mode, "database_configured": database_configured, "store": store },
             "summary": summary,
             "source": self.stats.source(hours),

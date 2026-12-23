@@ -3,14 +3,17 @@ import { clear, el } from "../dom.js";
 import { compact, count, dateTime, duration, layerName } from "../format.js";
 import {
   button,
+  durationInput,
   editor,
   empty,
   field,
+  fold,
   header,
   input,
   notice,
   numberInput,
   section,
+  segmented,
   select,
   statusDot,
   table,
@@ -33,7 +36,10 @@ const EVENTS = [
   ["feed_held", t("A feed update shrank the list and waits for review")],
   ["under_attack_on", t("Under Attack mode turned on")],
   ["under_attack_off", t("Under Attack mode turned off")],
+  ["blocked_share", t("Many requests are being blocked")],
 ];
+const SHARE_MODES = [["off", t("Off")], ["panel", t("In the panel")], ["notify", t("In the panel and to channels")]];
+const SHARE_HOURS = [["1", t("The last hour")], ["6", t("The last 6 hours")], ["24", t("The last 24 hours")]];
 const MODES = [["baseline", t("Above normal traffic")], ["fixed", t("Above fixed thresholds")]];
 const DOMAIN_EVENTS = ["attack_l7", "cert_renewal_failed", "cert_expiring", "under_attack_on", "under_attack_off"];
 const PRIORITIES = [["min", t("Min")], ["low", t("Low")], ["default", t("Default")], ["high", t("High")], ["urgent", t("Urgent")]];
@@ -391,9 +397,9 @@ function thresholds(detection, domains, touch) {
       field(t("Times normal traffic"), numberInput(detection.baseline_multiplier, set("baseline_multiplier"), { step: "0.1" })),
       field(t("Blocked share that counts (%)"), numberInput(Math.round(detection.blocked_ratio * 100), set("blocked_ratio", 0.01)), t("Of the requests the WAF blocked or challenged.")),
       field(t("L3 drops that count (packets/s)"), numberInput(detection.xdp_min_pps, set("xdp_min_pps"))),
-      field(t("Starts after (seconds)"), numberInput(detection.start_after_secs, set("start_after_secs"))),
-      field(t("Ends after (seconds)"), numberInput(detection.end_after_secs, set("end_after_secs"))),
-      field(t("Update the message every (seconds)"), numberInput(detection.update_every_secs, set("update_every_secs"))),
+      field(t("Starts after"), durationInput(detection.start_after_secs, set("start_after_secs"))),
+      field(t("Ends after"), durationInput(detection.end_after_secs, set("end_after_secs"))),
+      field(t("Update the message every"), durationInput(detection.update_every_secs, set("update_every_secs"))),
     ),
     el("h3.subhead", t("Per-domain alert thresholds")),
     overrides,
@@ -456,7 +462,45 @@ function incidentsSection(incidents) {
   );
 }
 
-export async function render(root) {
+// Channels saved before the notice existed do not have its event, and picking "to channels" would
+// then reach nobody.
+function blockedShareSection(draft, touch, redrawChannels) {
+  const share = draft.blocked_share;
+  const details = el("div");
+  const channels = () => Object.values(KINDS).flatMap((spec) => draft[spec.list]);
+  const reached = () => channels().filter((channel) => channel.events.includes("blocked_share"));
+  const draw = () => {
+    details.replaceChildren(...(share.mode === "off" ? [] : [
+      el(
+        "div.field-grid",
+        field(t("When more than this is blocked (%)"), numberInput(share.percent, (value) => { share.percent = value; touch(); }, { min: 1, max: 99 })),
+        field(t("Measured over"), select(String(share.hours), SHARE_HOURS, (value) => { share.hours = Number(value); touch(); })),
+      ),
+      share.mode === "notify" && el("p.hint", reached().length === 0
+        ? t("No channel receives it yet: add one above.")
+        : t("Sent to: {channels}", { channels: reached().map((channel) => channel.name).join(", ") })),
+      el("p.hint", t("Counts blocked requests on every domain, not challenges, once there are at least 100 requests. It needs the statistics database.")),
+    ].filter(Boolean)));
+  };
+  draw();
+  const node = section(
+    t("Many blocked requests"),
+    t("A notice on the overview when a large share of all requests was blocked."),
+    field(t("Show the notice"), segmented(share.mode, SHARE_MODES, (value) => {
+      share.mode = value;
+      if (value === "notify" && reached().length === 0) {
+        for (const channel of channels()) channel.events = [...channel.events, "blocked_share"];
+        redrawChannels();
+      }
+      draw();
+      touch();
+    }, t("Show the notice"))),
+    details,
+  );
+  return { node, draw };
+}
+
+export async function render(root, params = []) {
   let data;
   let domains = [];
   try {
@@ -468,9 +512,10 @@ export async function render(root) {
   const body = el("div");
   const domainNames = domains.map(({ domain }) => domain.domain);
   let draft;
+  let share = null;
 
   const form = editor(async () => {
-    const payload = { attack_detection: draft.attack_detection, language: draft.language };
+    const payload = { attack_detection: draft.attack_detection, blocked_share: draft.blocked_share, language: draft.language };
     for (const [kind, spec] of Object.entries(KINDS)) payload[spec.list] = draft[spec.list].map(spec.payload);
     data = await api.updateNotifications(payload);
     toast(t("Notifications saved"));
@@ -486,34 +531,101 @@ export async function render(root) {
     let adding = "";
     let addingKind = "discord";
 
+    const sections = {};
+    share = null;
+    const none = el("p.hint", t("No channel yet: pick one above and paste its address."));
     const drawChannels = () => {
       const card = (kind) => (channel) => channelCard(kind, channel, async () => {
         draft[KINDS[kind].list] = draft[KINDS[kind].list].filter((other) => other !== channel);
         drawChannels();
         form.touch();
-      }, form.touch, domainNames);
+      }, () => {
+        form.touch();
+        share?.draw();
+      }, domainNames);
       const perDomain = [];
       for (const [kind, spec] of Object.entries(KINDS)) {
         const list = draft[spec.list];
         const everywhere = list.filter((channel) => !(channel.domains ?? []).length);
         perDomain.push(...list.filter((channel) => (channel.domains ?? []).length).map(card(kind)));
-        clear(global[kind]).append(
-          ...(everywhere.length === 0
-            ? [el("p.hint", t("No {label} channel for every domain.", { label: spec.label }))]
-            : everywhere.map(card(kind))),
-        );
+        clear(global[kind]).append(...everywhere.map(card(kind)));
+        if (sections[kind]) sections[kind].hidden = everywhere.length === 0;
       }
+      none.hidden = Object.values(KINDS).some((spec) => draft[spec.list].length > 0);
       clear(scoped).append(...(perDomain.length === 0 ? [el("p.hint", t("No domain has a channel of its own."))] : perDomain));
+      share?.draw();
     };
-    drawChannels();
 
-    const addButton = (kind, label) => button(label, async () => {
-      draft[KINDS[kind].list].push(KINDS[kind].fresh([], EVENTS.map(([key]) => key)));
+    const freeName = (label) => {
+      const used = new Set(Object.values(KINDS).flatMap((spec) => draft[spec.list].map((channel) => channel.name)));
+      let name = label;
+      for (let index = 2; used.has(name); index += 1) name = `${label} ${index}`;
+      return name;
+    };
+    const addButton = (kind, glyph) => button(KINDS[kind].label, async () => {
+      const channel = KINDS[kind].fresh([], EVENTS.map(([key]) => key));
+      channel.name = freeName(KINDS[kind].label);
+      draft[KINDS[kind].list].push(channel);
       drawChannels();
       form.touch();
-    }, { name: "bx-plus" });
+      sections[kind].scrollIntoView({ block: "center" });
+      global[kind].lastElementChild?.querySelector("input:not([type=checkbox])")?.focus();
+    }, { name: glyph });
+    const channels = (kind, title, hint) => {
+      sections[kind] = section(title, hint, global[kind]);
+      return sections[kind];
+    };
 
+    share = blockedShareSection(draft, form.touch, () => drawChannels());
     clear(body).append(
+      section(
+        t("Add a channel"),
+        t("Where alerts go when an attack starts or ends, a certificate fails or a node stops answering. You can add several."),
+        el(
+          "div.channel-kinds",
+          addButton("discord", "bxl-discord-alt"),
+          addButton("ntfy", "bx-mobile-alt"),
+          addButton("email", "bx-envelope"),
+          addButton("slack", "bxl-slack"),
+          addButton("matrix", "bx-message-detail"),
+          addButton("webhook", "bx-code-curly"),
+        ),
+        none,
+      ),
+      channels(
+        "discord",
+        t("Discord webhooks"),
+        t("Every event from every domain: L7 and L3 attacks starting and ending, certificates, Under Attack mode, nodes and feeds. Attack messages are edited in place while they last."),
+      ),
+      channels(
+        "ntfy",
+        t("ntfy push"),
+        t("Push notifications to phones and desktops through ntfy.sh or your own ntfy server. An attack sends its start and its summary."),
+      ),
+      channels(
+        "email",
+        t("Email"),
+        t("Alerts by SMTP. An attack sends its start and its summary."),
+      ),
+      channels(
+        "slack",
+        "Slack",
+        t("Messages with the same sections as Discord, through a Slack incoming webhook."),
+      ),
+      channels(
+        "matrix",
+        "Matrix",
+        t("Messages to a Matrix room. A retry never posts the same message twice."),
+      ),
+      channels(
+        "webhook",
+        t("Webhooks"),
+        t("A JSON document to any address, for a SIEM or your own automation, optionally signed."),
+      ),
+      share.node,
+      fold(
+        t("Language, single domains and attack thresholds"),
+        t("What messages are written in, channels for one domain, and how much traffic counts as an attack."),
       section(
         t("Alert language"),
         t("What every channel's messages are written in. A channel can pick its own."),
@@ -521,42 +633,6 @@ export async function render(root) {
           draft.language = value;
           form.touch();
         })),
-      ),
-      section(
-        t("Discord webhooks"),
-        t("Every event from every domain: L7 and L3 attacks starting and ending, certificates, Under Attack mode, nodes and feeds. Attack messages are edited in place while they last."),
-        global.discord,
-        addButton("discord", t("Add webhook")),
-      ),
-      section(
-        t("ntfy push"),
-        t("Push notifications to phones and desktops through ntfy.sh or your own ntfy server. An attack sends its start and its summary."),
-        global.ntfy,
-        addButton("ntfy", t("Add ntfy topic")),
-      ),
-      section(
-        t("Email"),
-        t("Alerts by SMTP. An attack sends its start and its summary."),
-        global.email,
-        addButton("email", t("Add email channel")),
-      ),
-      section(
-        "Slack",
-        t("Messages with the same sections as Discord, through a Slack incoming webhook."),
-        global.slack,
-        addButton("slack", t("Add Slack webhook")),
-      ),
-      section(
-        "Matrix",
-        t("Messages to a Matrix room. A retry never posts the same message twice."),
-        global.matrix,
-        addButton("matrix", t("Add Matrix room")),
-      ),
-      section(
-        t("Webhooks"),
-        t("A JSON document to any address, for a SIEM or your own automation, optionally signed."),
-        global.webhook,
-        addButton("webhook", t("Add webhook")),
       ),
       section(
         t("Per-domain channels"),
@@ -580,8 +656,10 @@ export async function render(root) {
         ),
       ),
       thresholds(draft.attack_detection, domainNames, form.touch),
+      ),
       incidentsSection(data.incidents),
     );
+    drawChannels();
   }
 
   form.onDiscard(() => {
@@ -590,5 +668,6 @@ export async function render(root) {
   });
   draw();
   root.append(header(t("Notifications"), t("Where attacks and failures are reported, by Discord, Slack, Matrix, ntfy, email or a webhook, for every domain or for one.")), body, form.bar);
+  if (params[0] === "blocked") share?.node.scrollIntoView({ block: "center" });
   return () => form.clean();
 }

@@ -1,11 +1,14 @@
 import { api } from "../../api.js";
 import { ACTION_COLORS, bars, drawLines, legend, seriesTable } from "../../charts.js";
 import { el } from "../../dom.js";
-import { bytes, compact, percent, rangeName, rate } from "../../format.js";
-import { CHALLENGE_TYPES, failure, facts, notice, panel, pill, segmented, select, skeleton } from "../../ui.js";
+import { bytes, compact, percent, rangeName } from "../../format.js";
+import { ruleName } from "../../explain.js";
+import { CHALLENGE_TYPES, button, confirmDialog, failure, facts, notice, panel, pill, segmented, select, skeleton, toast } from "../../ui.js";
 import { sslState } from "../overview.js";
 import { applySwitch, isActive, stateLabel } from "../underattack.js";
-import { domainHref, loadDomain, missing } from "./common.js";
+import { accessDialog } from "./accessrules.js";
+import { domainHref, domainsChanged, loadDomain, missing } from "./common.js";
+import { applyLevel, currentLevel, levelName, LEVEL_CHOICES } from "./level.js";
 import { LONG_RANGES, change, encryptionBars, encryptionLines, nodeTable, pqMetric, sourceHint } from "../../stats.js";
 import { t } from "../../i18n.js";
 
@@ -56,7 +59,7 @@ function attackBand(name, onChanged) {
     node.replaceChildren(
       el(
         "div.emergency-state",
-        el("h2", active ? t("Under Attack") : t("Normal protection")),
+        el("h2", active ? t("Under Attack mode is on") : t("Under Attack mode is off")),
         row ? stateLabel(row) : el("p", t("The state of Under Attack mode could not be read.")),
         el("p", active
           ? t("Every visitor without a clearance is challenged, and rate limits are tighter, on this domain.")
@@ -105,6 +108,74 @@ function attackBand(name, onChanged) {
   };
 }
 
+// The everyday jobs of one domain, saved at once.
+function quickActions(name, onChanged) {
+  const node = el("section.panel.quick-actions");
+
+  async function change(edit, done) {
+    const fresh = await loadDomain(name);
+    if (!fresh) throw new Error(t("{name} is no longer configured.", { name }));
+    edit(fresh.domain);
+    const view = await api.updateDomain(name, fresh.domain, fresh.revision);
+    toast(done);
+    domainsChanged();
+    onChanged(view);
+    update(view);
+  }
+
+  function update(view) {
+    const { waf } = view.domain;
+    const level = currentLevel(waf);
+    const choices = level === "custom" ? [...LEVEL_CHOICES, ["custom", t("Custom")]] : LEVEL_CHOICES;
+    node.replaceChildren(
+      el("h2", t("Quick actions")),
+      el(
+        "div.quick-level",
+        el("div", el("strong", t("Security level")), el("span.hint", t("How strictly bots and busy clients are treated."))),
+        segmented(level, choices, async (value) => {
+          if (value === "custom" || value === level) return;
+          try {
+            if (level === "custom" && !(await confirmDialog({
+              title: t("Replace your own bot and rate rules?"),
+              body: t("The {level} level sets every one of them again.", { level: levelName(value) }),
+              action: t("Set the level"),
+              danger: false,
+            }))) {
+              update(view);
+              return;
+            }
+            await change((domain) => applyLevel(domain.waf, value), t("Security level: {level}", { level: levelName(value) }));
+          } catch (err) {
+            failure(err);
+            update(view);
+          }
+        }, t("Security level")),
+      ),
+      el(
+        "div.quick-buttons",
+        button(t("Allow or block a visitor"), async () => accessDialog(name), { name: "bx-user-check" }),
+        button(t("Clear the cache"), async () => {
+          const failed = (await api.purgeCache(name)).filter((entry) => entry.error);
+          if (failed.length > 0) toast(t("Not purged on {nodes}", { nodes: failed.map((entry) => entry.node).join(", ") }), "bad");
+          else toast(t("Cache cleared"));
+        }, { name: "bx-trash" }),
+        waf.paused
+          ? button(t("Resume protection"), () => change((domain) => { domain.waf.paused = false; }, t("Protection is on again")), { name: "bx-play", kind: "primary" })
+          : button(t("Pause protection"), async () => {
+              const sure = await confirmDialog({
+                title: t("Pause protection of {name}?", { name }),
+                body: t("Requests go straight to the backend, without rules or challenges, until you resume it."),
+                action: t("Pause protection"),
+              });
+              if (sure) await change((domain) => { domain.waf.paused = true; }, t("Protection is paused"));
+            }, { name: "bx-pause" }),
+        el("a.button", { href: domainHref(name, "logs") }, el("i.bx.bx-list-ul", { "aria-hidden": "true" }), t("See requests")),
+      ),
+    );
+  }
+  return { node, update };
+}
+
 export async function render(root, { domain: name }) {
   let hours = 24;
   let timer = null;
@@ -132,10 +203,20 @@ export async function render(root, { domain: name }) {
     : domain.mode.root_dir;
 
   const band = attackBand(name);
+  const pausedNote = el("div");
+  const showPaused = (paused) => pausedNote.replaceChildren(paused
+    ? notice("warn", t("Protection is paused"), t("Requests reach the backend without WAF rules, challenges or Under Attack mode. Bans still apply."))
+    : "");
+  showPaused(domain.waf?.paused);
+  const quick = quickActions(name, (next) => {
+    view = next;
+    showPaused(next.domain.waf.paused);
+    refresh();
+  });
+  quick.update(view);
   const statusFacts = el("div");
   const statsNote = el("div");
   const l7Metrics = el("div.metrics");
-  const l3Metrics = el("div.metrics");
   const chart = el("div.chart");
   const chartLegend = el("div");
   const chartTable = el("div");
@@ -160,17 +241,19 @@ export async function render(root, { domain: name }) {
         refresh();
       }, t("Time range"))),
     ),
-    domain.waf?.paused
-      ? notice("warn", t("Protection is paused"), t("Requests reach the backend without WAF rules, challenges or Under Attack mode. Bans still apply."), el("a", { href: domainHref(name, "settings") }, t("Resume protection")))
-      : "",
-    band.node,
+    pausedNote,
     panel(t("Status"), null, statusFacts),
+    band.node,
+    quick.node,
     statsNote,
-    el("div.metric-layer", el("span.layer-tag", "L7"), el("h2", t("Requests to this domain"))),
     l7Metrics,
-    el("div.metric-layer", el("span.layer-tag", "L3/L4"), el("h2", t("Packet filtering")), el("span.hint", t("for the whole cluster, as packets carry no host name"))),
-    l3Metrics,
     panel(t("Requests and blocks per second"), t("The last 15 minutes."), chartLegend, chart, chartTable),
+    el(
+      "div.grid-3",
+      panel(t("Why requests were stopped"), null, topRules),
+      panel(t("Top stopped clients"), null, topClients),
+      panel(t("Top stopped paths"), null, topPaths),
+    ),
     panel(t("Requests over the range"), null, historyHint, historyLegend, history, historyTable),
     panel(
       t("Encryption and post-quantum TLS"),
@@ -179,12 +262,6 @@ export async function render(root, { domain: name }) {
       encryption,
     ),
     nodesPanel,
-    el(
-      "div.grid-3",
-      panel(t("Top stopped clients"), null, topClients),
-      panel(t("Top stopped paths"), null, topPaths),
-      panel(t("Rules that stopped most"), null, topRules),
-    ),
   );
 
   function drawHistory(data) {
@@ -233,7 +310,7 @@ export async function render(root, { domain: name }) {
 
       statusFacts.replaceChildren(facts([
         [t("Protection"), view.domain.waf?.paused ? pill("warn", t("Paused")) : pill("good", t("Active"))],
-        [t("Origin"), proxied ? originHealth(name, upstreams) : pill("idle", t("Static files"))],
+        [t("Backend server"), proxied ? originHealth(name, upstreams) : pill("idle", t("Static files"))],
         ["SSL", sslState(tls?.domains?.find((row) => row.domain === name))],
         [t("Cache"), cacheRatio(view)],
         [t("Protocols"), ["http1", "http2", "http3"].filter((key) => view.domain.protocols[key]).map((key) => ({ http1: "HTTP/1.1", http2: "HTTP/2", http3: "HTTP/3" })[key]).join(", ")],
@@ -258,12 +335,6 @@ export async function render(root, { domain: name }) {
         pqMetric(summary, previous),
       );
       drawHistory(analytics?.analytics);
-      const drops = overview.xdp.drops;
-      l3Metrics.replaceChildren(
-        metric(t("Packets dropped"), compact(drops.packets ?? 0), rangeName(hours)),
-        metric(t("Dropping now"), drops.total?.length ? `${rate(drops.total.at(-1))}/s` : "–"),
-        metric(t("Active bans"), compact(overview.xdp.banned)),
-      );
 
       if (overview.series.length > 0) {
         const series = [
@@ -284,7 +355,7 @@ export async function render(root, { domain: name }) {
       const stopped = (entries) => (entries ?? []).filter((entry) => entry.stopped > 0);
       topClients.replaceChildren(top && full ? bars(stopped(top.clients), { mono: true }) : fallback.cloneNode(true));
       topPaths.replaceChildren(top && full ? bars(stopped(top.paths), { mono: true }) : fallback.cloneNode(true));
-      topRules.replaceChildren(top && full ? bars(stopped(top.rules), { mono: true }) : fallback.cloneNode(true));
+      topRules.replaceChildren(top && full ? bars(stopped(top.rules), { label: (entry) => ruleName(entry.key) }) : fallback.cloneNode(true));
     } catch (err) {
       if (!stale) statsNote.replaceChildren(notice("bad", t("This page could not refresh"), err.message));
     } finally {

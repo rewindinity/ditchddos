@@ -13,19 +13,24 @@ second for `auto_after_secs`) and off again (`auto_off_after_secs`), the SYN-ACK
 unknown versions. [SYN proxy and QUIC validation](../../ditchddos-l3/docs/synproxy-quic.md) in the L3
 docs explains both.
 
-## Interfaces XDP must cover
+## Interfaces XDP runs on
 
-L7 leaves bans and XDP-only lists (`layers: ["xdp"]`) to the filter only while it runs on every
-interface that has an address; traffic arriving on any other would pass unfiltered, so L7 keeps
-checking bans itself and the panel shows the node as covering only part of its interfaces, naming
-the rest. XDP still drops on the interfaces it is attached to. `xdp.internal_interfaces` lists
-interfaces that carry no traffic from outside and so need no filter: what arrives there was already
-filtered on the interface that brought it to the host, or comes from the host's own containers. A
-trailing `*` matches the rest of a name. The default is `docker0`, `br-*`, `veth*`, `virbr*`,
-`cni*`, `cali*`, `flannel*`, `cilium_*`, `lxcbr*`, `lxdbr*`, `podman*` and `kube-*`. It is a node
-setting, edited under Firewall, Interfaces. Attach the filter to any other interface with outside
-traffic, such as a WireGuard tunnel that brings in public traffic
+XDP counts as working on a node as soon as it is attached to one of its interfaces: the panel shows
+the node as filtering, `enforced` is true and no alert is sent. Which interfaces it runs on is your
+choice. Firewall, Interfaces lists where it runs and where it does not.
+
+Traffic arriving on an interface without the filter is still checked: while there is one with an
+address, L7 checks bans and XDP-only lists (`layers: ["xdp"]`) itself too. Floods of packets on such
+an interface are not dropped early, so attach the filter to every interface that takes traffic from
+the internet, such as a tunnel that brings in public traffic
 (`systemctl enable --now ditchddos-xdp@wg0`).
+
+`xdp.internal_interfaces` lists interfaces that carry no traffic from outside: what arrives there was
+already filtered on the interface that brought it to the host, or comes from the host's own
+containers. They are not listed as interfaces without XDP, and L7 does not check bans again for
+them. A trailing `*` matches the rest of a name. The default is `docker0`, `br-*`, `veth*`,
+`virbr*`, `cni*`, `cali*`, `flannel*`, `cilium_*`, `lxcbr*`, `lxdbr*`, `podman*` and `kube-*`. It is a
+node setting, edited under Firewall, Interfaces.
 
 ## Host firewall and services
 

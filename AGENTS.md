@@ -66,6 +66,7 @@ Layer-specific notes: [ditchddos-l3/AGENTS.md](ditchddos-l3/AGENTS.md),
 |---|---|---|
 | Startup, runtime wiring | `main.rs`, `lib.rs` (`RuntimeContext::bootstrap`) | lib.rs re-exports the public API |
 | CLI flags, subcommands | `cli.rs` | `Command`, `OperatingMode` |
+| Everyday commands (`status`, `doctor`, `menu`, `domain`, `ban`, `panel`, `reload`) | `operate.rs` | bans and reload go through `control.rs`; `domain add` shares `setup/answers.rs` `apply_domain` |
 | Config model / engine | `config/model/mod.rs` (`DitchConfig`; sections in `model/{listeners,domain,waf,challenge,admin,xdp}.rs`), `config/mod.rs` (`ConfigEngine`: `load`/`snapshot`/`save_local`) | sections in `config/{cache,edge,expr,feeds,notify,panel,threats,under_attack,xdp}.rs`; PG-backed config `config/postgres.rs`, `db_watch.rs` |
 | Config validation | `config_check.rs` (`validate_config`) | |
 | Disk layout | `layout.rs` (`DirectoryLayout`, `EXPECTED_BPF_MAPS`) | |
@@ -87,7 +88,7 @@ Layer-specific notes: [ditchddos-l3/AGENTS.md](ditchddos-l3/AGENTS.md),
 | Metrics (Prometheus) | `metrics/{mod,server,catalog}.rs` | |
 | Cluster (panel ↔ workers) | `cluster/{client,wire,files}.rs`, `cluster/manager/{mod,sync,calls}.rs`, `cluster/worker/` (`router.rs` + one file per area) | `/cluster/v1/` |
 | Panel backend | `panel/mod.rs` (`PanelServer`), `panel/api.rs` (router `signed_in_route` → `<area>_route` in each area file) | one module per area: `auth, signin, account, tokens, totp, passkeys, webauthn, capabilities, domains, ipsets, bans, feeds, xdp, …` |
-| Panel frontend | `panel/assets/js/main.js` (router), `api.js` (client), `ui.js`/`dom.js` (widgets) | views in `js/views/`, domain pages in `js/views/domain/`; embedded via `panel/assets.rs` `FILES` |
+| Panel frontend | `panel/assets/js/main.js` (router), `api.js` (client), `ui.js`/`dom.js` (widgets) | views in `js/views/`, domain pages in `js/views/domain/`; search `js/search.js` (list new pages and tasks there), rule names in plain words `js/explain.js` (add new rule ids), simple/expert view `fold()`/`advanced()` in `ui.js`; embedded via `panel/assets.rs` `FILES` |
 | First-run setup | `setup/{mod,web,console,answers}.rs`, `setup/assets/` | |
 | Control socket (local CLI → daemon) | `control.rs` | |
 | i18n | `i18n.rs`, `ditchddos-l7/locales/*.json` (en source + cs da de es fr it nl pl ru sk sv) | |

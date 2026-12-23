@@ -30,6 +30,8 @@ pub struct NotificationsConfig {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub generic_webhooks: Vec<GenericWebhookConfig>,
     pub attack_detection: AttackDetectionConfig,
+    #[serde(skip_serializing_if = "BlockedShareConfig::is_default")]
+    pub blocked_share: BlockedShareConfig,
     /// Of every message, unless a channel names its own.
     pub language: String,
 }
@@ -44,6 +46,7 @@ impl Default for NotificationsConfig {
             matrix: Vec::new(),
             generic_webhooks: Vec::new(),
             attack_detection: AttackDetectionConfig::default(),
+            blocked_share: BlockedShareConfig::default(),
             language: crate::i18n::SOURCE.to_owned(),
         }
     }
@@ -75,10 +78,12 @@ pub enum NotificationEvent {
     FeedHeld,
     UnderAttackOn,
     UnderAttackOff,
+    /// Sent only while `notifications.blocked_share.mode` is `notify`.
+    BlockedShare,
 }
 
 impl NotificationEvent {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::AttackL7,
         Self::AttackL3,
         Self::CertRenewalFailed,
@@ -91,6 +96,7 @@ impl NotificationEvent {
         Self::FeedHeld,
         Self::UnderAttackOn,
         Self::UnderAttackOff,
+        Self::BlockedShare,
     ];
 
     /// Events of a domain honour a webhook's `domains` filter; the rest concern a whole node.
@@ -781,6 +787,57 @@ impl<'de> Deserialize<'de> for Ratio {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedShareMode {
+    Off,
+    /// On the panel's overview.
+    #[default]
+    Panel,
+    /// There and to every channel with the `blocked_share` event.
+    Notify,
+}
+
+pub const BLOCKED_SHARE_HOURS: [u32; 3] = [1, 6, 24];
+
+/// The notice that a large share of all requests was blocked. It stays on the panel node, whose
+/// statistics database it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BlockedShareConfig {
+    pub mode: BlockedShareMode,
+    /// The notice shows above this share of requests.
+    pub percent: u8,
+    /// One of [`BLOCKED_SHARE_HOURS`].
+    pub hours: u32,
+}
+
+impl Default for BlockedShareConfig {
+    fn default() -> Self {
+        Self {
+            mode: BlockedShareMode::default(),
+            percent: 50,
+            hours: 24,
+        }
+    }
+}
+
+impl BlockedShareConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=99).contains(&self.percent) {
+            return Err("notifications.blocked_share.percent must be 1 to 99".to_string());
+        }
+        if !BLOCKED_SHARE_HOURS.contains(&self.hours) {
+            return Err("notifications.blocked_share.hours must be 1, 6 or 24".to_string());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AttackDetectionConfig {
@@ -1046,6 +1103,7 @@ fn validate_email(email: &EmailConfig) -> Result<(), String> {
 
 pub fn validate_notifications(config: &NotificationsConfig) -> Result<(), String> {
     crate::i18n::check_code(&config.language, "notifications.language")?;
+    config.blocked_share.validate()?;
     check_languages("discord", &config.discord)?;
     check_languages("ntfy", &config.ntfy)?;
     check_languages("email", &config.email)?;
@@ -1235,6 +1293,22 @@ mod tests {
             !debug.contains("tk_secret") && !debug.contains("smtp-secret"),
             "{debug}"
         );
+    }
+
+    #[test]
+    fn a_config_without_the_blocked_share_notice_keeps_its_shape() {
+        let config: NotificationsConfig = serde_json::from_str("{}").expect("old shape");
+        assert_eq!(config.blocked_share, BlockedShareConfig::default());
+        let written = serde_json::to_value(&config).expect("json");
+        assert!(written.get("blocked_share").is_none(), "{written}");
+
+        for bad in [r#"{"percent":0}"#, r#"{"percent":100}"#, r#"{"hours":2}"#] {
+            let config = NotificationsConfig {
+                blocked_share: serde_json::from_str(bad).expect(bad),
+                ..NotificationsConfig::default()
+            };
+            assert!(validate_notifications(&config).is_err(), "{bad}");
+        }
     }
 
     #[test]

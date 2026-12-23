@@ -1,5 +1,7 @@
 # Getting started
 
+New to this? [homelab.md](homelab.md) is the short version.
+
 This page takes you from an empty server to a protected site. Each step links to the full
 reference.
 
@@ -38,9 +40,11 @@ journalctl -u ditchddos            # the setup URL (https://<host>:8998) and its
 sudo cat /etc/ditchddos/setup-token
 ```
 
-Open the link. The setup asks for the node's role (single node, panel or worker), the panel's host
-name and certificate, the admin account, **who may open the panel** (set this: an empty list lets
-anyone reach the sign-in page), and your first domain and backend. Details:
+Open the link. **Quick** setup asks for the panel's address, the admin account and a first domain;
+**Every setting** also asks for the node's role (single node, panel or worker), certificates,
+statistics, a cluster and notifications. Under the panel's address, open "Listening address and who
+may connect" to set **who may open the panel** (set this: an empty list lets
+anyone reach the sign-in page). Details:
 [setup.md](../ditchddos-l7/docs/setup.md).
 
 ## 4. Before you turn on blocking
@@ -48,6 +52,8 @@ anyone reach the sign-in page), and your first domain and backend. Details:
 - Add your own address under **Firewall → Trusted networks**, so no country block or feed can lock
   you out of SSH.
 - Point your domain's DNS at the server; certificates are issued with ACME once it resolves here.
+- Run `sudo ditchddos doctor`: it checks the configuration, backends, certificates and DNS, and says
+  how to fix each problem.
 - Watch **Overview** and **Logs** for a while with the defaults before tightening anything.
 
 ## 5. If something goes wrong

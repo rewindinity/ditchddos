@@ -6,6 +6,9 @@ Back to the [ditchddos-l3 README](../README.md).
 
 ## Use
 
+`ditchddos-xdp help` shows the everyday commands, `help all` every command, and `help NAME` one of
+them, such as `help firewall`.
+
 ```sh
 ditchddos-xdp attach eth0                  # or -P ditchddos,malicious to pick the presets
 ditchddos-xdp status

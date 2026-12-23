@@ -388,7 +388,7 @@ impl Panel {
         }
         for reply in self.context.manager.bans(limit).await {
             let (list, error) = match reply.result {
-                Ok(list) => (Some(list), None),
+                Ok(list) => (Some(list.from_any_release()), None),
                 Err(error) => (None, Some(error)),
             };
             nodes.push(NodeBans {
