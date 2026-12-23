@@ -1,5 +1,9 @@
 # codemap symbol index: generated, do not edit (refresh with `make map`).
 # <file>:<line> <kind> <name> [test] | <signature>
+.github/scripts/plan-release.mjs:13 func planRelease | function planRelease(tag, platforms, inputs = {})
+.github/scripts/plan-release.mjs:42 func checkReusedArtifacts | async function checkReusedArtifacts(reuse, { github, context })
+.github/scripts/plan-release.mjs:56 func tagCommit | async function tagCommit(tag, { github, context })
+.github/scripts/plan-release.mjs:69 func run | async function run({ github, context, core })
 ditchddos-l3/include/ditchddos_maps.h:7 macro DITCHDDOS_PIN_DIR | #define DITCHDDOS_PIN_DIR "/sys/fs/bpf/ditchddos"
 ditchddos-l3/include/ditchddos_maps.h:8 macro DITCHDDOS_LINK_PREFIX | #define DITCHDDOS_LINK_PREFIX "link_"
 ditchddos-l3/include/ditchddos_maps.h:10 macro DITCHDDOS_PROGRAM_PIN | #define DITCHDDOS_PROGRAM_PIN "prog_xdp_filter"
@@ -4015,22 +4019,22 @@ ditchddos-l7/src/feeds/countries.rs:369 method Feeds.countries_running | pub fn 
 ditchddos-l7/src/feeds/countries.rs:374 method Feeds.start_countries | pub fn start_countries(&self, codes: Option<Vec<String>>) -> Result<(), String>
 ditchddos-l7/src/feeds/countries.rs:387 method Feeds.countries_to_run | fn countries_to_run( &self, config: &DitchConfig, codes: Option<&[String]>, trigger: Trigger, ) -> Result<(ResolvedCountries, Vec<String>), String>
 ditchddos-l7/src/feeds/countries.rs:427 method Feeds.update_countries | pub async fn update_countries( &self, codes: Option<Vec<String>>, trigger: Trigger, ) -> Result<RunRecord, String>
-ditchddos-l7/src/feeds/countries.rs:604 method Feeds.sum_country_prefixes | fn sum_country_prefixes(&self, codes: &[String])
-ditchddos-l7/src/feeds/countries.rs:619 method Feeds.attempt_database | pub(super) async fn attempt_database( &self, config: &Arc<DitchConfig>, source: &ResolvedSource, before: &SourceState, trigger: Trigger, ) -> Attempt
-ditchddos-l7/src/feeds/countries.rs:804 method Feeds.import_countries | pub async fn import_countries( &self, body: Vec<u8>, request: ImportRequest, ) -> Result<ImportReport, String>
-ditchddos-l7/src/feeds/countries.rs:928 method Feeds.apply_held_country | pub async fn apply_held_country(&self, raw: &str) -> Result<RunRecord, String>
-ditchddos-l7/src/feeds/countries.rs:976 method Feeds.countries_report | pub fn countries_report(&self) -> CountriesReport
-ditchddos-l7/src/feeds/countries.rs:1032 method Feeds.country_history | pub fn country_history(&self, raw: &str) -> Option<Vec<RunRecord>>
-ditchddos-l7/src/feeds/countries.rs:1049 method Feeds.added_countries | pub(super) fn added_countries(&self, resolved: &ResolvedCountries) -> Vec<String>
-ditchddos-l7/src/feeds/countries.rs:1065 method Feeds.plan_countries | pub(super) fn plan_countries( &self, config: &DitchConfig, resolved: &ResolvedCountries, now: u64, ) -> Option<u64>
-ditchddos-l7/src/feeds/countries.rs:1089 func database_files | fn database_files(assigned: &BTreeSet<String>) -> String
-ditchddos-l7/src/feeds/countries.rs:1099 func guard_all | fn guard_all( mut sets: database::CountrySets, wanted: &BTreeSet<String>, floors: (u8, u8), protected: &RangeSet, ) -> (Vec<Guarded>, DatabaseSummary)
-ditchddos-l7/src/feeds/countries.rs:1127 module tests | mod tests
-ditchddos-l7/src/feeds/countries.rs:1131 func tests.countries test | fn countries(codes: &[&str]) -> CountriesConfig
-ditchddos-l7/src/feeds/countries.rs:1138 func tests.database_feed test | fn database_feed(name: &str) -> FeedSourceConfig
-ditchddos-l7/src/feeds/countries.rs:1149 func tests.codes_are_checked_deduplicated_and_assigned test | fn codes_are_checked_deduplicated_and_assigned()
-ditchddos-l7/src/feeds/countries.rs:1170 func tests.conflicting_or_unknown_assignments_are_refused test | fn conflicting_or_unknown_assignments_are_refused()
-ditchddos-l7/src/feeds/countries.rs:1239 func tests.a_job_counts_as_failed_when_any_country_did_not_update test | fn a_job_counts_as_failed_when_any_country_did_not_update()
+ditchddos-l7/src/feeds/countries.rs:617 method Feeds.sum_country_prefixes | fn sum_country_prefixes(&self, codes: &[String])
+ditchddos-l7/src/feeds/countries.rs:632 method Feeds.attempt_database | pub(super) async fn attempt_database( &self, config: &Arc<DitchConfig>, source: &ResolvedSource, before: &SourceState, trigger: Trigger, ) -> Attempt
+ditchddos-l7/src/feeds/countries.rs:817 method Feeds.import_countries | pub async fn import_countries( &self, body: Vec<u8>, request: ImportRequest, ) -> Result<ImportReport, String>
+ditchddos-l7/src/feeds/countries.rs:941 method Feeds.apply_held_country | pub async fn apply_held_country(&self, raw: &str) -> Result<RunRecord, String>
+ditchddos-l7/src/feeds/countries.rs:989 method Feeds.countries_report | pub fn countries_report(&self) -> CountriesReport
+ditchddos-l7/src/feeds/countries.rs:1045 method Feeds.country_history | pub fn country_history(&self, raw: &str) -> Option<Vec<RunRecord>>
+ditchddos-l7/src/feeds/countries.rs:1062 method Feeds.added_countries | pub(super) fn added_countries(&self, resolved: &ResolvedCountries) -> Vec<String>
+ditchddos-l7/src/feeds/countries.rs:1079 method Feeds.plan_countries | pub(super) fn plan_countries( &self, config: &DitchConfig, resolved: &ResolvedCountries, now: u64, ) -> Option<u64>
+ditchddos-l7/src/feeds/countries.rs:1103 func database_files | fn database_files(assigned: &BTreeSet<String>) -> String
+ditchddos-l7/src/feeds/countries.rs:1113 func guard_all | fn guard_all( mut sets: database::CountrySets, wanted: &BTreeSet<String>, floors: (u8, u8), protected: &RangeSet, ) -> (Vec<Guarded>, DatabaseSummary)
+ditchddos-l7/src/feeds/countries.rs:1141 module tests | mod tests
+ditchddos-l7/src/feeds/countries.rs:1145 func tests.countries test | fn countries(codes: &[&str]) -> CountriesConfig
+ditchddos-l7/src/feeds/countries.rs:1152 func tests.database_feed test | fn database_feed(name: &str) -> FeedSourceConfig
+ditchddos-l7/src/feeds/countries.rs:1163 func tests.codes_are_checked_deduplicated_and_assigned test | fn codes_are_checked_deduplicated_and_assigned()
+ditchddos-l7/src/feeds/countries.rs:1184 func tests.conflicting_or_unknown_assignments_are_refused test | fn conflicting_or_unknown_assignments_are_refused()
+ditchddos-l7/src/feeds/countries.rs:1253 func tests.a_job_counts_as_failed_when_any_country_did_not_update test | fn a_job_counts_as_failed_when_any_country_did_not_update()
 ditchddos-l7/src/feeds/cron.rs:3 const MAX_YEARS_AHEAD | const MAX_YEARS_AHEAD: i64 = 5;
 ditchddos-l7/src/feeds/cron.rs:7 struct Cron | pub struct Cron
 ditchddos-l7/src/feeds/cron.rs:18 const MONTHS | const MONTHS: [&str; 12] = [ "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec", ];
@@ -5999,25 +6003,33 @@ ditchddos-l7/src/panel/api.rs:680 func tests.blank_filters_count_as_absent test 
 ditchddos-l7/src/panel/api.rs:686 func tests.query_values_are_decoded test | fn query_values_are_decoded()
 ditchddos-l7/src/panel/assets.rs:6 struct Asset | pub(crate) struct Asset
 ditchddos-l7/src/panel/assets.rs:12 macro assets | macro_rules! assets { ($($path:literal),+ $(,)?) => { &[$(($path, include_bytes!(concat!("assets/", $path)) as &[u8])),+] }; }
-ditchddos-l7/src/panel/assets.rs:18 const FILES | pub(super) const FILES: &[(&str, &[u8])] = assets![ "index.html", "css/panel.css", "img/logo.svg", "js/api.js", "js/nodes.js", "js/bans.js", "js/boot.js", "js/charts.js", "js/coun…
-ditchddos-l7/src/panel/assets.rs:87 func content_type | fn content_type(path: &str) -> &'static str
-ditchddos-l7/src/panel/assets.rs:98 func asset | fn asset(path: &str, bytes: &'static [u8]) -> Asset
-ditchddos-l7/src/panel/assets.rs:111 var ASSETS | static ASSETS: LazyLock<HashMap<&'static str, Asset>> = LazyLock::new(|| { FILES .iter() .map(|(path, bytes)| (*path, asset(path, bytes))) .collect() });
-ditchddos-l7/src/panel/assets.rs:118 var LOCALES | static LOCALES: LazyLock<HashMap<String, Asset>> = LazyLock::new(|| { let mut locales: HashMap<String, Asset> = crate::i18n::locales() .iter() .map(|locale| { let path = format!("…
-ditchddos-l7/src/panel/assets.rs:135 func find | pub(crate) fn find(path: &str) -> Option<&'static Asset>
-ditchddos-l7/src/panel/assets.rs:140 module tests | mod tests
-ditchddos-l7/src/panel/assets.rs:143 func tests.imports_of test | fn imports_of(source: &str) -> Vec<&str>
-ditchddos-l7/src/panel/assets.rs:151 func tests.resolve test | fn resolve(from: &str, target: &str) -> String
-ditchddos-l7/src/panel/assets.rs:170 func tests.every_module_import_resolves_to_an_embedded_file test | fn every_module_import_resolves_to_an_embedded_file()
-ditchddos-l7/src/panel/assets.rs:183 func tests.no_module_ever_builds_html_from_strings test | fn no_module_ever_builds_html_from_strings()
-ditchddos-l7/src/panel/assets.rs:198 func tests.stylesheets_load_nothing_from_other_origins test | fn stylesheets_load_nothing_from_other_origins()
-ditchddos-l7/src/panel/assets.rs:207 func tests.types_follow_the_extension test | fn types_follow_the_extension()
-ditchddos-l7/src/panel/assets.rs:219 func tests.identical_builds_get_identical_etags test | fn identical_builds_get_identical_etags()
+ditchddos-l7/src/panel/assets.rs:18 const FILES | pub(super) const FILES: &[(&str, &[u8])] = assets![ "index.html", "css/panel.css", "img/chevron.svg", "img/logo.svg", "js/api.js", "js/attackmap.js", "js/nodes.js", "js/bans.js", …
+ditchddos-l7/src/panel/assets.rs:95 func content_type | fn content_type(path: &str) -> &'static str
+ditchddos-l7/src/panel/assets.rs:106 func asset | fn asset(path: &str, bytes: &'static [u8]) -> Asset
+ditchddos-l7/src/panel/assets.rs:119 var ASSETS | static ASSETS: LazyLock<HashMap<&'static str, Asset>> = LazyLock::new(|| { FILES .iter() .map(|(path, bytes)| (*path, asset(path, bytes))) .collect() });
+ditchddos-l7/src/panel/assets.rs:126 var LOCALES | static LOCALES: LazyLock<HashMap<String, Asset>> = LazyLock::new(|| { let mut locales: HashMap<String, Asset> = crate::i18n::locales() .iter() .map(|locale| { let path = format!("…
+ditchddos-l7/src/panel/assets.rs:143 func find | pub(crate) fn find(path: &str) -> Option<&'static Asset>
+ditchddos-l7/src/panel/assets.rs:148 module tests | mod tests
+ditchddos-l7/src/panel/assets.rs:151 func tests.imports_of test | fn imports_of(source: &str) -> Vec<&str>
+ditchddos-l7/src/panel/assets.rs:159 func tests.resolve test | fn resolve(from: &str, target: &str) -> String
+ditchddos-l7/src/panel/assets.rs:178 func tests.every_module_import_resolves_to_an_embedded_file test | fn every_module_import_resolves_to_an_embedded_file()
+ditchddos-l7/src/panel/assets.rs:191 func tests.no_module_ever_builds_html_from_strings test | fn no_module_ever_builds_html_from_strings()
+ditchddos-l7/src/panel/assets.rs:206 func tests.stylesheets_load_nothing_from_other_origins test | fn stylesheets_load_nothing_from_other_origins()
+ditchddos-l7/src/panel/assets.rs:215 func tests.types_follow_the_extension test | fn types_follow_the_extension()
+ditchddos-l7/src/panel/assets.rs:227 func tests.identical_builds_get_identical_etags test | fn identical_builds_get_identical_etags()
 ditchddos-l7/src/panel/assets/js/api.js:2 class ApiError | class ApiError extends Error
 ditchddos-l7/src/panel/assets/js/api.js:3 method ApiError.constructor | constructor(status, message, payload)
 ditchddos-l7/src/panel/assets/js/api.js:10 func request | async function request(method, path, { json, body, headers } = {})
 ditchddos-l7/src/panel/assets/js/api.js:39 const segment | const segment = encodeURIComponent
 ditchddos-l7/src/panel/assets/js/api.js:41 const api | const api = { session: () => request("GET", "session"), login: (username, password, code, passkey) => request("POST", "login", { json: { username, password, code: code || undefine…
+ditchddos-l7/src/panel/assets/js/attackmap.js:8 const DIGITS | const DIGITS = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+ditchddos-l7/src/panel/assets/js/attackmap.js:9 const STEP | const STEP = 8
+ditchddos-l7/src/panel/assets/js/attackmap.js:10 const LEVELS | const LEVELS = 5
+ditchddos-l7/src/panel/assets/js/attackmap.js:11 const LISTED | const LISTED = 8
+ditchddos-l7/src/panel/assets/js/attackmap.js:12 const MODES | const MODES = { stopped: { value: (entry) => entry.stopped, empty: t("Nothing was stopped in this range.") }, count: { value: (entry) => entry.count, empty: t("Nothing recorded in…
+ditchddos-l7/src/panel/assets/js/attackmap.js:19 func outline | function outline(runs)
+ditchddos-l7/src/panel/assets/js/attackmap.js:28 func advice | function advice(nothingFound)
+ditchddos-l7/src/panel/assets/js/attackmap.js:40 func attackMap | function attackMap()
 ditchddos-l7/src/panel/assets/js/bans.js:7 const HOUR | const HOUR = 3600
 ditchddos-l7/src/panel/assets/js/bans.js:8 const DAY | const DAY = 24 * HOUR
 ditchddos-l7/src/panel/assets/js/bans.js:9 const LENGTHS | const LENGTHS = [ ["3600", t("1 hour")], ["86400", t("24 hours")], ["604800", t("7 days")], ["0", t("Permanent")], ["custom", t("Custom")], ]
@@ -6032,24 +6044,27 @@ ditchddos-l7/src/panel/assets/js/bans.js:109 func friendly | function friendly(e
 ditchddos-l7/src/panel/assets/js/bans.js:116 func addBanDialog | function addBanDialog({ target = "", nodes = [], onDone })
 ditchddos-l7/src/panel/assets/js/bans.js:161 func editBanDialog | function editBanDialog({ ban, nodes = [], onDone })
 ditchddos-l7/src/panel/assets/js/charts.js:5 const ACTION_COLORS | const ACTION_COLORS = { pass: "#27A0C4", challenge: "#8E6AF0", drop: "#CC7F16", fulldrop: "#EC4F86", }
-ditchddos-l7/src/panel/assets/js/charts.js:12 const FLOW_LABEL_WIDTH | const FLOW_LABEL_WIDTH = 228
-ditchddos-l7/src/panel/assets/js/charts.js:13 const FLOW_MIN_ROW | const FLOW_MIN_ROW = 44
-ditchddos-l7/src/panel/assets/js/charts.js:14 const FLOW_ROW_PADDING | const FLOW_ROW_PADDING = 14
-ditchddos-l7/src/panel/assets/js/charts.js:15 const FLOW_TRUNK_HEIGHT | const FLOW_TRUNK_HEIGHT = 132
-ditchddos-l7/src/panel/assets/js/charts.js:16 const MIN_BAND | const MIN_BAND = 2
-ditchddos-l7/src/panel/assets/js/charts.js:17 const GAP | const GAP = 2
-ditchddos-l7/src/panel/assets/js/charts.js:19 func bandThicknesses | function bandThicknesses(values, total, available)
-ditchddos-l7/src/panel/assets/js/charts.js:34 func bandPath | function bandPath({ x0, x1, x2, x3 }, y0, y1, thickness)
-ditchddos-l7/src/panel/assets/js/charts.js:49 func flowRows | function flowRows(thicknesses, narrow)
-ditchddos-l7/src/panel/assets/js/charts.js:66 func drawFlow | function drawFlow(container, branches, total)
-ditchddos-l7/src/panel/assets/js/charts.js:148 func niceTop | function niceTop(value)
-ditchddos-l7/src/panel/assets/js/charts.js:155 const CHART_HEIGHT | const CHART_HEIGHT = 200
-ditchddos-l7/src/panel/assets/js/charts.js:156 const MARGIN | const MARGIN = { top: 12, right: 14, bottom: 26, left: 52 }
-ditchddos-l7/src/panel/assets/js/charts.js:159 func drawLines | function drawLines(container, { times, series, unit, long = false, seconds = false })
-ditchddos-l7/src/panel/assets/js/charts.js:278 func legend | function legend(series)
-ditchddos-l7/src/panel/assets/js/charts.js:289 func seriesTable | function seriesTable(times, series, unit)
-ditchddos-l7/src/panel/assets/js/charts.js:321 func sparkline | function sparkline(values, color, label)
-ditchddos-l7/src/panel/assets/js/charts.js:339 func bars | function bars(entries, { label = (entry) => entry.key, mono = false } = {})
+ditchddos-l7/src/panel/assets/js/charts.js:12 const MIN_BAND | const MIN_BAND = 2
+ditchddos-l7/src/panel/assets/js/charts.js:13 const GAP | const GAP = 2
+ditchddos-l7/src/panel/assets/js/charts.js:15 func bandThicknesses | function bandThicknesses(values, total, available)
+ditchddos-l7/src/panel/assets/js/charts.js:30 func pen | function pen(down)
+ditchddos-l7/src/panel/assets/js/charts.js:39 const TURN | const TURN = 0.4477
+ditchddos-l7/src/panel/assets/js/charts.js:43 func peel | function peel({ move, line, curve }, gate, start, thickness, end)
+ditchddos-l7/src/panel/assets/js/charts.js:63 func drawDefence | function drawDefence(container, layers, passed, total)
+ditchddos-l7/src/panel/assets/js/charts.js:151 func tip | function tip(container)
+ditchddos-l7/src/panel/assets/js/charts.js:172 func niceTop | function niceTop(value)
+ditchddos-l7/src/panel/assets/js/charts.js:179 const CHART_HEIGHT | const CHART_HEIGHT = 220
+ditchddos-l7/src/panel/assets/js/charts.js:180 const MARGIN | const MARGIN = { top: 12, right: 14, bottom: 26, left: 52 }
+ditchddos-l7/src/panel/assets/js/charts.js:181 const MIN_ZOOM | const MIN_ZOOM = 4
+ditchddos-l7/src/panel/assets/js/charts.js:185 const states | const states = new WeakMap()
+ditchddos-l7/src/panel/assets/js/charts.js:187 const groups | const groups = new Map()
+ditchddos-l7/src/panel/assets/js/charts.js:188 var gradients | let gradients = 0
+ditchddos-l7/src/panel/assets/js/charts.js:193 func drawLines | function drawLines(container, options)
+ditchddos-l7/src/panel/assets/js/charts.js:395 func switches | function switches(series, hidden, redraw, live)
+ditchddos-l7/src/panel/assets/js/charts.js:417 func legend | function legend(series)
+ditchddos-l7/src/panel/assets/js/charts.js:428 func seriesTable | function seriesTable(times, series, unit)
+ditchddos-l7/src/panel/assets/js/charts.js:460 func sparkline | function sparkline(values, color, label)
+ditchddos-l7/src/panel/assets/js/charts.js:479 func bars | function bars(entries, { label = (entry) => entry.key, mono = false } = {})
 ditchddos-l7/src/panel/assets/js/countries.js:5 const COUNTRY_CODES | const COUNTRY_CODES = ( "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ " + "CA CC CD CF CG CH CI CK CL CM CN CO CR…
 ditchddos-l7/src/panel/assets/js/countries.js:15 const KNOWN | const KNOWN = new Set(COUNTRY_CODES)
 ditchddos-l7/src/panel/assets/js/countries.js:16 const RESULTS | const RESULTS = 8
@@ -6090,12 +6105,22 @@ ditchddos-l7/src/panel/assets/js/format.js:20 func percent | function percent(pa
 ditchddos-l7/src/panel/assets/js/format.js:27 func bytes | function bytes(value)
 ditchddos-l7/src/panel/assets/js/format.js:39 func duration | function duration(seconds)
 ditchddos-l7/src/panel/assets/js/format.js:47 func clock | function clock(unixSeconds)
-ditchddos-l7/src/panel/assets/js/format.js:51 func dateTime | function dateTime(unixSeconds)
-ditchddos-l7/src/panel/assets/js/format.js:59 func ago | function ago(unixSeconds)
-ditchddos-l7/src/panel/assets/js/format.js:66 func rangeName | function rangeName(hours)
-ditchddos-l7/src/panel/assets/js/format.js:72 func inRange | function inRange(hours)
-ditchddos-l7/src/panel/assets/js/format.js:78 const LAYERS | const LAYERS = { bans: t("bans"), "rate limiting": t("rate limiting"), "GeoIP rules": t("GeoIP rules"), "network lists": t("network lists"), "anti-bot": t("anti-bot"), "path rules…
-ditchddos-l7/src/panel/assets/js/format.js:93 func layerName | const layerName = (layer) =>
+ditchddos-l7/src/panel/assets/js/format.js:51 func dayName | const dayName = (date) =>
+ditchddos-l7/src/panel/assets/js/format.js:53 func hourName | const hourName = (hour) =>
+ditchddos-l7/src/panel/assets/js/format.js:55 const regions | const regions = new Intl.DisplayNames([language], { type: "region" })
+ditchddos-l7/src/panel/assets/js/format.js:56 func countryName | function countryName(code)
+ditchddos-l7/src/panel/assets/js/format.js:64 func dateTime | function dateTime(unixSeconds)
+ditchddos-l7/src/panel/assets/js/format.js:72 func ago | function ago(unixSeconds)
+ditchddos-l7/src/panel/assets/js/format.js:79 func rangeName | function rangeName(hours)
+ditchddos-l7/src/panel/assets/js/format.js:85 func inRange | function inRange(hours)
+ditchddos-l7/src/panel/assets/js/format.js:91 const LAYERS | const LAYERS = { bans: t("bans"), "rate limiting": t("rate limiting"), "GeoIP rules": t("GeoIP rules"), "network lists": t("network lists"), "anti-bot": t("anti-bot"), "path rules…
+ditchddos-l7/src/panel/assets/js/format.js:106 func layerName | const layerName = (layer) =>
+ditchddos-l7/src/panel/assets/js/heatmap.js:7 const HOUR | const HOUR = 3600
+ditchddos-l7/src/panel/assets/js/heatmap.js:8 const DAYS | const DAYS = 7
+ditchddos-l7/src/panel/assets/js/heatmap.js:9 const LEVELS | const LEVELS = 5
+ditchddos-l7/src/panel/assets/js/heatmap.js:10 const MODES | const MODES = { all: (point) => point.allowed + point.blocked + point.challenged, stopped: (point) => point.blocked + point.challenged, }
+ditchddos-l7/src/panel/assets/js/heatmap.js:15 const SHARES | const SHARES = { all: (share) => share, stopped: Math.sqrt }
+ditchddos-l7/src/panel/assets/js/heatmap.js:19 func weekMap | function weekMap()
 ditchddos-l7/src/panel/assets/js/i18n.js:2 const STORE_KEY | const STORE_KEY = "ditch.language"
 ditchddos-l7/src/panel/assets/js/i18n.js:3 const SOURCE | const SOURCE = "en"
 ditchddos-l7/src/panel/assets/js/i18n.js:5 func stored | function stored()
@@ -6114,6 +6139,10 @@ ditchddos-l7/src/panel/assets/js/i18n.js:63 func t | function t(text, params)
 ditchddos-l7/src/panel/assets/js/i18n.js:69 func tn | function tn(count, one, other, params)
 ditchddos-l7/src/panel/assets/js/i18n.js:79 func chosenLanguage | function chosenLanguage()
 ditchddos-l7/src/panel/assets/js/i18n.js:84 func rememberLanguage | function rememberLanguage(code)
+ditchddos-l7/src/panel/assets/js/livefeed.js:8 const FEED_MS | const FEED_MS = 20_000
+ditchddos-l7/src/panel/assets/js/livefeed.js:9 const FEED_ROWS | const FEED_ROWS = 8
+ditchddos-l7/src/panel/assets/js/livefeed.js:10 const FEED_HOURS | const FEED_HOURS = 24
+ditchddos-l7/src/panel/assets/js/livefeed.js:13 func stoppedFeed | function stoppedFeed(domain)
 ditchddos-l7/src/panel/assets/js/main.js:40 const BADGE_REFRESH_MS | const BADGE_REFRESH_MS = 30_000
 ditchddos-l7/src/panel/assets/js/main.js:44 const GLOBAL_NAV | const GLOBAL_NAV = [ [null, [ ["overview", t("Overview"), "bx-grid-alt", overview], ["domains", t("Domains"), "bx-globe", domains], ]], [t("Security"), [ ["bans", t("Blocked addre…
 ditchddos-l7/src/panel/assets/js/main.js:72 const GLOBAL_HIDDEN | const GLOBAL_HIDDEN = [["account", t("Account"), "bx-user", account]]
@@ -6144,20 +6173,21 @@ ditchddos-l7/src/panel/assets/js/main.js:187 func showLogin | function showLogin
 ditchddos-l7/src/panel/assets/js/main.js:285 func navLinks | function navLinks(nav, href, more)
 ditchddos-l7/src/panel/assets/js/main.js:315 func sidebarFoot | function sidebarFoot(frame)
 ditchddos-l7/src/panel/assets/js/main.js:324 func searchScope | function searchScope()
-ditchddos-l7/src/panel/assets/js/main.js:345 func shell | function shell(session)
-ditchddos-l7/src/panel/assets/js/main.js:438 func closeButton | function closeButton(frame)
-ditchddos-l7/src/panel/assets/js/main.js:446 func drawGlobalSidebar | function drawGlobalSidebar(frame)
-ditchddos-l7/src/panel/assets/js/main.js:456 func drawDomainSidebar | function drawDomainSidebar(frame, name)
-ditchddos-l7/src/panel/assets/js/main.js:478 func loadDomainNames | async function loadDomainNames()
-ditchddos-l7/src/panel/assets/js/main.js:486 func drawCrumbs | function drawCrumbs(frame, route, label)
-ditchddos-l7/src/panel/assets/js/main.js:501 var underAttack | let underAttack = null
-ditchddos-l7/src/panel/assets/js/main.js:503 func refreshUnderAttack | async function refreshUnderAttack()
-ditchddos-l7/src/panel/assets/js/main.js:513 func drawUnderAttack | function drawUnderAttack()
-ditchddos-l7/src/panel/assets/js/main.js:531 func drawDomainState | async function drawDomainState(frame, name)
-ditchddos-l7/src/panel/assets/js/main.js:569 func markCurrent | function markCurrent(frame, name)
-ditchddos-l7/src/panel/assets/js/main.js:584 func route | async function route()
-ditchddos-l7/src/panel/assets/js/main.js:642 func onHashChange | async function onHashChange()
-ditchddos-l7/src/panel/assets/js/main.js:660 func start | async function start()
+ditchddos-l7/src/panel/assets/js/main.js:346 func accountMenu | function accountMenu(session)
+ditchddos-l7/src/panel/assets/js/main.js:381 func shell | function shell(session)
+ditchddos-l7/src/panel/assets/js/main.js:436 func closeButton | function closeButton(frame)
+ditchddos-l7/src/panel/assets/js/main.js:444 func drawGlobalSidebar | function drawGlobalSidebar(frame)
+ditchddos-l7/src/panel/assets/js/main.js:454 func drawDomainSidebar | function drawDomainSidebar(frame, name)
+ditchddos-l7/src/panel/assets/js/main.js:476 func loadDomainNames | async function loadDomainNames()
+ditchddos-l7/src/panel/assets/js/main.js:485 func drawCrumbs | function drawCrumbs(frame, route, view)
+ditchddos-l7/src/panel/assets/js/main.js:493 var underAttack | let underAttack = null
+ditchddos-l7/src/panel/assets/js/main.js:495 func refreshUnderAttack | async function refreshUnderAttack()
+ditchddos-l7/src/panel/assets/js/main.js:505 func drawUnderAttack | function drawUnderAttack()
+ditchddos-l7/src/panel/assets/js/main.js:523 func drawDomainState | async function drawDomainState(frame, name)
+ditchddos-l7/src/panel/assets/js/main.js:566 func markCurrent | function markCurrent(frame, name)
+ditchddos-l7/src/panel/assets/js/main.js:581 func route | async function route()
+ditchddos-l7/src/panel/assets/js/main.js:639 func onHashChange | async function onHashChange()
+ditchddos-l7/src/panel/assets/js/main.js:657 func start | async function start()
 ditchddos-l7/src/panel/assets/js/nodes.js:5 var names | let names = new Map()
 ditchddos-l7/src/panel/assets/js/nodes.js:7 func loadNodeNames | async function loadNodeNames()
 ditchddos-l7/src/panel/assets/js/nodes.js:16 func nodeName | const nodeName = (url) =>
@@ -6168,6 +6198,7 @@ ditchddos-l7/src/panel/assets/js/passkey.js:17 func passkeysAvailable | function
 ditchddos-l7/src/panel/assets/js/passkey.js:21 func passkeyError | function passkeyError(err)
 ditchddos-l7/src/panel/assets/js/passkey.js:28 func createPasskey | async function createPasskey(options)
 ditchddos-l7/src/panel/assets/js/passkey.js:43 func getPasskey | async function getPasskey(options)
+ditchddos-l7/src/panel/assets/js/poll.js:3 func later | function later(work, delay)
 ditchddos-l7/src/panel/assets/js/presets.js:3 const DROP_NAMES | const DROP_NAMES = { malformed: t("Malformed packets"), ditchddos: t("Bans from the WAF"), ratelimit: t("Bans from rate limits"), manual: t("Manual bans"), manual_block: t("Blocke…
 ditchddos-l7/src/panel/assets/js/presets.js:28 func dropName | const dropName = (slot) =>
 ditchddos-l7/src/panel/assets/js/presets.js:30 const PRESET_SWITCHES | const PRESET_SWITCHES = { geoip: ["preset_geoblock", t("Geoblocking")], malicious: ["preset_malicious", t("Malicious networks")], asn: ["preset_asn", t("Networks by AS")], }
@@ -6182,89 +6213,91 @@ ditchddos-l7/src/panel/assets/js/stats.js:9 const LONG_RANGES | const LONG_RANGE
 ditchddos-l7/src/panel/assets/js/stats.js:18 const ENCRYPTION_COLORS | const ENCRYPTION_COLORS = { plaintext: "#8A8F98", tls: "#27A0C4", pq: "#2FB67C", }
 ditchddos-l7/src/panel/assets/js/stats.js:24 const KEY_EXCHANGES | const KEY_EXCHANGES = { x25519mlkem768: t("X25519MLKEM768 (post-quantum)"), x25519: "X25519", secp256r1: "P-256", secp384r1: "P-384", other: t("Other"), }
 ditchddos-l7/src/panel/assets/js/stats.js:32 func keyExchangeName | const keyExchangeName = (key) =>
-ditchddos-l7/src/panel/assets/js/stats.js:34 func metric | function metric(label, value, note)
-ditchddos-l7/src/panel/assets/js/stats.js:39 func change | function change(current, previous)
-ditchddos-l7/src/panel/assets/js/stats.js:47 func pqMetric | function pqMetric(summary, previous)
-ditchddos-l7/src/panel/assets/js/stats.js:57 func encryptionLines | function encryptionLines(series)
-ditchddos-l7/src/panel/assets/js/stats.js:70 func encryptionBars | function encryptionBars(summary)
-ditchddos-l7/src/panel/assets/js/stats.js:79 func stopped | const stopped = (row) =>
-ditchddos-l7/src/panel/assets/js/stats.js:82 func domainTable | function domainTable(rows, href)
-ditchddos-l7/src/panel/assets/js/stats.js:98 func nodeTable | function nodeTable(rows)
-ditchddos-l7/src/panel/assets/js/stats.js:114 func sourceHint | function sourceHint(source)
+ditchddos-l7/src/panel/assets/js/stats.js:35 func metric | function metric(label, value, notes, line)
+ditchddos-l7/src/panel/assets/js/stats.js:47 func wholeBuckets | function wholeBuckets(analytics, hours)
+ditchddos-l7/src/panel/assets/js/stats.js:55 func trend | function trend(series, value, color)
+ditchddos-l7/src/panel/assets/js/stats.js:60 func change | function change(current, previous)
+ditchddos-l7/src/panel/assets/js/stats.js:68 func pqMetric | function pqMetric(summary, previous)
+ditchddos-l7/src/panel/assets/js/stats.js:78 func encryptionLines | function encryptionLines(series)
+ditchddos-l7/src/panel/assets/js/stats.js:91 func encryptionBars | function encryptionBars(summary)
+ditchddos-l7/src/panel/assets/js/stats.js:100 func stopped | const stopped = (row) =>
+ditchddos-l7/src/panel/assets/js/stats.js:103 func domainTable | function domainTable(rows, href)
+ditchddos-l7/src/panel/assets/js/stats.js:119 func nodeTable | function nodeTable(rows)
+ditchddos-l7/src/panel/assets/js/stats.js:135 func sourceHint | function sourceHint(source)
 ditchddos-l7/src/panel/assets/js/theme.js:4 const THEMES | const THEMES = [ ["dark", t("Dark")], ["oled", t("Dark OLED")], ["light", t("Light")], ]
 ditchddos-l7/src/panel/assets/js/theme.js:9 const ACCENTS | const ACCENTS = [ ["orange", t("Orange")], ["red", t("Red")], ["blue", t("Blue")], ["green", t("Green")], ["purple", t("Purple")], ["yellow", t("Yellow")], ]
 ditchddos-l7/src/panel/assets/js/theme.js:17 const WIDTHS | const WIDTHS = [ ["centered", t("Centered")], ["full", t("Full width")], ]
 ditchddos-l7/src/panel/assets/js/theme.js:22 const root | const root = document.documentElement
 ditchddos-l7/src/panel/assets/js/theme.js:24 func store | function store(key, value)
 ditchddos-l7/src/panel/assets/js/theme.js:32 func current | function current()
-ditchddos-l7/src/panel/assets/js/theme.js:41 func darkVariant | function darkVariant()
-ditchddos-l7/src/panel/assets/js/theme.js:49 func apply | function apply({ theme, accent, width })
-ditchddos-l7/src/panel/assets/js/theme.js:67 func adopt | function adopt(appearance)
-ditchddos-l7/src/panel/assets/js/theme.js:79 var browserOnly | let browserOnly = false
-ditchddos-l7/src/panel/assets/js/theme.js:81 func keepInBrowser | function keepInBrowser()
-ditchddos-l7/src/panel/assets/js/theme.js:86 func chooseLanguage | async function chooseLanguage(code, { save = true } = {})
-ditchddos-l7/src/panel/assets/js/theme.js:97 func choose | async function choose(change)
+ditchddos-l7/src/panel/assets/js/theme.js:40 func apply | function apply({ theme, accent, width })
+ditchddos-l7/src/panel/assets/js/theme.js:57 func adopt | function adopt(appearance)
+ditchddos-l7/src/panel/assets/js/theme.js:69 var browserOnly | let browserOnly = false
+ditchddos-l7/src/panel/assets/js/theme.js:71 func keepInBrowser | function keepInBrowser()
+ditchddos-l7/src/panel/assets/js/theme.js:76 func chooseLanguage | async function chooseLanguage(code, { save = true } = {})
+ditchddos-l7/src/panel/assets/js/theme.js:87 func choose | async function choose(change)
 ditchddos-l7/src/panel/assets/js/ui.js:4 const MAX_TOASTS | const MAX_TOASTS = 3
 ditchddos-l7/src/panel/assets/js/ui.js:5 var toastRegion | let toastRegion = null
 ditchddos-l7/src/panel/assets/js/ui.js:7 func toast | function toast(message, kind = "good")
 ditchddos-l7/src/panel/assets/js/ui.js:18 func failure | function failure(err)
 ditchddos-l7/src/panel/assets/js/ui.js:23 func button | function button(label, action, { kind = "plain", name, title } = {})
-ditchddos-l7/src/panel/assets/js/ui.js:43 func confirmDialog | function confirmDialog({ title, body, action, danger = true })
+ditchddos-l7/src/panel/assets/js/ui.js:43 func confirmDialog | function confirmDialog({ title, body, action, danger = true, cancel = t("Keep it") })
 ditchddos-l7/src/panel/assets/js/ui.js:70 func formDialog | function formDialog({ title, intro, fields, submit, onSubmit })
-ditchddos-l7/src/panel/assets/js/ui.js:113 var nextId | let nextId = 0
-ditchddos-l7/src/panel/assets/js/ui.js:115 func field | function field(label, control, hint)
-ditchddos-l7/src/panel/assets/js/ui.js:128 func input | function input(value, onChange, props = {})
-ditchddos-l7/src/panel/assets/js/ui.js:137 func numberInput | function numberInput(value, onChange, props = {})
-ditchddos-l7/src/panel/assets/js/ui.js:147 const DURATION_UNITS | const DURATION_UNITS = [ ["1", t("seconds")], ["60", t("minutes")], ["3600", t("hours")], ["86400", t("days")], ]
-ditchddos-l7/src/panel/assets/js/ui.js:155 func durationInput | function durationInput(value, onChange, { min = 0, label } = {})
-ditchddos-l7/src/panel/assets/js/ui.js:176 func textarea | function textarea(value, onChange, props = {})
-ditchddos-l7/src/panel/assets/js/ui.js:186 func linesInput | function linesInput(values, onChange, props = {})
-ditchddos-l7/src/panel/assets/js/ui.js:192 func select | function select(value, options, onChange, props = {})
-ditchddos-l7/src/panel/assets/js/ui.js:202 func toggle | function toggle(checked, onChange, label, hint, { hideLabel = false } = {})
-ditchddos-l7/src/panel/assets/js/ui.js:219 func segmented | function segmented(value, options, onChange, label)
-ditchddos-l7/src/panel/assets/js/ui.js:246 func section | function section(title, hint, ...content)
-ditchddos-l7/src/panel/assets/js/ui.js:254 func notice | function notice(kind, title, body, action)
-ditchddos-l7/src/panel/assets/js/ui.js:263 func empty | function empty(title, body, action)
-ditchddos-l7/src/panel/assets/js/ui.js:267 func header | function header(title, intro, ...tools)
-ditchddos-l7/src/panel/assets/js/ui.js:275 func table | function table(columns, rows, { rowKey } = {})
-ditchddos-l7/src/panel/assets/js/ui.js:303 func editor | function editor(onSave)
-ditchddos-l7/src/panel/assets/js/ui.js:336 func actionOf | function actionOf(rule)
-ditchddos-l7/src/panel/assets/js/ui.js:340 const ACTIONS | const ACTIONS = [ ["pass", t("Allow")], ["challenge", t("Challenge")], ["drop", t("Block")], ["full-drop", t("Block and ban")], ]
-ditchddos-l7/src/panel/assets/js/ui.js:347 func actionName | const actionName = (value) =>
-ditchddos-l7/src/panel/assets/js/ui.js:350 const CHALLENGE_TYPES | const CHALLENGE_TYPES = [ ["js_pow", t("Invisible proof of work")], ["total_basic", t("I'm not a robot")], ["math", t("Math problem")], ["color", t("Pick a color")], ["balloons", …
-ditchddos-l7/src/panel/assets/js/ui.js:361 func challengeSelect | function challengeSelect(value, onChange, label)
-ditchddos-l7/src/panel/assets/js/ui.js:369 func actionControl | function actionControl(rule, onChange, label, { defaultBanSecs, actions = ACTIONS } = {})
-ditchddos-l7/src/panel/assets/js/ui.js:408 func ja4Stack | function ja4Stack(entry)
-ditchddos-l7/src/panel/assets/js/ui.js:413 func statusDot | function statusDot(kind, label)
-ditchddos-l7/src/panel/assets/js/ui.js:418 func pill | function pill(kind, label)
-ditchddos-l7/src/panel/assets/js/ui.js:423 func panel | function panel(title, hint, ...content)
-ditchddos-l7/src/panel/assets/js/ui.js:431 func groupTitle | function groupTitle(title, hint)
-ditchddos-l7/src/panel/assets/js/ui.js:435 func facts | function facts(pairs)
-ditchddos-l7/src/panel/assets/js/ui.js:442 func skeleton | function skeleton(lines = 3)
-ditchddos-l7/src/panel/assets/js/ui.js:446 func searchInput | function searchInput(value, onInput, placeholder = t("Search"))
-ditchddos-l7/src/panel/assets/js/ui.js:461 func tabs | function tabs(items, current, onSelect)
-ditchddos-l7/src/panel/assets/js/ui.js:480 func downloadJson | function downloadJson(fileName, value)
-ditchddos-l7/src/panel/assets/js/ui.js:490 func copyButton | function copyButton(text, label = t("Copy"))
-ditchddos-l7/src/panel/assets/js/ui.js:498 func typeToConfirm | function typeToConfirm({ title, body, name, action })
-ditchddos-l7/src/panel/assets/js/ui.js:536 const CAPTCHAS | const CAPTCHAS = CHALLENGE_TYPES.filter(([value]) => value !== "js_pow" && value !== "managed")
-ditchddos-l7/src/panel/assets/js/ui.js:538 const VERDICTS | const VERDICTS = [ ["pass", t("Allow")], ["challenge", t("Challenge")], ["js", t("JS challenge")], ["captcha", t("Captcha")], ["drop", t("Block")], ["full-drop", t("Block + ban")]…
-ditchddos-l7/src/panel/assets/js/ui.js:547 func verdictOf | function verdictOf(rule)
-ditchddos-l7/src/panel/assets/js/ui.js:554 const BAN_LENGTHS | const BAN_LENGTHS = [ ["", t("Default ban length")], ["600", t("10 minutes")], ["3600", t("1 hour")], ["86400", t("24 hours")], ["604800", t("7 days")], ["custom", t("Custom")], ]
-ditchddos-l7/src/panel/assets/js/ui.js:564 func banLength | function banLength(secs, onChange, label)
-ditchddos-l7/src/panel/assets/js/ui.js:586 func verdictControl | function verdictControl(rule, onChange, label, { allow = VERDICTS.map(([value]) => value) } = {})
-ditchddos-l7/src/panel/assets/js/ui.js:628 func keepTab | function keepTab(key)
-ditchddos-l7/src/panel/assets/js/ui.js:637 func paneTabs | function paneTabs(items, current)
-ditchddos-l7/src/panel/assets/js/ui.js:680 const root | const root = document.documentElement
-ditchddos-l7/src/panel/assets/js/ui.js:682 func expertView | const expertView = () =>
-ditchddos-l7/src/panel/assets/js/ui.js:686 func setView | function setView(view)
-ditchddos-l7/src/panel/assets/js/ui.js:697 func viewSwitch | function viewSwitch()
-ditchddos-l7/src/panel/assets/js/ui.js:702 const opened | const opened = new Set()
-ditchddos-l7/src/panel/assets/js/ui.js:703 func foldProps | const foldProps = (title) =>
-ditchddos-l7/src/panel/assets/js/ui.js:713 func advanced | function advanced(summary, ...content)
-ditchddos-l7/src/panel/assets/js/ui.js:718 func fold | function fold(title, hint, ...content)
-ditchddos-l7/src/panel/assets/js/ui.js:727 func matrixRow | function matrixRow(name, hint, control)
-ditchddos-l7/src/panel/assets/js/ui.js:731 func infoDialog | function infoDialog(title, ...content)
-ditchddos-l7/src/panel/assets/js/ui.js:749 func pageLanguageOptions | const pageLanguageOptions = () =>
+ditchddos-l7/src/panel/assets/js/ui.js:114 func arrowKeys | function arrowKeys(event)
+ditchddos-l7/src/panel/assets/js/ui.js:127 var nextId | let nextId = 0
+ditchddos-l7/src/panel/assets/js/ui.js:129 func field | function field(label, control, hint)
+ditchddos-l7/src/panel/assets/js/ui.js:142 func input | function input(value, onChange, props = {})
+ditchddos-l7/src/panel/assets/js/ui.js:151 func numberInput | function numberInput(value, onChange, props = {})
+ditchddos-l7/src/panel/assets/js/ui.js:161 const DURATION_UNITS | const DURATION_UNITS = [ ["1", t("seconds")], ["60", t("minutes")], ["3600", t("hours")], ["86400", t("days")], ]
+ditchddos-l7/src/panel/assets/js/ui.js:169 func durationInput | function durationInput(value, onChange, { min = 0, label } = {})
+ditchddos-l7/src/panel/assets/js/ui.js:190 func textarea | function textarea(value, onChange, props = {})
+ditchddos-l7/src/panel/assets/js/ui.js:200 func linesInput | function linesInput(values, onChange, props = {})
+ditchddos-l7/src/panel/assets/js/ui.js:206 func select | function select(value, options, onChange, props = {})
+ditchddos-l7/src/panel/assets/js/ui.js:216 func toggle | function toggle(checked, onChange, label, hint, { hideLabel = false } = {})
+ditchddos-l7/src/panel/assets/js/ui.js:233 func segmented | function segmented(value, options, onChange, label)
+ditchddos-l7/src/panel/assets/js/ui.js:261 func section | function section(title, hint, ...content)
+ditchddos-l7/src/panel/assets/js/ui.js:269 func notice | function notice(kind, title, body, action)
+ditchddos-l7/src/panel/assets/js/ui.js:278 func empty | function empty(title, body, action)
+ditchddos-l7/src/panel/assets/js/ui.js:282 func header | function header(title, intro, ...tools)
+ditchddos-l7/src/panel/assets/js/ui.js:292 func table | function table(columns, rows, { rowKey } = {})
+ditchddos-l7/src/panel/assets/js/ui.js:320 func editor | function editor(onSave)
+ditchddos-l7/src/panel/assets/js/ui.js:353 func actionOf | function actionOf(rule)
+ditchddos-l7/src/panel/assets/js/ui.js:357 const ACTIONS | const ACTIONS = [ ["pass", t("Allow")], ["challenge", t("Challenge")], ["drop", t("Block")], ["full-drop", t("Block and ban")], ]
+ditchddos-l7/src/panel/assets/js/ui.js:364 func actionName | const actionName = (value) =>
+ditchddos-l7/src/panel/assets/js/ui.js:367 const CHALLENGE_TYPES | const CHALLENGE_TYPES = [ ["js_pow", t("Invisible proof of work")], ["total_basic", t("I'm not a robot")], ["math", t("Math problem")], ["color", t("Pick a color")], ["balloons", …
+ditchddos-l7/src/panel/assets/js/ui.js:378 func challengeSelect | function challengeSelect(value, onChange, label)
+ditchddos-l7/src/panel/assets/js/ui.js:386 func actionControl | function actionControl(rule, onChange, label, { defaultBanSecs, actions = ACTIONS } = {})
+ditchddos-l7/src/panel/assets/js/ui.js:425 func ja4Stack | function ja4Stack(entry)
+ditchddos-l7/src/panel/assets/js/ui.js:430 func statusDot | function statusDot(kind, label)
+ditchddos-l7/src/panel/assets/js/ui.js:435 func pill | function pill(kind, label)
+ditchddos-l7/src/panel/assets/js/ui.js:440 func panel | function panel(title, hint, ...content)
+ditchddos-l7/src/panel/assets/js/ui.js:448 func groupTitle | function groupTitle(title, hint)
+ditchddos-l7/src/panel/assets/js/ui.js:452 func facts | function facts(pairs)
+ditchddos-l7/src/panel/assets/js/ui.js:459 func skeleton | function skeleton(lines = 3)
+ditchddos-l7/src/panel/assets/js/ui.js:463 func searchInput | function searchInput(value, onInput, placeholder = t("Search"))
+ditchddos-l7/src/panel/assets/js/ui.js:478 func tabs | function tabs(items, current, onSelect)
+ditchddos-l7/src/panel/assets/js/ui.js:497 func downloadJson | function downloadJson(fileName, value)
+ditchddos-l7/src/panel/assets/js/ui.js:507 func copyButton | function copyButton(text, label = t("Copy"))
+ditchddos-l7/src/panel/assets/js/ui.js:515 func typeToConfirm | function typeToConfirm({ title, body, name, action })
+ditchddos-l7/src/panel/assets/js/ui.js:553 const CAPTCHAS | const CAPTCHAS = CHALLENGE_TYPES.filter(([value]) => value !== "js_pow" && value !== "managed")
+ditchddos-l7/src/panel/assets/js/ui.js:555 const VERDICTS | const VERDICTS = [ ["pass", t("Allow")], ["challenge", t("Challenge")], ["js", t("JS challenge")], ["captcha", t("Captcha")], ["drop", t("Block")], ["full-drop", t("Block + ban")]…
+ditchddos-l7/src/panel/assets/js/ui.js:564 func verdictOf | function verdictOf(rule)
+ditchddos-l7/src/panel/assets/js/ui.js:571 const BAN_LENGTHS | const BAN_LENGTHS = [ ["", t("Default ban length")], ["600", t("10 minutes")], ["3600", t("1 hour")], ["86400", t("24 hours")], ["604800", t("7 days")], ["custom", t("Custom")], ]
+ditchddos-l7/src/panel/assets/js/ui.js:581 func banLength | function banLength(secs, onChange, label)
+ditchddos-l7/src/panel/assets/js/ui.js:603 func verdictControl | function verdictControl(rule, onChange, label, { allow = VERDICTS.map(([value]) => value) } = {})
+ditchddos-l7/src/panel/assets/js/ui.js:645 func keepTab | function keepTab(key)
+ditchddos-l7/src/panel/assets/js/ui.js:654 func paneTabs | function paneTabs(items, current)
+ditchddos-l7/src/panel/assets/js/ui.js:705 const root | const root = document.documentElement
+ditchddos-l7/src/panel/assets/js/ui.js:707 func expertView | const expertView = () =>
+ditchddos-l7/src/panel/assets/js/ui.js:711 func setView | function setView(view)
+ditchddos-l7/src/panel/assets/js/ui.js:722 func viewSwitch | function viewSwitch()
+ditchddos-l7/src/panel/assets/js/ui.js:727 const opened | const opened = new Set()
+ditchddos-l7/src/panel/assets/js/ui.js:728 func foldProps | const foldProps = (title) =>
+ditchddos-l7/src/panel/assets/js/ui.js:738 func advanced | function advanced(summary, ...content)
+ditchddos-l7/src/panel/assets/js/ui.js:743 func fold | function fold(title, hint, ...content)
+ditchddos-l7/src/panel/assets/js/ui.js:752 func matrixRow | function matrixRow(name, hint, control)
+ditchddos-l7/src/panel/assets/js/ui.js:756 func infoDialog | function infoDialog(title, ...content)
+ditchddos-l7/src/panel/assets/js/ui.js:774 func pageLanguageOptions | const pageLanguageOptions = () =>
 ditchddos-l7/src/panel/assets/js/views/account.js:30 func signedOut | function signedOut(message)
 ditchddos-l7/src/panel/assets/js/views/account.js:34 func changeUsername | function changeUsername(current)
 ditchddos-l7/src/panel/assets/js/views/account.js:58 func showRecoveryCodes | function showRecoveryCodes(codes, onDone)
@@ -6315,12 +6348,11 @@ ditchddos-l7/src/panel/assets/js/views/agents.js:183 func uploadSection | functi
 ditchddos-l7/src/panel/assets/js/views/agents.js:257 func sourceDialog | function sourceDialog(view, existing, save)
 ditchddos-l7/src/panel/assets/js/views/agents.js:309 func sourcesSection | function sourcesSection(view, report, refresh)
 ditchddos-l7/src/panel/assets/js/views/agents.js:375 func agentsTab | function agentsTab()
-ditchddos-l7/src/panel/assets/js/views/analytics.js:14 const regions | const regions = new Intl.DisplayNames([language], { type: "region" })
-ditchddos-l7/src/panel/assets/js/views/analytics.js:15 func countryName | function countryName(code)
-ditchddos-l7/src/panel/assets/js/views/analytics.js:23 const STATUS_NAMES | const STATUS_NAMES = { 200: "OK", 301: t("Moved"), 302: t("Found"), 304: t("Not modified"), 403: t("Forbidden"), 404: t("Not found"), 429: t("Too many requests"), 500: t("Server e…
-ditchddos-l7/src/panel/assets/js/views/analytics.js:24 const ACTION_NAMES | const ACTION_NAMES = { pass: t("Allowed"), challenge: t("Challenged"), drop: t("Blocked"), "full-drop": t("Blocked and banned") }
-ditchddos-l7/src/panel/assets/js/views/analytics.js:26 func bucketUnit | function bucketUnit(secs)
-ditchddos-l7/src/panel/assets/js/views/analytics.js:32 func render | async function render(root, [tab, wanted] = [])
+ditchddos-l7/src/panel/assets/js/views/analytics.js:16 const STATUS_NAMES | const STATUS_NAMES = { 200: "OK", 301: t("Moved"), 302: t("Found"), 304: t("Not modified"), 403: t("Forbidden"), 404: t("Not found"), 429: t("Too many requests"), 500: t("Server e…
+ditchddos-l7/src/panel/assets/js/views/analytics.js:17 const ACTION_NAMES | const ACTION_NAMES = { pass: t("Allowed"), challenge: t("Challenged"), drop: t("Blocked"), "full-drop": t("Blocked and banned") }
+ditchddos-l7/src/panel/assets/js/views/analytics.js:19 func bucketUnit | function bucketUnit(secs)
+ditchddos-l7/src/panel/assets/js/views/analytics.js:25 const WEEK_HOURS | const WEEK_HOURS = 168
+ditchddos-l7/src/panel/assets/js/views/analytics.js:27 func render | async function render(root, [tab, wanted] = [])
 ditchddos-l7/src/panel/assets/js/views/backup.js:7 const KINDS | const KINDS = { geoip: t("Country set"), malicious: t("Bad network or your set"), bots: t("Known bots"), asn: t("ASN set"), uptime: t("Uptime monitors"), proxies: t("Trusted proxi…
 ditchddos-l7/src/panel/assets/js/views/backup.js:17 func exportSection | function exportSection()
 ditchddos-l7/src/panel/assets/js/views/backup.js:41 func changesTable | function changesTable(changes)
@@ -6445,13 +6477,13 @@ ditchddos-l7/src/panel/assets/js/views/domain/edge.js:153 func previewPanel | fu
 ditchddos-l7/src/panel/assets/js/views/domain/edge.js:189 func ruleTable | function ruleTable(rules, side, touch, errors, onChange)
 ditchddos-l7/src/panel/assets/js/views/domain/edge.js:274 func headersSection | function headersSection(headers, touch, errors)
 ditchddos-l7/src/panel/assets/js/views/domain/edge.js:294 func render | async function render(root, { domain: name })
-ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:8 const ERROR_STATUSES | const ERROR_STATUSES = [403, 429, 502]
-ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:9 const PROXY_PROTOCOL | const PROXY_PROTOCOL = { off: t("Off"), v1: "v1", v2: "v2", any: t("v1 or v2") }
-ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:11 func templateName | function templateName(domainName, status)
-ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:16 func protocolsSection | function protocolsSection(domain, touch)
-ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:35 func listeningSection | function listeningSection(settings)
-ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:53 func errorPagesSection | function errorPagesSection(view, touch, context)
-ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:144 func render | async function render(root, { domain: name, params })
+ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:9 const ERROR_STATUSES | const ERROR_STATUSES = [403, 429, 502]
+ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:10 const PROXY_PROTOCOL | const PROXY_PROTOCOL = { off: t("Off"), v1: "v1", v2: "v2", any: t("v1 or v2") }
+ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:12 func templateName | function templateName(domainName, status)
+ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:17 func protocolsSection | function protocolsSection(domain, touch)
+ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:36 func listeningSection | function listeningSection(settings)
+ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:54 func errorPagesSection | function errorPagesSection(view, touch, context)
+ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js:145 func render | async function render(root, { domain: name, params })
 ditchddos-l7/src/panel/assets/js/views/domain/expressions.js:7 const FIELDS | const FIELDS = [ ["client_ip", t("Client IP")], ["ip_set", t("IP set")], ["asn", "ASN"], ["country", t("Country")], ["source", t("Source")], ["agent_set", t("User-Agent set")], ["…
 ditchddos-l7/src/panel/assets/js/views/domain/expressions.js:28 const MEMBERSHIP | const MEMBERSHIP = [["eq", t("is")], ["ne", t("is not")], ["in", t("is one of")], ["not_in", t("is not one of")]]
 ditchddos-l7/src/panel/assets/js/views/domain/expressions.js:29 const TEXT_OPS | const TEXT_OPS = [...MEMBERSHIP, ["contains", t("contains")], ["starts_with", t("starts with")], ["ends_with", t("ends with")], ["matches", t("matches regex")]]
@@ -6490,16 +6522,15 @@ ditchddos-l7/src/panel/assets/js/views/domain/login.js:10 const DEFAULTS | const
 ditchddos-l7/src/panel/assets/js/views/domain/login.js:19 func newEndpoint | const newEndpoint = () =>
 ditchddos-l7/src/panel/assets/js/views/domain/login.js:28 func loginSection | function loginSection(view, touch, redraw)
 ditchddos-l7/src/panel/assets/js/views/domain/logs.js:5 func render | async function render(root, { domain: name })
-ditchddos-l7/src/panel/assets/js/views/domain/overview.js:15 const REFRESH_MS | const REFRESH_MS = 10_000
-ditchddos-l7/src/panel/assets/js/views/domain/overview.js:16 const RANGES | const RANGES = LONG_RANGES
-ditchddos-l7/src/panel/assets/js/views/domain/overview.js:17 const DURATIONS | const DURATIONS = [ ["on", t("Until turned off")], ["on:900", t("For 15 minutes")], ["on:3600", t("For 1 hour")], ["on:21600", t("For 6 hours")], ]
-ditchddos-l7/src/panel/assets/js/views/domain/overview.js:24 func metric | function metric(label, value, note)
-ditchddos-l7/src/panel/assets/js/views/domain/overview.js:28 func bucketUnit | function bucketUnit(secs)
-ditchddos-l7/src/panel/assets/js/views/domain/overview.js:34 func originHealth | function originHealth(name, upstreams)
-ditchddos-l7/src/panel/assets/js/views/domain/overview.js:44 func cacheRatio | function cacheRatio(view)
-ditchddos-l7/src/panel/assets/js/views/domain/overview.js:52 func attackBand | function attackBand(name, onChanged)
-ditchddos-l7/src/panel/assets/js/views/domain/overview.js:112 func quickActions | function quickActions(name, onChanged)
-ditchddos-l7/src/panel/assets/js/views/domain/overview.js:179 func render | async function render(root, { domain: name })
+ditchddos-l7/src/panel/assets/js/views/domain/overview.js:18 const REFRESH_MS | const REFRESH_MS = 10_000
+ditchddos-l7/src/panel/assets/js/views/domain/overview.js:19 const RANGES | const RANGES = LONG_RANGES
+ditchddos-l7/src/panel/assets/js/views/domain/overview.js:20 const DURATIONS | const DURATIONS = [ ["on", t("Until turned off")], ["on:900", t("For 15 minutes")], ["on:3600", t("For 1 hour")], ["on:21600", t("For 6 hours")], ]
+ditchddos-l7/src/panel/assets/js/views/domain/overview.js:27 func bucketUnit | function bucketUnit(secs)
+ditchddos-l7/src/panel/assets/js/views/domain/overview.js:33 func originHealth | function originHealth(name, upstreams)
+ditchddos-l7/src/panel/assets/js/views/domain/overview.js:43 func cacheRatio | function cacheRatio(view)
+ditchddos-l7/src/panel/assets/js/views/domain/overview.js:51 func attackBand | function attackBand(name, onChanged)
+ditchddos-l7/src/panel/assets/js/views/domain/overview.js:111 func quickActions | function quickActions(name, onChanged)
+ditchddos-l7/src/panel/assets/js/views/domain/overview.js:178 func render | async function render(root, { domain: name })
 ditchddos-l7/src/panel/assets/js/views/domain/ruletext.js:12 const RULE_FIELDS | const RULE_FIELDS = [ "client_ip", "ip_set", "asn", "country", "source", "agent_set", "user_agent", "uri_path", "suspect", "referer", "referer_host", "method", "host", "http_versi…
 ditchddos-l7/src/panel/assets/js/views/domain/ruletext.js:17 const NAMED_FIELDS | const NAMED_FIELDS = new Set(["header", "cookie", "query"])
 ditchddos-l7/src/panel/assets/js/views/domain/ruletext.js:18 const RULE_ACTIONS | const RULE_ACTIONS = ["allow", "pass", "block", "challenge"]
@@ -6606,84 +6637,89 @@ ditchddos-l7/src/panel/assets/js/views/edgesync.js:76 func scopeStates | functio
 ditchddos-l7/src/panel/assets/js/views/edgesync.js:86 func previewDialog | async function previewDialog(url)
 ditchddos-l7/src/panel/assets/js/views/edgesync.js:100 func heldSection | function heldSection(held, reload)
 ditchddos-l7/src/panel/assets/js/views/edgesync.js:144 func receiverSection | function receiverSection(cluster, reload, ownDomains = [])
-ditchddos-l7/src/panel/assets/js/views/firewall.js:36 const REFRESH_MS | const REFRESH_MS = 15_000
-ditchddos-l7/src/panel/assets/js/views/firewall.js:37 const RANGES | const RANGES = [ ["1", t("1 hour")], ["24", t("24 hours")], ["168", t("7 days")], ]
-ditchddos-l7/src/panel/assets/js/views/firewall.js:43 const PRESETS | const PRESETS = [ ["preset_ditchddos", t("Bans from the WAF"), t("Addresses from Block and ban rules.")], ["preset_ratelimit", t("Bans from rate limits"), t("Addresses over a hard…
-ditchddos-l7/src/panel/assets/js/views/firewall.js:59 const REASONS | const REASONS = { ditchddos: t("WAF ban"), ratelimit: t("Rate limit"), manual: t("Manual"), }
-ditchddos-l7/src/panel/assets/js/views/firewall.js:65 const SET_KINDS | const SET_KINDS = { manual: t("Blocked by hand"), uptime: t("Uptime monitors"), malicious: t("Malicious networks"), geoip: t("Country"), asn: t("Networks by AS"), asn_pass: t("Let…
-ditchddos-l7/src/panel/assets/js/views/firewall.js:77 func presetsSection | function presetsSection(settings)
-ditchddos-l7/src/panel/assets/js/views/firewall.js:98 const ATTACH | const ATTACH = "sudo systemctl enable --now ditchddos-xdp@eth0"
-ditchddos-l7/src/panel/assets/js/views/firewall.js:100 func attachHelp | function attachHelp()
-ditchddos-l7/src/panel/assets/js/views/firewall.js:109 func internalInterfaces | function internalInterfaces(settings)
-ditchddos-l7/src/panel/assets/js/views/firewall.js:130 func dropsTable | function dropsTable(series)
-ditchddos-l7/src/panel/assets/js/views/firewall.js:155 func setProblems | function setProblems(set)
-ditchddos-l7/src/panel/assets/js/views/firewall.js:164 func setState | function setState(set)
-ditchddos-l7/src/panel/assets/js/views/firewall.js:173 func setsTable | function setsTable(xdp)
-ditchddos-l7/src/panel/assets/js/views/firewall.js:196 func synProxySection | function synProxySection()
-ditchddos-l7/src/panel/assets/js/views/firewall.js:299 func quicSection | function quicSection()
-ditchddos-l7/src/panel/assets/js/views/firewall.js:387 func trustedSection | function trustedSection()
-ditchddos-l7/src/panel/assets/js/views/firewall.js:424 func genericInterfaces | function genericInterfaces(node)
-ditchddos-l7/src/panel/assets/js/views/firewall.js:429 func interfaceList | function interfaceList(status)
-ditchddos-l7/src/panel/assets/js/views/firewall.js:443 func interfacesTable | function interfacesTable(xdp)
-ditchddos-l7/src/panel/assets/js/views/firewall.js:484 func render | async function render(root, params = [])
+ditchddos-l7/src/panel/assets/js/views/firewall.js:37 const REFRESH_MS | const REFRESH_MS = 15_000
+ditchddos-l7/src/panel/assets/js/views/firewall.js:38 const RANGES | const RANGES = [ ["1", t("1 hour")], ["24", t("24 hours")], ["168", t("7 days")], ]
+ditchddos-l7/src/panel/assets/js/views/firewall.js:44 const PRESETS | const PRESETS = [ ["preset_ditchddos", t("Bans from the WAF"), t("Addresses from Block and ban rules.")], ["preset_ratelimit", t("Bans from rate limits"), t("Addresses over a hard…
+ditchddos-l7/src/panel/assets/js/views/firewall.js:60 const REASONS | const REASONS = { ditchddos: t("WAF ban"), ratelimit: t("Rate limit"), manual: t("Manual"), }
+ditchddos-l7/src/panel/assets/js/views/firewall.js:66 const SET_KINDS | const SET_KINDS = { manual: t("Blocked by hand"), uptime: t("Uptime monitors"), malicious: t("Malicious networks"), geoip: t("Country"), asn: t("Networks by AS"), asn_pass: t("Let…
+ditchddos-l7/src/panel/assets/js/views/firewall.js:78 func presetsSection | function presetsSection(settings)
+ditchddos-l7/src/panel/assets/js/views/firewall.js:99 const ATTACH | const ATTACH = "sudo systemctl enable --now ditchddos-xdp@eth0"
+ditchddos-l7/src/panel/assets/js/views/firewall.js:101 func attachHelp | function attachHelp()
+ditchddos-l7/src/panel/assets/js/views/firewall.js:110 func internalInterfaces | function internalInterfaces(settings)
+ditchddos-l7/src/panel/assets/js/views/firewall.js:131 func dropsTable | function dropsTable(series)
+ditchddos-l7/src/panel/assets/js/views/firewall.js:156 func setProblems | function setProblems(set)
+ditchddos-l7/src/panel/assets/js/views/firewall.js:165 func setState | function setState(set)
+ditchddos-l7/src/panel/assets/js/views/firewall.js:174 func setsTable | function setsTable(xdp)
+ditchddos-l7/src/panel/assets/js/views/firewall.js:197 func synProxySection | function synProxySection()
+ditchddos-l7/src/panel/assets/js/views/firewall.js:300 func quicSection | function quicSection()
+ditchddos-l7/src/panel/assets/js/views/firewall.js:388 func trustedSection | function trustedSection()
+ditchddos-l7/src/panel/assets/js/views/firewall.js:425 func genericInterfaces | function genericInterfaces(node)
+ditchddos-l7/src/panel/assets/js/views/firewall.js:430 func interfaceList | function interfaceList(status)
+ditchddos-l7/src/panel/assets/js/views/firewall.js:444 func interfacesTable | function interfacesTable(xdp)
+ditchddos-l7/src/panel/assets/js/views/firewall.js:485 func render | async function render(root, params = [])
 ditchddos-l7/src/panel/assets/js/views/ipsets.js:31 const CATEGORIES | const CATEGORIES = [ ["geoip", t("Countries"), t("Named after the country code, such as PL.cidr.")], ["malicious", t("Bad networks and your IP sets"), t("Threat feeds such as Spam…
 ditchddos-l7/src/panel/assets/js/views/ipsets.js:40 const INTERVALS | const INTERVALS = [ ["manual", t("Manual")], ["1h", t("Every hour")], ["6h", t("Every 6 hours")], ["12h", t("Every 12 hours")], ["24h", t("Every 24 hours")], ["7d", t("Every 7 day…
 ditchddos-l7/src/panel/assets/js/views/ipsets.js:49 const POLL_MS | const POLL_MS = 2000
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:51 const TRIGGERS | const TRIGGERS = { schedule: t("Scheduled"), retry: t("Retry"), manual: t("By hand"), apply_held: t("Applied anyway"), upload: t("Upload"), }
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:58 const OUTCOMES | const OUTCOMES = { updated: t("Updated"), unchanged: t("Unchanged"), not_modified: t("Not modified"), held: t("Held"), rejected: t("Rejected"), failed: t("Failed"), }
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:66 func outcomeName | const outcomeName = (outcome) =>
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:69 func fill | function fill(node, ...children)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:74 func scheduleControls | function scheduleControls(initial, onChange, of = "feed")
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:147 func historyDialog | function historyDialog(title, records)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:170 func removedLine | function removedLine(removed)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:178 const FEED_STATUS | const FEED_STATUS = { ok: ["good", t("OK")], failed: ["bad", t("Failed")], held: ["warn", t("Held for review")], stale: ["warn", t("Stale")], pending: ["idle", t("Not fetched yet"…
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:186 func statusCell | function statusCell(status, state, running)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:194 func sourceStatus | function sourceStatus(state)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:200 func changeLine | function changeLine(state)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:207 func pickReport | function pickReport(nodes)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:213 func nodeErrors | function nodeErrors(nodes)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:220 const FEED_CATEGORIES | const FEED_CATEGORIES = [ ["malicious", t("Bad networks")], ["bots", t("Known bots")], ["uptime", t("Uptime monitors")], ["proxies", t("Trusted proxies")], ["geoip", t("Countries"…
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:227 const FEED_FORMATS | const FEED_FORMATS = [ ["plain", t("One address, prefix or range per line")], ["columns", t("The first address on each line, also from CSV tables")], ["json", t("JSON, such as a s…
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:235 func feedDialog | function feedDialog(view, existing, save)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:290 const PRESET_CAUTIONS | const PRESET_CAUTIONS = { vpn: t("Inexact: built by a third party from the networks VPN providers hold, it misses some and lists addresses that changed hands. Better for a challen…
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:295 func presetGallery | function presetGallery(view, add)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:324 func feedsSection | function feedsSection(onChanged)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:453 func poller | function poller(load, running)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:469 func jobRunning | const jobRunning = (report) =>
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:471 func progressLine | function progressLine(report, noun)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:490 func lastResult | function lastResult(report, key, name)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:496 func countriesDialog | function countriesDialog(settings, feedNames, save)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:523 const LAYOUTS | const LAYOUTS = [ ["dbip_country_lite", t("DB-IP Country Lite: start, end, country")], ["maxmind_geolite2", t("MaxMind GeoLite2 Country, the vendor's zip")], ["custom", t("My own …
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:529 func importDialog | function importDialog(onImported)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:642 func countriesSection | function countriesSection(onChanged)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:741 func addAsnDialog | function addAsnDialog(onAdded)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:760 func asnSettings | function asnSettings(settings)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:768 func asnNumbers | function asnNumbers(text)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:780 func asnTotal | function asnTotal(draft)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:786 func saveAsnDraft | async function saveAsnDraft(view, draft)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:795 const GROUP_NAME | const GROUP_NAME = /^[A-Za-z0-9_-]{1,64}$/
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:799 func fetchMembers | async function fetchMembers(view, members)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:809 func groupDialog | function groupDialog(view, name, onSaved)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:847 func asnListsDialog | function asnListsDialog(view, onSaved)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:890 func asnScheduleDialog | function asnScheduleDialog(view, onSaved)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:904 func removeAsn | async function removeAsn(view, asn, onSaved)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:918 func removeGroup | async function removeGroup(view, name, onSaved)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:932 func asnUse | function asnUse(used, name)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:936 func asnsSection | function asnsSection(onChanged)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:1088 func feedDetails | function feedDetails(set)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:1103 func setName | function setName(set)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:1114 func uploadSection | function uploadSection(refresh, initial = "malicious")
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:1161 const XDP_ACTIONS | const XDP_ACTIONS = [ ["continue", t("Continue to L7")], ["pass", t("Pass, skip further filtering")], ["drop", t("Drop")], ]
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:1167 const ENTRY | const ENTRY = /^[0-9a-f:.]+(\/\d{1,3})?(-[0-9a-f:.]+)?$/i
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:1170 func addressLines | function addressLines(text)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:1184 func customSetSection | function customSetSection(refresh)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:1239 const TABS | const TABS = [ ["feeds", t("Feeds & presets"), []], ["custom", t("Your IP sets"), ["malicious"], (set) => !set.feed], ["countries", t("Countries"), ["geoip"]], ["threats", t("Bad …
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:1251 const TAB_NOTES | const TAB_NOTES = { threats: [t("Threat feeds"), t("Lists of known bad networks, kept current from their URL. Add one from the presets, then choose what each domain does with it u…
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:1259 func setsTable | function setsTable(sets, category, draw)
-ditchddos-l7/src/panel/assets/js/views/ipsets.js:1312 func render | async function render(root, [requested])
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:51 const JOB_START_MS | const JOB_START_MS = 70_000
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:52 const LISTED | const LISTED = 20
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:54 const SECONDS_PER_COUNTRY | const SECONDS_PER_COUNTRY = 2
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:56 const TRIGGERS | const TRIGGERS = { schedule: t("Scheduled"), retry: t("Retry"), manual: t("By hand"), apply_held: t("Applied anyway"), upload: t("Upload"), }
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:63 const OUTCOMES | const OUTCOMES = { updated: t("Updated"), unchanged: t("Unchanged"), not_modified: t("Not modified"), held: t("Held"), rejected: t("Rejected"), failed: t("Failed"), }
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:71 func outcomeName | const outcomeName = (outcome) =>
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:74 func fill | function fill(node, ...children)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:79 func scheduleControls | function scheduleControls(initial, onChange, of = "feed")
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:152 func historyDialog | function historyDialog(title, records)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:175 func removedLine | function removedLine(removed)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:183 const FEED_STATUS | const FEED_STATUS = { ok: ["good", t("OK")], failed: ["bad", t("Failed")], held: ["warn", t("Held for review")], stale: ["warn", t("Stale")], pending: ["idle", t("Not fetched yet"…
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:191 func statusCell | function statusCell(status, state, running)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:199 func sourceStatus | function sourceStatus(state)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:205 func changeLine | function changeLine(state)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:212 func pickReport | function pickReport(nodes)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:218 func nodeErrors | function nodeErrors(nodes)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:225 const FEED_CATEGORIES | const FEED_CATEGORIES = [ ["malicious", t("Bad networks")], ["bots", t("Known bots")], ["uptime", t("Uptime monitors")], ["proxies", t("Trusted proxies")], ["geoip", t("Countries"…
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:232 const FEED_FORMATS | const FEED_FORMATS = [ ["plain", t("One address, prefix or range per line")], ["columns", t("The first address on each line, also from CSV tables")], ["json", t("JSON, such as a s…
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:240 func feedDialog | function feedDialog(view, existing, save)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:295 const PRESET_CAUTIONS | const PRESET_CAUTIONS = { vpn: t("Inexact: built by a third party from the networks VPN providers hold, it misses some and lists addresses that changed hands. Better for a challen…
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:300 func presetGallery | function presetGallery(view, add)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:329 func feedsSection | function feedsSection(onChanged)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:459 func longList | function longList(placeholder, text, draw)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:490 func poller | function poller(load, running)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:506 func jobRunning | const jobRunning = (report) =>
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:508 func progressLine | function progressLine(report, noun)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:527 func lastResult | function lastResult(report, key, name)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:533 func countriesDialog | function countriesDialog(settings, feedNames, save)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:560 const LAYOUTS | const LAYOUTS = [ ["dbip_country_lite", t("DB-IP Country Lite: start, end, country")], ["maxmind_geolite2", t("MaxMind GeoLite2 Country, the vendor's zip")], ["custom", t("My own …
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:566 func importDialog | function importDialog(onImported)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:681 func withEveryCountry | function withEveryCountry(settings, countries, feedNames)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:692 func countriesSection | function countriesSection(onChanged)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:826 func addAsnDialog | function addAsnDialog(onAdded)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:845 func asnSettings | function asnSettings(settings)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:853 func asnNumbers | function asnNumbers(text)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:865 func asnTotal | function asnTotal(draft)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:871 func saveAsnDraft | async function saveAsnDraft(view, draft)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:880 const GROUP_NAME | const GROUP_NAME = /^[A-Za-z0-9_-]{1,64}$/
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:884 func fetchMembers | async function fetchMembers(view, members)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:894 func groupDialog | function groupDialog(view, name, onSaved)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:932 func asnListsDialog | function asnListsDialog(view, onSaved)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:975 func asnScheduleDialog | function asnScheduleDialog(view, onSaved)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:989 func removeAsn | async function removeAsn(view, asn, onSaved)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1003 func removeGroup | async function removeGroup(view, name, onSaved)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1017 func asnUse | function asnUse(used, name)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1021 func asnsSection | function asnsSection(onChanged)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1173 func feedDetails | function feedDetails(set)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1188 func setName | function setName(set)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1199 func uploadSection | function uploadSection(refresh, initial = "malicious")
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1246 const XDP_ACTIONS | const XDP_ACTIONS = [ ["continue", t("Continue to L7")], ["pass", t("Pass, skip further filtering")], ["drop", t("Drop")], ]
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1252 const ENTRY | const ENTRY = /^[0-9a-f:.]+(\/\d{1,3})?(-[0-9a-f:.]+)?$/i
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1255 func addressLines | function addressLines(text)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1269 func customSetSection | function customSetSection(refresh)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1324 const TABS | const TABS = [ ["feeds", t("Feeds & presets"), []], ["custom", t("Your IP sets"), ["malicious"], (set) => !set.feed], ["countries", t("Countries"), ["geoip"]], ["threats", t("Bad …
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1336 const TAB_NOTES | const TAB_NOTES = { threats: [t("Threat feeds"), t("Lists of known bad networks, kept current from their URL. Add one from the presets, then choose what each domain does with it u…
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1344 func setsTable | function setsTable(inCategory, draw)
+ditchddos-l7/src/panel/assets/js/views/ipsets.js:1396 func render | async function render(root, [requested])
 ditchddos-l7/src/panel/assets/js/views/logs.js:29 const MODES | const MODES = [["off", t("Off")], ["overall", t("Overall")], ["full", t("Full")]]
 ditchddos-l7/src/panel/assets/js/views/logs.js:30 const MODE_HINTS | const MODE_HINTS = { off: t("Nothing is recorded, and no database connection is made."), overall: t("Per-domain totals, written every 10 seconds."), full: t("Totals plus one row f…
-ditchddos-l7/src/panel/assets/js/views/logs.js:35 const ACTIONS | const ACTIONS = [["", t("Any action")], ["pass", t("Allow")], ["challenge", t("Challenge")], ["drop", t("Block")], ["full-drop", t("Block and ban")]]
+ditchddos-l7/src/panel/assets/js/views/logs.js:35 const ACTIONS | const ACTIONS = [["", t("Any action")], ["stopped", t("Every stopped request")], ["pass", t("Allow")], ["challenge", t("Challenge")], ["drop", t("Block")], ["full-drop", t("Block …
 ditchddos-l7/src/panel/assets/js/views/logs.js:36 const PAGE_SIZE | const PAGE_SIZE = 100
 ditchddos-l7/src/panel/assets/js/views/logs.js:38 func telemetrySection | function telemetrySection(telemetry)
 ditchddos-l7/src/panel/assets/js/views/logs.js:76 func addJa4 | function addJa4(row)
@@ -6721,24 +6757,24 @@ ditchddos-l7/src/panel/assets/js/views/notifications.js:409 func top | function 
 ditchddos-l7/src/panel/assets/js/views/notifications.js:414 func incidentsSection | function incidentsSection(incidents)
 ditchddos-l7/src/panel/assets/js/views/notifications.js:467 func blockedShareSection | function blockedShareSection(draft, touch, redrawChannels)
 ditchddos-l7/src/panel/assets/js/views/notifications.js:503 func render | async function render(root, params = [])
-ditchddos-l7/src/panel/assets/js/views/overview.js:27 const REFRESH_MS | const REFRESH_MS = 10_000
-ditchddos-l7/src/panel/assets/js/views/overview.js:28 const RANGES | const RANGES = [ ["1", t("1 hour")], ["6", t("6 hours")], ["24", t("24 hours")], ["168", t("7 days")], ["720", t("30 days")], ]
-ditchddos-l7/src/panel/assets/js/views/overview.js:35 const DURATIONS | const DURATIONS = [ ["on", t("Until turned off")], ["on:900", t("For 15 minutes")], ["on:3600", t("For 1 hour")], ["on:21600", t("For 6 hours")], ]
-ditchddos-l7/src/panel/assets/js/views/overview.js:41 const DAY | const DAY = 86_400
-ditchddos-l7/src/panel/assets/js/views/overview.js:43 func nodeRows | function nodeRows(data)
-ditchddos-l7/src/panel/assets/js/views/overview.js:69 func storeStatus | function storeStatus(telemetry)
-ditchddos-l7/src/panel/assets/js/views/overview.js:75 func xdpStatus | function xdpStatus(xdp)
-ditchddos-l7/src/panel/assets/js/views/overview.js:82 func metric | function metric(label, value, note)
-ditchddos-l7/src/panel/assets/js/views/overview.js:86 func sslState | function sslState(row)
-ditchddos-l7/src/panel/assets/js/views/overview.js:98 func domainSwitch | function domainSwitch(row, onChanged)
-ditchddos-l7/src/panel/assets/js/views/overview.js:115 func emergencyBand | function emergencyBand(onChanged)
-ditchddos-l7/src/panel/assets/js/views/overview.js:198 func domainMatrix | function domainMatrix()
-ditchddos-l7/src/panel/assets/js/views/overview.js:305 func postQuantum | function postQuantum(data)
-ditchddos-l7/src/panel/assets/js/views/overview.js:314 func problems | function problems({ overview, domains, tls, upstreams })
-ditchddos-l7/src/panel/assets/js/views/overview.js:370 func healthCard | function healthCard()
-ditchddos-l7/src/panel/assets/js/views/overview.js:409 const CHECKLIST_HIDDEN | const CHECKLIST_HIDDEN = "ditch-checklist-hidden"
-ditchddos-l7/src/panel/assets/js/views/overview.js:413 func gettingStarted | function gettingStarted()
-ditchddos-l7/src/panel/assets/js/views/overview.js:475 func render | function render(root)
+ditchddos-l7/src/panel/assets/js/views/overview.js:31 const REFRESH_MS | const REFRESH_MS = 10_000
+ditchddos-l7/src/panel/assets/js/views/overview.js:32 const ORIGINS_MS | const ORIGINS_MS = 60_000
+ditchddos-l7/src/panel/assets/js/views/overview.js:33 const RANGES | const RANGES = [ ["1", t("1 hour")], ["6", t("6 hours")], ["24", t("24 hours")], ["168", t("7 days")], ["720", t("30 days")], ]
+ditchddos-l7/src/panel/assets/js/views/overview.js:40 const DURATIONS | const DURATIONS = [ ["on", t("Until turned off")], ["on:900", t("For 15 minutes")], ["on:3600", t("For 1 hour")], ["on:21600", t("For 6 hours")], ]
+ditchddos-l7/src/panel/assets/js/views/overview.js:46 const DAY | const DAY = 86_400
+ditchddos-l7/src/panel/assets/js/views/overview.js:48 func nodeRows | function nodeRows(data)
+ditchddos-l7/src/panel/assets/js/views/overview.js:74 func storeStatus | function storeStatus(telemetry)
+ditchddos-l7/src/panel/assets/js/views/overview.js:80 func xdpStatus | function xdpStatus(xdp)
+ditchddos-l7/src/panel/assets/js/views/overview.js:87 func sslState | function sslState(row)
+ditchddos-l7/src/panel/assets/js/views/overview.js:99 func domainSwitch | function domainSwitch(row, onChanged)
+ditchddos-l7/src/panel/assets/js/views/overview.js:116 func emergencyBand | function emergencyBand(onChanged)
+ditchddos-l7/src/panel/assets/js/views/overview.js:199 func domainMatrix | function domainMatrix()
+ditchddos-l7/src/panel/assets/js/views/overview.js:307 func postQuantum | function postQuantum(data)
+ditchddos-l7/src/panel/assets/js/views/overview.js:316 func problems | function problems({ overview, domains, tls, upstreams })
+ditchddos-l7/src/panel/assets/js/views/overview.js:372 func healthCard | function healthCard()
+ditchddos-l7/src/panel/assets/js/views/overview.js:411 const CHECKLIST_HIDDEN | const CHECKLIST_HIDDEN = "ditch-checklist-hidden"
+ditchddos-l7/src/panel/assets/js/views/overview.js:415 func gettingStarted | function gettingStarted()
+ditchddos-l7/src/panel/assets/js/views/overview.js:473 func render | function render(root)
 ditchddos-l7/src/panel/assets/js/views/reports.js:24 const regions | const regions = new Intl.DisplayNames([language], { type: "region" })
 ditchddos-l7/src/panel/assets/js/views/reports.js:25 func countryName | function countryName(code)
 ditchddos-l7/src/panel/assets/js/views/reports.js:34 const STATES | const STATES = { banned_xdp: ["bad", t("Banned at XDP")], banned_l7: ["bad", t("Banned at L7")], blocked: ["warn", t("Blocked")], challenged: ["warn", t("Challenged")], passed: ["…
@@ -6873,6 +6909,9 @@ ditchddos-l7/src/panel/assets/js/views/xdpshield.js:308 func tcpStateForm | func
 ditchddos-l7/src/panel/assets/js/views/xdpshield.js:335 func signaturesForm | function signaturesForm(view, save, refresh)
 ditchddos-l7/src/panel/assets/js/views/xdpshield.js:375 func observeForm | function observeForm(view, save)
 ditchddos-l7/src/panel/assets/js/views/xdpshield.js:396 func shieldSections | function shieldSections()
+ditchddos-l7/src/panel/assets/js/world.js:4 const COLUMNS | const COLUMNS = 144
+ditchddos-l7/src/panel/assets/js/world.js:5 const ROWS | const ROWS = 59
+ditchddos-l7/src/panel/assets/js/world.js:6 const LAND | const LAND = { "": "t1r2u1s1", "AD": "f1a1", "AE": "n1u2", "AF": "h1y1h1A2i1x4j1x3k1y1", "AI": "q0L1", "AO": "B1f2C1f4D1f5E1f4F1f4", "AR": "I0K2J0J4K0K3L0J5M0J5N0K4O0K4P0K5Q0K3R0K…
 ditchddos-l7/src/panel/auth.rs:13 const PBKDF2_ITERATIONS | const PBKDF2_ITERATIONS: u32 = 600_000;
 ditchddos-l7/src/panel/auth.rs:14 const SALT_BYTES | const SALT_BYTES: usize = 16;
 ditchddos-l7/src/panel/auth.rs:15 const HASH_BYTES | const HASH_BYTES: usize = 32;
@@ -7453,39 +7492,40 @@ ditchddos-l7/src/panel/stats.rs:158 struct DomainTotals | pub(super) struct Doma
 ditchddos-l7/src/panel/stats.rs:169 struct NodeTotals | pub(super) struct NodeTotals
 ditchddos-l7/src/panel/stats.rs:176 struct TopEntry | pub(super) struct TopEntry
 ditchddos-l7/src/panel/stats.rs:184 struct Analytics | pub(super) struct Analytics
-ditchddos-l7/src/panel/stats.rs:196 const TOP_NAMES | const TOP_NAMES: [&str; 8] = [ "countries", "asns", "clients", "paths", "rules", "statuses", "actions", "key_exchanges", ];
-ditchddos-l7/src/panel/stats.rs:209 const TOP_QUERY | const TOP_QUERY: &str = r#" SELECT list, key, total, stopped FROM ( SELECT list, key, total, stopped, row_number() OVER (PARTITION BY list ORDER BY stopped DESC, total DESC) AS ra…
-ditchddos-l7/src/panel/stats.rs:236 func top_entries | fn top_entries( rows: &[tokio_postgres::Row], ) -> std::collections::BTreeMap<&'static str, Vec<TopEntry>>
-ditchddos-l7/src/panel/stats.rs:260 func analytics_bucket | pub(super) fn analytics_bucket(hours: u32) -> i32
-ditchddos-l7/src/panel/stats.rs:273 struct LogFilter | pub(super) struct LogFilter
-ditchddos-l7/src/panel/stats.rs:286 struct LogRow | pub(super) struct LogRow
-ditchddos-l7/src/panel/stats.rs:305 func unix_secs | fn unix_secs(time: SystemTime) -> u64
-ditchddos-l7/src/panel/stats.rs:312 func fill_series | pub(super) fn fill_series(rows: &[(u64, i64, i64)], now: u64) -> Vec<Point>
-ditchddos-l7/src/panel/stats.rs:335 struct Stats | pub(super) struct Stats
-ditchddos-l7/src/panel/stats.rs:341 method Stats.new | pub(super) fn new(engine: ConfigEngine) -> Self
-ditchddos-l7/src/panel/stats.rs:348 method Stats.connect | async fn connect(url: &str) -> Result<Client, StatsError>
-ditchddos-l7/src/panel/stats.rs:362 method Stats.take_client | async fn take_client(&self) -> Result<Client, StatsError>
-ditchddos-l7/src/panel/stats.rs:378 method Stats.keep_client | async fn keep_client(&self, client: Client)
-ditchddos-l7/src/panel/stats.rs:384 method Stats.source | pub(super) fn source(&self, hours: u32) -> Source
-ditchddos-l7/src/panel/stats.rs:388 method Stats.overview | pub(super) async fn overview( &self, hours: u32, domain: Option<&str>, ) -> Result<(Summary, Vec<Point>), StatsError>
-ditchddos-l7/src/panel/stats.rs:436 method Stats.totals | pub(super) async fn totals(&self, hours: u32) -> Result<Summary, StatsError>
-ditchddos-l7/src/panel/stats.rs:450 method Stats.domain_series | pub(super) async fn domain_series(&self) -> Result<Vec<DomainSeries>, StatsError>
-ditchddos-l7/src/panel/stats.rs:493 method Stats.analytics | pub(super) async fn analytics( &self, hours: u32, domain: Option<&str>, ) -> Result<Analytics, StatsError>
-ditchddos-l7/src/panel/stats.rs:610 method Stats.logs | pub(super) async fn logs(&self, filter: &LogFilter) -> Result<Vec<LogRow>, StatsError>
-ditchddos-l7/src/panel/stats.rs:683 const DEFAULT_LOG_ROWS | const DEFAULT_LOG_ROWS: i64 = 100;
-ditchddos-l7/src/panel/stats.rs:686 method Panel.stats_route | pub(super) async fn stats_route( &self, method: &Method, parts: &[&str], req: Request<Incoming>, _peer: SocketAddr, grant: Option<&TokenGrant>, ) -> ApiResponse
-ditchddos-l7/src/panel/stats.rs:709 method Panel.node_statuses | fn node_statuses(&self) -> Vec<NodeStatus>
-ditchddos-l7/src/panel/stats.rs:713 method Panel.overview | async fn overview(&self, uri: &Uri) -> serde_json::Value
-ditchddos-l7/src/panel/stats.rs:772 method Panel.store_state | fn store_state(err: &StatsError) -> serde_json::Value
-ditchddos-l7/src/panel/stats.rs:780 method Panel.analytics | async fn analytics(&self, uri: &Uri, node_wide: bool) -> serde_json::Value
-ditchddos-l7/src/panel/stats.rs:797 method Panel.traffic_by_domain | async fn traffic_by_domain(&self) -> serde_json::Value
-ditchddos-l7/src/panel/stats.rs:812 method Panel.logs | async fn logs(&self, uri: &Uri) -> Result<serde_json::Value, Refusal>
-ditchddos-l7/src/panel/stats.rs:852 module tests | mod tests
-ditchddos-l7/src/panel/stats.rs:856 func tests.a_range_beyond_the_kept_windows_reads_the_hourly_totals test | fn a_range_beyond_the_kept_windows_reads_the_hourly_totals()
-ditchddos-l7/src/panel/stats.rs:869 func tests.the_grid_covers_the_live_window_in_finished_buckets test | fn the_grid_covers_the_live_window_in_finished_buckets()
-ditchddos-l7/src/panel/stats.rs:878 func tests.quiet_buckets_read_as_zero_and_rates_are_per_second test | fn quiet_buckets_read_as_zero_and_rates_are_per_second()
-ditchddos-l7/src/panel/stats.rs:894 func tests.nodes_reporting_into_one_bucket_add_up test | fn nodes_reporting_into_one_bucket_add_up()
-ditchddos-l7/src/panel/stats.rs:903 func tests.the_bucket_still_filling_is_left_out test | fn the_bucket_still_filling_is_left_out()
+ditchddos-l7/src/panel/stats.rs:199 struct Unlocated | pub(super) struct Unlocated
+ditchddos-l7/src/panel/stats.rs:204 const TOP_NAMES | const TOP_NAMES: [&str; 8] = [ "countries", "asns", "clients", "paths", "rules", "statuses", "actions", "key_exchanges", ];
+ditchddos-l7/src/panel/stats.rs:219 const TOP_QUERY | const TOP_QUERY: &str = r#" SELECT list, key, total, stopped FROM ( SELECT list, key, total, stopped, row_number() OVER (PARTITION BY list ORDER BY stopped DESC, total DESC) AS ra…
+ditchddos-l7/src/panel/stats.rs:246 func top_entries | fn top_entries( rows: &[tokio_postgres::Row], ) -> ( std::collections::BTreeMap<&'static str, Vec<TopEntry>>, Unlocated, )
+ditchddos-l7/src/panel/stats.rs:281 func analytics_bucket | pub(super) fn analytics_bucket(hours: u32) -> i32
+ditchddos-l7/src/panel/stats.rs:294 struct LogFilter | pub(super) struct LogFilter
+ditchddos-l7/src/panel/stats.rs:309 struct LogRow | pub(super) struct LogRow
+ditchddos-l7/src/panel/stats.rs:328 func unix_secs | fn unix_secs(time: SystemTime) -> u64
+ditchddos-l7/src/panel/stats.rs:335 func fill_series | pub(super) fn fill_series(rows: &[(u64, i64, i64)], now: u64) -> Vec<Point>
+ditchddos-l7/src/panel/stats.rs:358 struct Stats | pub(super) struct Stats
+ditchddos-l7/src/panel/stats.rs:364 method Stats.new | pub(super) fn new(engine: ConfigEngine) -> Self
+ditchddos-l7/src/panel/stats.rs:371 method Stats.connect | async fn connect(url: &str) -> Result<Client, StatsError>
+ditchddos-l7/src/panel/stats.rs:385 method Stats.take_client | async fn take_client(&self) -> Result<Client, StatsError>
+ditchddos-l7/src/panel/stats.rs:401 method Stats.keep_client | async fn keep_client(&self, client: Client)
+ditchddos-l7/src/panel/stats.rs:407 method Stats.source | pub(super) fn source(&self, hours: u32) -> Source
+ditchddos-l7/src/panel/stats.rs:411 method Stats.overview | pub(super) async fn overview( &self, hours: u32, domain: Option<&str>, ) -> Result<(Summary, Vec<Point>), StatsError>
+ditchddos-l7/src/panel/stats.rs:459 method Stats.totals | pub(super) async fn totals(&self, hours: u32) -> Result<Summary, StatsError>
+ditchddos-l7/src/panel/stats.rs:473 method Stats.domain_series | pub(super) async fn domain_series(&self) -> Result<Vec<DomainSeries>, StatsError>
+ditchddos-l7/src/panel/stats.rs:516 method Stats.analytics | pub(super) async fn analytics( &self, hours: u32, domain: Option<&str>, ) -> Result<Analytics, StatsError>
+ditchddos-l7/src/panel/stats.rs:635 method Stats.logs | pub(super) async fn logs(&self, filter: &LogFilter) -> Result<Vec<LogRow>, StatsError>
+ditchddos-l7/src/panel/stats.rs:711 const DEFAULT_LOG_ROWS | const DEFAULT_LOG_ROWS: i64 = 100;
+ditchddos-l7/src/panel/stats.rs:714 method Panel.stats_route | pub(super) async fn stats_route( &self, method: &Method, parts: &[&str], req: Request<Incoming>, _peer: SocketAddr, grant: Option<&TokenGrant>, ) -> ApiResponse
+ditchddos-l7/src/panel/stats.rs:737 method Panel.node_statuses | fn node_statuses(&self) -> Vec<NodeStatus>
+ditchddos-l7/src/panel/stats.rs:741 method Panel.overview | async fn overview(&self, uri: &Uri) -> serde_json::Value
+ditchddos-l7/src/panel/stats.rs:800 method Panel.store_state | fn store_state(err: &StatsError) -> serde_json::Value
+ditchddos-l7/src/panel/stats.rs:808 method Panel.analytics | async fn analytics(&self, uri: &Uri, node_wide: bool) -> serde_json::Value
+ditchddos-l7/src/panel/stats.rs:825 method Panel.traffic_by_domain | async fn traffic_by_domain(&self) -> serde_json::Value
+ditchddos-l7/src/panel/stats.rs:840 method Panel.logs | async fn logs(&self, uri: &Uri) -> Result<serde_json::Value, Refusal>
+ditchddos-l7/src/panel/stats.rs:883 module tests | mod tests
+ditchddos-l7/src/panel/stats.rs:887 func tests.a_range_beyond_the_kept_windows_reads_the_hourly_totals test | fn a_range_beyond_the_kept_windows_reads_the_hourly_totals()
+ditchddos-l7/src/panel/stats.rs:900 func tests.the_grid_covers_the_live_window_in_finished_buckets test | fn the_grid_covers_the_live_window_in_finished_buckets()
+ditchddos-l7/src/panel/stats.rs:909 func tests.quiet_buckets_read_as_zero_and_rates_are_per_second test | fn quiet_buckets_read_as_zero_and_rates_are_per_second()
+ditchddos-l7/src/panel/stats.rs:925 func tests.nodes_reporting_into_one_bucket_add_up test | fn nodes_reporting_into_one_bucket_add_up()
+ditchddos-l7/src/panel/stats.rs:934 func tests.the_bucket_still_filling_is_left_out test | fn the_bucket_still_filling_is_left_out()
 ditchddos-l7/src/panel/streams.rs:14 struct StreamsUpdate | pub(super) struct StreamsUpdate
 ditchddos-l7/src/panel/streams.rs:19 method Panel.streams_route | pub(super) async fn streams_route( &self, method: &Method, parts: &[&str], req: Request<Incoming>, ) -> ApiResponse
 ditchddos-l7/src/panel/streams.rs:35 method Panel.streams_view | pub(super) fn streams_view(&self) -> serde_json::Value
@@ -9018,35 +9058,35 @@ ditchddos-l7/src/setup/web.rs:40 const MAX_BODY_BYTES | const MAX_BODY_BYTES: us
 ditchddos-l7/src/setup/web.rs:42 const CLOSE_DELAY | const CLOSE_DELAY: Duration = Duration::from_millis(500);
 ditchddos-l7/src/setup/web.rs:44 const PAGE | const PAGE: &[u8] = include_bytes!("assets/setup.html");
 ditchddos-l7/src/setup/web.rs:45 const SCRIPT | const SCRIPT: &[u8] = include_bytes!("assets/setup.js");
-ditchddos-l7/src/setup/web.rs:47 const PANEL_ASSETS | const PANEL_ASSETS: &[&str] = &[ "css/panel.css", "img/logo.svg", "js/dom.js", "js/i18n.js", "js/ui.js", ];
-ditchddos-l7/src/setup/web.rs:56 enum SetupServerError | pub enum SetupServerError
-ditchddos-l7/src/setup/web.rs:71 struct Token | struct Token
-ditchddos-l7/src/setup/web.rs:77 struct SetupState | struct SetupState
-ditchddos-l7/src/setup/web.rs:94 struct SetupServer | pub struct SetupServer
-ditchddos-l7/src/setup/web.rs:102 method SetupServer.start | pub async fn start( layout: &DirectoryLayout, bind: SocketAddr, base: DitchConfig, mode_hint: Option<OperatingMode>, discord: Discord, ) -> Result<Self, SetupServerError>
-ditchddos-l7/src/setup/web.rs:193 method SetupServer.finished | pub async fn finished(self) -> Option<Applied>
-ditchddos-l7/src/setup/web.rs:204 func token_file_for | fn token_file_for(layout: &DirectoryLayout) -> PathBuf
-ditchddos-l7/src/setup/web.rs:210 struct TokenExchange | struct TokenExchange
-ditchddos-l7/src/setup/web.rs:216 struct HostQuery | struct HostQuery
-ditchddos-l7/src/setup/web.rs:222 struct PostgresQuery | struct PostgresQuery
-ditchddos-l7/src/setup/web.rs:228 struct DiscordQuery | struct DiscordQuery
-ditchddos-l7/src/setup/web.rs:232 func json_body | async fn json_body<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, Refusal>
-ditchddos-l7/src/setup/web.rs:237 func cookie_value | fn cookie_value<'a>(req: &'a Request<Incoming>, name: &str) -> Option<&'a str>
-ditchddos-l7/src/setup/web.rs:252 func is_same_origin | fn is_same_origin<B>(req: &Request<B>) -> bool
-ditchddos-l7/src/setup/web.rs:273 method SetupState.issue_token | fn issue_token(&self, file: &std::path::Path) -> Result<(), SetupServerError>
-ditchddos-l7/src/setup/web.rs:296 method SetupState.handle | async fn handle(&self, req: Request<Incoming>, peer: SocketAddr) -> ApiResponse
-ditchddos-l7/src/setup/web.rs:320 method SetupState.has_session | fn has_session(&self, req: &Request<Incoming>) -> bool
-ditchddos-l7/src/setup/web.rs:331 method SetupState.api | async fn api(&self, req: Request<Incoming>, peer: SocketAddr, route: &str) -> ApiResponse
-ditchddos-l7/src/setup/web.rs:398 method SetupState.exchange | async fn exchange(&self, req: Request<Incoming>, peer: SocketAddr) -> ApiResponse
-ditchddos-l7/src/setup/web.rs:443 method SetupState.probe | async fn probe<T>( &self, test: impl std::future::Future<Output = Result<T, String>>, ) -> Result<T, Refusal>
-ditchddos-l7/src/setup/web.rs:456 method SetupState.test_discord | async fn test_discord(&self, webhook_url: String) -> Result<serde_json::Value, String>
-ditchddos-l7/src/setup/web.rs:478 method SetupState.apply | async fn apply(&self, answers: SetupAnswers) -> Result<serde_json::Value, Refusal>
-ditchddos-l7/src/setup/web.rs:526 func totp_setup | fn totp_setup(base: &DitchConfig) -> Result<serde_json::Value, Refusal>
-ditchddos-l7/src/setup/web.rs:534 func asset | fn asset(req: &Request<Incoming>, path: &str) -> ApiResponse
-ditchddos-l7/src/setup/web.rs:567 module tests | mod tests
-ditchddos-l7/src/setup/web.rs:571 func tests.the_origin_matches_the_host_over_http1_and_http2 test | fn the_origin_matches_the_host_over_http1_and_http2()
-ditchddos-l7/src/setup/web.rs:604 func tests.the_wizard_never_builds_html_from_strings test | fn the_wizard_never_builds_html_from_strings()
-ditchddos-l7/src/setup/web.rs:620 func tests.only_the_shared_panel_files_are_served test | fn only_the_shared_panel_files_are_served()
+ditchddos-l7/src/setup/web.rs:47 const PANEL_ASSETS | const PANEL_ASSETS: &[&str] = &[ "css/panel.css", "img/chevron.svg", "img/logo.svg", "js/dom.js", "js/i18n.js", "js/ui.js", ];
+ditchddos-l7/src/setup/web.rs:57 enum SetupServerError | pub enum SetupServerError
+ditchddos-l7/src/setup/web.rs:72 struct Token | struct Token
+ditchddos-l7/src/setup/web.rs:78 struct SetupState | struct SetupState
+ditchddos-l7/src/setup/web.rs:95 struct SetupServer | pub struct SetupServer
+ditchddos-l7/src/setup/web.rs:103 method SetupServer.start | pub async fn start( layout: &DirectoryLayout, bind: SocketAddr, base: DitchConfig, mode_hint: Option<OperatingMode>, discord: Discord, ) -> Result<Self, SetupServerError>
+ditchddos-l7/src/setup/web.rs:194 method SetupServer.finished | pub async fn finished(self) -> Option<Applied>
+ditchddos-l7/src/setup/web.rs:205 func token_file_for | fn token_file_for(layout: &DirectoryLayout) -> PathBuf
+ditchddos-l7/src/setup/web.rs:211 struct TokenExchange | struct TokenExchange
+ditchddos-l7/src/setup/web.rs:217 struct HostQuery | struct HostQuery
+ditchddos-l7/src/setup/web.rs:223 struct PostgresQuery | struct PostgresQuery
+ditchddos-l7/src/setup/web.rs:229 struct DiscordQuery | struct DiscordQuery
+ditchddos-l7/src/setup/web.rs:233 func json_body | async fn json_body<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, Refusal>
+ditchddos-l7/src/setup/web.rs:238 func cookie_value | fn cookie_value<'a>(req: &'a Request<Incoming>, name: &str) -> Option<&'a str>
+ditchddos-l7/src/setup/web.rs:253 func is_same_origin | fn is_same_origin<B>(req: &Request<B>) -> bool
+ditchddos-l7/src/setup/web.rs:274 method SetupState.issue_token | fn issue_token(&self, file: &std::path::Path) -> Result<(), SetupServerError>
+ditchddos-l7/src/setup/web.rs:297 method SetupState.handle | async fn handle(&self, req: Request<Incoming>, peer: SocketAddr) -> ApiResponse
+ditchddos-l7/src/setup/web.rs:321 method SetupState.has_session | fn has_session(&self, req: &Request<Incoming>) -> bool
+ditchddos-l7/src/setup/web.rs:332 method SetupState.api | async fn api(&self, req: Request<Incoming>, peer: SocketAddr, route: &str) -> ApiResponse
+ditchddos-l7/src/setup/web.rs:399 method SetupState.exchange | async fn exchange(&self, req: Request<Incoming>, peer: SocketAddr) -> ApiResponse
+ditchddos-l7/src/setup/web.rs:444 method SetupState.probe | async fn probe<T>( &self, test: impl std::future::Future<Output = Result<T, String>>, ) -> Result<T, Refusal>
+ditchddos-l7/src/setup/web.rs:457 method SetupState.test_discord | async fn test_discord(&self, webhook_url: String) -> Result<serde_json::Value, String>
+ditchddos-l7/src/setup/web.rs:479 method SetupState.apply | async fn apply(&self, answers: SetupAnswers) -> Result<serde_json::Value, Refusal>
+ditchddos-l7/src/setup/web.rs:527 func totp_setup | fn totp_setup(base: &DitchConfig) -> Result<serde_json::Value, Refusal>
+ditchddos-l7/src/setup/web.rs:535 func asset | fn asset(req: &Request<Incoming>, path: &str) -> ApiResponse
+ditchddos-l7/src/setup/web.rs:568 module tests | mod tests
+ditchddos-l7/src/setup/web.rs:572 func tests.the_origin_matches_the_host_over_http1_and_http2 test | fn the_origin_matches_the_host_over_http1_and_http2()
+ditchddos-l7/src/setup/web.rs:605 func tests.the_wizard_never_builds_html_from_strings test | fn the_wizard_never_builds_html_from_strings()
+ditchddos-l7/src/setup/web.rs:621 func tests.only_the_shared_panel_files_are_served test | fn only_the_shared_panel_files_are_served()
 ditchddos-l7/src/simulation/l7.rs:12 const MAX_SECS | pub const MAX_SECS: u64 = 30;
 ditchddos-l7/src/simulation/l7.rs:13 const MAX_RATE | pub const MAX_RATE: u32 = 500;
 ditchddos-l7/src/simulation/l7.rs:14 const MAX_CONNECTIONS | pub const MAX_CONNECTIONS: usize = 200;
@@ -12675,25 +12715,27 @@ ditchddos-l7/tests/feeds.rs:895 func ripe_path test | fn ripe_path(iso: &str) ->
 ditchddos-l7/tests/feeds.rs:899 func ripe_answer test | fn ripe_answer(ipv4: &[&str], ipv6: &[&str]) -> Route
 ditchddos-l7/tests/feeds.rs:912 func a_user_agent_source_is_normalized_guarded_and_loaded test | async fn a_user_agent_source_is_normalized_guarded_and_loaded()
 ditchddos-l7/tests/feeds.rs:988 func a_country_added_later_is_fetched_at_once_and_alone test | async fn a_country_added_later_is_fetched_at_once_and_alone()
-ditchddos-l7/tests/feeds.rs:1034 func country_sets_come_from_ripestat_one_country_at_a_time test | async fn country_sets_come_from_ripestat_one_country_at_a_time()
-ditchddos-l7/tests/feeds.rs:1236 func the_control_socket_name_countries_runs_the_ripestat_job test | async fn the_control_socket_name_countries_runs_the_ripestat_job()
-ditchddos-l7/tests/feeds.rs:1265 func announced_path test | fn announced_path(asn: u32) -> String
-ditchddos-l7/tests/feeds.rs:1269 func overview_path test | fn overview_path(asn: u32) -> String
-ditchddos-l7/tests/feeds.rs:1273 func ripe_data test | fn ripe_data(data: &Value) -> Route
-ditchddos-l7/tests/feeds.rs:1281 func announced test | fn announced(prefixes: &[&str]) -> Route
-ditchddos-l7/tests/feeds.rs:1289 func holder test | fn holder(name: &str) -> Route
-ditchddos-l7/tests/feeds.rs:1294 func asn_sets_and_groups_come_from_ripestat_announcements test | async fn asn_sets_and_groups_come_from_ripestat_announcements()
-ditchddos-l7/tests/feeds.rs:1493 func asn_pass_sets_are_protected_from_other_drop_lists test | async fn asn_pass_sets_are_protected_from_other_drop_lists()
-ditchddos-l7/tests/feeds.rs:1537 func which_as_an_address_is_asked_once_a_day test | async fn which_as_an_address_is_asked_once_a_day()
-ditchddos-l7/tests/feeds.rs:1581 func asn_configurations_are_checked_and_their_files_kept_out_of_each_node_sync test | fn asn_configurations_are_checked_and_their_files_kept_out_of_each_node_sync()
-ditchddos-l7/tests/feeds.rs:1623 func tar_gz test | fn tar_gz(files: &[(&str, &str)]) -> Vec<u8>
-ditchddos-l7/tests/feeds.rs:1650 func gzip_bytes test | fn gzip_bytes(raw: &str) -> Vec<u8>
-ditchddos-l7/tests/feeds.rs:1657 const DBIP test | const DBIP: &str = "0.0.0.0,0.255.255.255,ZZ\n\ 45.10.0.0,45.10.255.255,PL\n\ 46.174.211.0,46.174.215.255,PL\n\ 45.20.0.0,45.20.255.255,DE\n\ 45.30.0.0,45.30.255.255,CN\n\ 45.40.0…
-ditchddos-l7/tests/feeds.rs:1666 func a_country_database_feed_fills_only_its_countries_and_keeps_its_url_secret test | async fn a_country_database_feed_fills_only_its_countries_and_keeps_its_url_secret()
-ditchddos-l7/tests/feeds.rs:1751 func an_imported_database_writes_what_no_feed_fills test | async fn an_imported_database_writes_what_no_feed_fills()
-ditchddos-l7/tests/feeds.rs:1827 func an_xdp_only_set_stays_listed_but_leaves_the_l7_table test | async fn an_xdp_only_set_stays_listed_but_leaves_the_l7_table()
-ditchddos-l7/tests/feeds.rs:1882 func rss_kib test | fn rss_kib(field: &str) -> u64
-ditchddos-l7/tests/feeds.rs:1901 func bitwire_scale test | async fn bitwire_scale()
+ditchddos-l7/tests/feeds.rs:1034 func countries_configured_again_are_fetched_at_once test | async fn countries_configured_again_are_fetched_at_once()
+ditchddos-l7/tests/feeds.rs:1065 func a_territory_without_addresses_does_not_fail_the_job test | async fn a_territory_without_addresses_does_not_fail_the_job()
+ditchddos-l7/tests/feeds.rs:1104 func country_sets_come_from_ripestat_one_country_at_a_time test | async fn country_sets_come_from_ripestat_one_country_at_a_time()
+ditchddos-l7/tests/feeds.rs:1306 func the_control_socket_name_countries_runs_the_ripestat_job test | async fn the_control_socket_name_countries_runs_the_ripestat_job()
+ditchddos-l7/tests/feeds.rs:1335 func announced_path test | fn announced_path(asn: u32) -> String
+ditchddos-l7/tests/feeds.rs:1339 func overview_path test | fn overview_path(asn: u32) -> String
+ditchddos-l7/tests/feeds.rs:1343 func ripe_data test | fn ripe_data(data: &Value) -> Route
+ditchddos-l7/tests/feeds.rs:1351 func announced test | fn announced(prefixes: &[&str]) -> Route
+ditchddos-l7/tests/feeds.rs:1359 func holder test | fn holder(name: &str) -> Route
+ditchddos-l7/tests/feeds.rs:1364 func asn_sets_and_groups_come_from_ripestat_announcements test | async fn asn_sets_and_groups_come_from_ripestat_announcements()
+ditchddos-l7/tests/feeds.rs:1563 func asn_pass_sets_are_protected_from_other_drop_lists test | async fn asn_pass_sets_are_protected_from_other_drop_lists()
+ditchddos-l7/tests/feeds.rs:1607 func which_as_an_address_is_asked_once_a_day test | async fn which_as_an_address_is_asked_once_a_day()
+ditchddos-l7/tests/feeds.rs:1651 func asn_configurations_are_checked_and_their_files_kept_out_of_each_node_sync test | fn asn_configurations_are_checked_and_their_files_kept_out_of_each_node_sync()
+ditchddos-l7/tests/feeds.rs:1693 func tar_gz test | fn tar_gz(files: &[(&str, &str)]) -> Vec<u8>
+ditchddos-l7/tests/feeds.rs:1720 func gzip_bytes test | fn gzip_bytes(raw: &str) -> Vec<u8>
+ditchddos-l7/tests/feeds.rs:1727 const DBIP test | const DBIP: &str = "0.0.0.0,0.255.255.255,ZZ\n\ 45.10.0.0,45.10.255.255,PL\n\ 46.174.211.0,46.174.215.255,PL\n\ 45.20.0.0,45.20.255.255,DE\n\ 45.30.0.0,45.30.255.255,CN\n\ 45.40.0…
+ditchddos-l7/tests/feeds.rs:1736 func a_country_database_feed_fills_only_its_countries_and_keeps_its_url_secret test | async fn a_country_database_feed_fills_only_its_countries_and_keeps_its_url_secret()
+ditchddos-l7/tests/feeds.rs:1821 func an_imported_database_writes_what_no_feed_fills test | async fn an_imported_database_writes_what_no_feed_fills()
+ditchddos-l7/tests/feeds.rs:1897 func an_xdp_only_set_stays_listed_but_leaves_the_l7_table test | async fn an_xdp_only_set_stays_listed_but_leaves_the_l7_table()
+ditchddos-l7/tests/feeds.rs:1952 func rss_kib test | fn rss_kib(field: &str) -> u64
+ditchddos-l7/tests/feeds.rs:1971 func bitwire_scale test | async fn bitwire_scale()
 ditchddos-l7/tests/first_run_setup.rs:23 const WAIT test | const WAIT: Duration = Duration::from_secs(30);
 ditchddos-l7/tests/first_run_setup.rs:26 struct AnyCertificate test | struct AnyCertificate;
 ditchddos-l7/tests/first_run_setup.rs:29 method AnyCertificate.verify_server_cert test | fn verify_server_cert( &self, _end_entity: &CertificateDer<'_>, _intermediates: &[CertificateDer<'_>], _server_name: &ServerName<'_>, _ocsp: &[u8], _now: UnixTime, ) -> Result<Ser…
@@ -13012,9 +13054,10 @@ ditchddos-l7/tests/panel_postgres.rs:277 func a_database_that_never_received_tel
 ditchddos-l7/tests/panel_postgres.rs:290 func each_log_filter_narrows_the_results test | async fn each_log_filter_narrows_the_results()
 ditchddos-l7/tests/panel_postgres.rs:355 func long_ranges_read_hourly_totals_with_the_post_quantum_share_and_the_range_before test | async fn long_ranges_read_hourly_totals_with_the_post_quantum_share_and_the_range_before()
 ditchddos-l7/tests/panel_postgres.rs:427 func analytics_lists_the_top_of_every_column_from_one_scan test | async fn analytics_lists_the_top_of_every_column_from_one_scan()
-ditchddos-l7/tests/panel_postgres.rs:522 func filters_cannot_change_the_query test | async fn filters_cannot_change_the_query()
-ditchddos-l7/tests/panel_postgres.rs:557 func logs_page_backwards_from_the_newest test | async fn logs_page_backwards_from_the_newest()
-ditchddos-l7/tests/panel_postgres.rs:591 func a_huge_page_size_is_capped test | async fn a_huge_page_size_is_capped()
+ditchddos-l7/tests/panel_postgres.rs:526 func filters_cannot_change_the_query test | async fn filters_cannot_change_the_query()
+ditchddos-l7/tests/panel_postgres.rs:561 func logs_page_backwards_from_the_newest test | async fn logs_page_backwards_from_the_newest()
+ditchddos-l7/tests/panel_postgres.rs:595 func stopped_logs_leave_out_what_passed test | async fn stopped_logs_leave_out_what_passed()
+ditchddos-l7/tests/panel_postgres.rs:621 func a_huge_page_size_is_capped test | async fn a_huge_page_size_is_capped()
 ditchddos-l7/tests/panel_protocols.rs:24 struct AnyCertificate test | struct AnyCertificate;
 ditchddos-l7/tests/panel_protocols.rs:27 method AnyCertificate.verify_server_cert test | fn verify_server_cert( &self, _end_entity: &CertificateDer<'_>, _intermediates: &[CertificateDer<'_>], _server_name: &ServerName<'_>, _ocsp: &[u8], _now: UnixTime, ) -> Result<Ser…
 ditchddos-l7/tests/panel_protocols.rs:38 method AnyCertificate.verify_tls12_signature test | fn verify_tls12_signature( &self, _message: &[u8], _cert: &CertificateDer<'_>, _dss: &DigitallySignedStruct, ) -> Result<HandshakeSignatureValid, rustls::Error>

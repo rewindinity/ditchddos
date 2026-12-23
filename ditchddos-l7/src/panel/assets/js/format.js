@@ -1,4 +1,4 @@
-import { numberLocale, t, timeLocale, tn } from "./i18n.js";
+import { language, numberLocale, t, timeLocale, tn } from "./i18n.js";
 
 const whole = new Intl.NumberFormat(numberLocale);
 const short = new Intl.NumberFormat(numberLocale, { notation: "compact", maximumFractionDigits: 1 });
@@ -46,6 +46,19 @@ export function duration(seconds) {
 
 export function clock(unixSeconds) {
   return new Date(unixSeconds * 1000).toLocaleTimeString(timeLocale);
+}
+
+export const dayName = (date) => date.toLocaleDateString(timeLocale, { weekday: "short", day: "numeric" });
+
+export const hourName = (hour) => `${String(hour).padStart(2, "0")}:00`;
+
+const regions = new Intl.DisplayNames([language], { type: "region" });
+export function countryName(code) {
+  try {
+    return regions.of(code);
+  } catch {
+    return code;
+  }
 }
 
 export function dateTime(unixSeconds) {

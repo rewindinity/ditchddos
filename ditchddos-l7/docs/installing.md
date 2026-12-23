@@ -97,10 +97,10 @@ sudo systemctl enable --now ditchddos-xdp@eth0 ditchddos
 ### Release builds
 
 `.github/workflows/ci.yml` runs the basic checks: the L3 build and its datapath tests
-(`BPF_PROG_TEST_RUN` in the runner's kernel), and L7 clippy, tests and PostgreSQL tests.
-It runs on every pull request and for a release; to check a branch without a pull request, start
+(`BPF_PROG_TEST_RUN` in the runner's kernel), L7 clippy, tests and PostgreSQL tests, and `cargo audit`.
+It runs on every pull request; to check a branch without a pull request, start
 it by hand (Actions → CI → Run workflow). Pushing a tag such as `v1.2.0` runs `.github/workflows/release.yml`,
-which runs those checks on the tag and, when they pass, builds on Ubuntu 22.04 and attaches the
+which does not repeat those checks (tag a commit whose CI is green), builds on Ubuntu 22.04 and attaches the
 result to the tag's GitHub release. The tag must match `version` in `ditchddos-l7/Cargo.toml`. The binaries need
 glibc 2.35 or newer: Debian 12, Ubuntu 22.04, RHEL 9 and later.
 

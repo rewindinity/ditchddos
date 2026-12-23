@@ -32,7 +32,7 @@ const MODE_HINTS = {
   overall: t("Per-domain totals, written every 10 seconds."),
   full: t("Totals plus one row for every request, which costs the most storage."),
 };
-const ACTIONS = [["", t("Any action")], ["pass", t("Allow")], ["challenge", t("Challenge")], ["drop", t("Block")], ["full-drop", t("Block and ban")]];
+const ACTIONS = [["", t("Any action")], ["stopped", t("Every stopped request")], ["pass", t("Allow")], ["challenge", t("Challenge")], ["drop", t("Block")], ["full-drop", t("Block and ban")]];
 const PAGE_SIZE = 100;
 
 export function telemetrySection(telemetry) {
@@ -278,16 +278,18 @@ export function logViewer({ domain = null, ip = "" } = {}) {
     }
     const frame = table(
       [
-        { title: t("Time"), cell: (row) => el("span.nowrap", dateTime(row.timestamp)) },
+        { title: t("Time"), card: "bare", cell: (row) => el("span.nowrap", dateTime(row.timestamp)) },
         !domain && { title: t("Domain"), cell: (row) => el("a.row-link", { href: `#/d/${encodeURIComponent(row.domain)}/logs` }, row.domain) },
         {
           title: t("Client"),
+          card: "bare",
           mono: true,
           cell: (row) => (row.proxy_ip ? el("span", row.client_ip, el("span.hint", t(" via {proxy}", { proxy: row.proxy_ip }))) : row.client_ip),
         },
-        { title: t("Country"), cell: (row) => row.country_code ?? "" },
+        { title: t("Country"), card: "bare", cell: (row) => row.country_code ?? "" },
         {
           title: t("Request"),
+          card: "head",
           cell: (row) =>
             el(
               "details.log-request",
@@ -299,12 +301,14 @@ export function logViewer({ domain = null, ip = "" } = {}) {
         },
         {
           title: t("Result"),
+          card: "bare",
           cell: (row) =>
             el("span.log-result", { "data-action": row.action_taken }, `${actionName(row.action_taken)}, ${row.status_code}`),
         },
-        { title: t("Reason"), cell: (row) => ruleCell(row.matched_rule_id) },
+        { title: t("Reason"), card: "bare", cell: (row) => ruleCell(row.matched_rule_id) },
         {
           title: "",
+          card: "bare",
           cell: (row) =>
             button("", () => banClient(row.client_ip), {
               kind: "quiet",
@@ -360,7 +364,7 @@ export function logViewer({ domain = null, ip = "" } = {}) {
       failure(err);
     }
     form.replaceChildren(
-      !domain && field(t("Domain"), select("", [["", t("Any domain")], ...domains.map(({ domain: entry }) => [entry.domain, entry.domain])], set("domain"))),
+      domain ? "" : field(t("Domain"), select("", [["", t("Any domain")], ...domains.map(({ domain: entry }) => [entry.domain, entry.domain])], set("domain"))),
       field(t("Result"), select("", ACTIONS, (value) => {
         filters.action = value;
         search();

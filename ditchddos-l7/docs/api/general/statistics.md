@@ -110,7 +110,8 @@ Breakdowns for the analytics page.
       "countries": [ { "key": "DE", "count": 21000, "stopped": 120 } ],
       "asns": [], "clients": [], "paths": [], "rules": [], "statuses": [], "actions": [],
       "key_exchanges": [ { "key": "x25519mlkem768", "count": 61002, "stopped": 12 } ]
-    }
+    },
+    "unlocated": { "count": 5100, "stopped": 940 }
   },
   "drops": { "…": "see GET /api/xdp/drops" }
 }
@@ -120,10 +121,13 @@ Breakdowns for the analytics page.
   for an hour up to a day for ranges over 90 days, and at least an hour when `source` is `hourly`.
 - `previous` covers the range of the same length that ended where this one starts, for comparison.
 - `domains` lists up to 200 domains, busiest first; `nodes` up to 100 nodes.
-- `top` holds the 10 entries with the most stopped requests per dimension: `countries`, `asns`,
+- `top` holds the 10 entries with the most stopped requests per dimension, and up to 250 for
+  `countries`: `countries`, `asns`,
   `clients`, `paths`, `rules`, `statuses`, `actions`, `key_exchanges` (TLS requests only: `x25519mlkem768`,
   `x25519`, `secp256r1`, `secp384r1`, `other`). `stopped` counts requests that were not passed.
   `top` is read from the request log, so it is empty unless telemetry mode is `full`.
+- `unlocated` counts the logged requests whose address was in no country set when they were recorded,
+  which `countries` leaves out.
 - `drops` is `null` for domain-limited tokens.
 
 ## `GET /api/logs`
@@ -137,8 +141,9 @@ Individual requests, newest first. Needs telemetry mode `full`.
 | `path` | Path substring |
 | `country` | ISO code, any case |
 | `asn` | `AS13335` or `13335` |
-| `action` | `pass`, `drop`, `full-drop` or `challenge` |
+| `action` | `pass`, `drop`, `full-drop`, `challenge`, or `stopped` for everything but `pass` |
 | `rule` | Matched rule ID |
+| `hours` | Only the last hours, 1 to 8760. Without it every kept row is searched |
 | `before` | Row `id`; returns older rows, for paging |
 | `limit` | Rows, 1 to 200, default 100 |
 

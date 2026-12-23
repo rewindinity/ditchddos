@@ -1,8 +1,12 @@
 import { api } from "../api.js";
-import { ACTION_COLORS, drawFlow, drawLines, legend, seriesTable, sparkline } from "../charts.js";
+import { attackMap } from "../attackmap.js";
+import { ACTION_COLORS, bars, drawDefence, drawLines, seriesTable, sparkline } from "../charts.js";
 import { clear, el, icon } from "../dom.js";
 import { ago, bytes, clock, compact, inRange, percent, rangeName, rate } from "../format.js";
-import { pqMetric } from "../stats.js";
+import { ruleName } from "../explain.js";
+import { stoppedFeed } from "../livefeed.js";
+import { later } from "../poll.js";
+import { metric, pqMetric } from "../stats.js";
 import {
   button,
   empty,
@@ -25,6 +29,7 @@ import { applySwitch, isActive, settingsDialog, switchPicker } from "./underatta
 import { t, tn } from "../i18n.js";
 
 const REFRESH_MS = 10_000;
+const ORIGINS_MS = 60_000;
 const RANGES = [
   ["1", t("1 hour")],
   ["6", t("6 hours")],
@@ -59,7 +64,7 @@ function nodeRows(data) {
       url: t("This process"),
       state: statusDot("good", t("Running")),
       xdp: data.xdp.active,
-      seen: "now",
+      seen: t("just now"),
       detail: "",
     });
   }
@@ -77,10 +82,6 @@ function xdpStatus(xdp) {
   if (xdp.enforced) return statusDot("good", xdp.interfaces?.length ? t("Dropping packets on {attached}", { attached: xdp.interfaces.join(", ") }) : t("Dropping packets"));
   if (xdp.active) return statusDot("warn", t("No interface attached, bans enforced at L7 only"));
   return statusDot("idle", t("Not attached"));
-}
-
-function metric(label, value, note) {
-  return el("div.metric", el("span.metric-label", label), el("span.metric-value", value), note && el("span.metric-note", note));
 }
 
 export function sslState(row) {
@@ -250,6 +251,7 @@ function domainMatrix() {
               },
               {
                 title: t("Status"),
+                card: "bare",
                 cell: (row) => row.domain.waf?.paused
                   ? pill("warn", t("Paused"))
                   : row.ua && isActive(row.ua)
@@ -269,7 +271,7 @@ function domainMatrix() {
                   );
                 },
               },
-              { title: "SSL", cell: (row) => sslState(row.tls) },
+              { title: "SSL", card: "inline", cell: (row) => sslState(row.tls) },
               {
                 title: t("Under Attack"),
                 cell: (row) => row.ua
@@ -444,28 +446,24 @@ function gettingStarted() {
         ? null
         : [notificationChannels > 0, t("Get notified of attacks"), t("Discord, ntfy or email when an attack starts and ends."), "#/notifications"],
     ].filter(Boolean);
-    const done = steps.filter(([finished]) => finished);
     const left = steps.filter(([finished]) => !finished);
     node.hidden = left.length === 0;
     node.replaceChildren(
       el(
         "div.checklist-head",
-        el("div", el("h2", t("Getting started")), el("p.hint", t("{done} of {total} done", { done: done.length, total: steps.length }))),
+        el("div", el("h2", t("Getting started")), el("p.hint", t("{done} of {total} done", { done: steps.length - left.length, total: steps.length }))),
         button(t("Hide"), () => {
           localStorage.setItem(CHECKLIST_HIDDEN, "1");
           node.hidden = true;
         }, { kind: "quiet" }),
       ),
       el(
-        "ol.checklist-steps",
+        "ul.checklist-steps",
         left.map(([, title, hint, href]) => el(
           "li",
-          icon("bx-circle"),
-          el("div", el("strong", title), el("span.hint", hint)),
-          el("a.button", { href }, t("Set up")),
+          el("a", { href }, el("strong", title, icon("bx-chevron-right")), el("span.hint", hint)),
         )),
       ),
-      done.length > 0 && el("ul.checklist-done", done.map(([, title]) => el("li", icon("bx-check"), title))) || "",
     );
   }
 
@@ -479,14 +477,20 @@ export function render(root) {
   let stale = false;
 
   const statsNote = el("div");
-  const l7Metrics = el("div.metrics");
   const l3Metrics = el("div.metrics");
   const moreMetrics = el("div.metrics");
-  const lead = el("p.flow-lead");
+  const lead = el("h2.flow-lead");
   const flow = el("div.flow");
   const flowFoot = el("p.flow-foot");
   const l7 = el("div.chart");
   const l7Legend = el("div");
+  const l3Legend = el("div");
+  const clients = el("div");
+  const map = attackMap();
+  const rules = el("div");
+  const feed = stoppedFeed();
+  const mapNote = el("div");
+  let originsAt = 0;
   const l7Table = el("div");
   const l3 = el("div.chart");
   const l3Table = el("div");
@@ -503,21 +507,26 @@ export function render(root) {
       t("Traffic and mitigation across every domain this cluster protects."),
       segmented(String(hours), RANGES, (value) => {
         hours = Number(value);
+        originsAt = 0;
         refresh();
       }, t("Time range")),
     ),
-    health.node,
-    band.node,
+    el("div.status-board", health.node, band.node),
     checklist.node,
     statsNote,
-    l7Metrics,
-    el("section.panel.hero", lead, flow, flowFoot),
+    el("section.panel.hero", el("div.flow-head", lead, flowFoot), flow),
     el(
       "div.charts",
       el("section", el("h2", t("Requests per second")), l7Legend, l7, l7Table),
-      el("section", el("h2", t("Packets dropped per second at L3")), l3, l3Table),
+      el("section", el("h2", t("Packets dropped per second at L3")), l3Legend, l3, l3Table),
     ),
     panel(t("Domains"), t("Click a domain to manage it. The switch turns Under Attack mode on for that domain alone."), matrix.node),
+    panel(t("Where requests come from"), null, mapNote, map.node),
+    el(
+      "div.grid-feed",
+      feed.node,
+      el("div.panel-stack", panel(t("Why requests were stopped"), null, rules), panel(t("Top stopped clients"), null, clients)),
+    ),
     fold(
       t("Technical details"),
       t("Bandwidth, packet counters, services and nodes."),
@@ -534,13 +543,6 @@ export function render(root) {
 
   function drawMetrics(data) {
     const summary = data.summary;
-    const blocked = summary ? summary.drop + summary.fulldrop : 0;
-    l7Metrics.replaceChildren(
-      metric(t("Requests"), summary ? compact(summary.total) : "–", rangeName(hours)),
-      metric(t("Allowed"), summary ? compact(summary.pass) : "–", t("reached your sites")),
-      metric(t("Challenged"), summary ? compact(summary.challenge) : "–", t("asked to prove they are human")),
-      metric(t("Blocked"), summary ? compact(blocked) : "–", summary && summary.fulldrop > 0 ? t("{fulldrop} also banned", { fulldrop: compact(summary.fulldrop) }) : null),
-    );
     moreMetrics.replaceChildren(
       metric(t("Bandwidth"), summary ? bytes(summary.bytes) : "–", rangeName(hours)),
       postQuantum(data),
@@ -581,18 +583,19 @@ export function render(root) {
       flowFoot.textContent = "";
     } else {
       lead.textContent = tn(summary.total, "{n} request {range}", "{n} requests {range}", { range: inRange(hours) });
-      drawFlow(
+      drawDefence(
         flow,
         [
-          { key: "pass", name: t("Allowed"), value: summary.pass },
-          { key: "challenge", name: t("Challenged"), value: summary.challenge },
-          { key: "drop", name: t("Blocked at L7"), value: summary.drop },
           {
             key: "fulldrop",
+            gate: data.xdp.enforced ? t("Bans and XDP") : t("Bans"),
             name: data.xdp.enforced ? t("Blocked at L3") : t("Blocked and banned"),
             value: summary.fulldrop,
           },
+          { key: "drop", gate: t("WAF rules"), name: t("Blocked at L7"), value: summary.drop },
+          { key: "challenge", gate: t("Challenges"), name: t("Challenged"), value: summary.challenge },
         ],
+        { key: "pass", name: t("Allowed"), value: summary.pass },
         summary.total,
       );
       const packets = data.xdp.drops.packets > 0
@@ -607,22 +610,25 @@ export function render(root) {
         { name: t("Blocked or challenged"), color: ACTION_COLORS.fulldrop, values: data.series.map((point) => point.blocked) },
       ];
       const times = data.series.map((point) => point.t);
-      l7Legend.replaceChildren(legend(series));
-      drawLines(l7, { times, series, unit: t("requests per second") });
+      drawLines(l7, { times, series, unit: t("requests per second"), legend: l7Legend, live: true });
       l7Table.replaceChildren(seriesTable(times, series, t("req/s")));
     }
   }
 
   function drawPackets(data) {
     const drops = data.xdp.drops;
+    // Without a filter there is no curve to stand beside the requests, only a line to read.
+    l3.closest(".charts").classList.toggle("charts-single", !data.xdp.enforced && !(drops.packets > 0));
     if (drops.times.length > 1 && (data.xdp.enforced || drops.packets > 0)) {
       const series = [{ name: t("Dropped packets"), color: ACTION_COLORS.fulldrop, values: drops.total }];
-      drawLines(l3, { times: drops.times, series, unit: t("packets per second") });
+      drawLines(l3, { times: drops.times, series, unit: t("packets per second"), legend: l3Legend, live: true });
       l3Table.replaceChildren(seriesTable(drops.times, series, t("packets/s")));
     } else if (data.xdp.enforced) {
+      l3Legend.replaceChildren();
       l3.replaceChildren(empty(t("Collecting"), t("The panel samples every node every 10 seconds; rates appear after two samples.")));
       l3Table.replaceChildren();
     } else {
+      l3Legend.replaceChildren();
       l3Table.replaceChildren();
       l3.replaceChildren(
         empty(
@@ -675,8 +681,25 @@ export function render(root) {
     }
   }
 
+  // The lists read from the request logs cost the database more than the totals, so they are asked
+  // for once a minute.
+  async function drawOrigins() {
+    if (Date.now() - originsAt < ORIGINS_MS) return;
+    originsAt = Date.now();
+    const wanted = hours;
+    const data = await api.analytics(wanted).catch(() => null);
+    if (stale || wanted !== hours) return;
+    const full = data?.telemetry.mode === "full";
+    const top = data?.analytics?.top;
+    mapNote.replaceChildren(full ? "" : el("p.hint", t("Needs request logs: set statistics to Full under Settings.")));
+    map.update(top?.countries ?? [], data?.analytics?.unlocated);
+    const stopped = (entries) => (entries ?? []).filter((entry) => entry.stopped > 0).slice(0, 5);
+    rules.replaceChildren(bars(stopped(top?.rules), { label: (entry) => ruleName(entry.key) }));
+    clients.replaceChildren(bars(stopped(top?.clients), { mono: true }));
+  }
+
   async function refresh() {
-    clearTimeout(timer);
+    timer?.();
     root.classList.toggle("refreshing", latest !== null);
     try {
       const [overviewData, uaData, domainList, traffic, tls, upstreams] = await Promise.all([
@@ -709,12 +732,14 @@ export function render(root) {
       drawMetrics(latest);
       drawTraffic();
       drawStatus(latest);
+      feed.refresh(latest.telemetry.mode === "full");
+      drawOrigins();
     } catch (err) {
       if (stale) return;
       statsNote.replaceChildren(notice("bad", t("This page could not refresh"), err.message));
     } finally {
       root.classList.remove("refreshing");
-      if (!stale) timer = setTimeout(refresh, REFRESH_MS);
+      if (!stale) timer = later(refresh, REFRESH_MS);
     }
   }
 
@@ -724,7 +749,7 @@ export function render(root) {
 
   return () => {
     stale = true;
-    clearTimeout(timer);
+    timer?.();
     resize.disconnect();
     root.classList.remove("refreshing");
   };

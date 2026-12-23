@@ -409,7 +409,7 @@ impl Feeds {
                 ripe.into_iter()
                     .filter(|iso| {
                         states.countries.get(iso).is_none_or(|state| {
-                            state.last_error.is_some() || state.digest.is_none()
+                            state.last_error.is_some() || state.last_success.is_none()
                         })
                     })
                     .collect()
@@ -466,6 +466,19 @@ impl Feeds {
             let iso_clock = Instant::now();
             let mut attempt = match self.inner.ripe.country(iso).await {
                 Err(err) => Attempt::failed(err),
+                // Some territories, such as Bouvet Island, have no address of their own. Refusing them
+                // would fail the whole job, and retry it, for as long as they are configured.
+                Ok(resources)
+                    if resources.ipv4.is_empty()
+                        && resources.ipv6.is_empty()
+                        && before.entries == 0
+                        && resolved.min_entries == 1 =>
+                {
+                    Attempt {
+                        bytes: resources.bytes,
+                        ..Attempt::pending()
+                    }
+                }
                 Ok(resources) => {
                     let floors = DEFAULT_MIN_PREFIX;
                     let protected = Arc::clone(&protected);
@@ -1045,10 +1058,11 @@ impl Feeds {
     /// The next run of the RIPEstat job, worked out again whenever its definition changes.
     /// RIPEstat countries added since the last plan that were never fetched here, so that a
     /// country picked in the panel gets its set now and not at the next scheduled run. Empty on
-    /// the first plan, which keeps the boot delay, and for a manual schedule.
+    /// the first plan after a start, which keeps the boot delay, and for a manual schedule.
     pub(super) fn added_countries(&self, resolved: &ResolvedCountries) -> Vec<String> {
+        let booting = unix_now() < self.inner.started_at + self.inner.boot_delay.as_secs();
         let planned = self.inner.planned_countries.lock().expect("plan lock");
-        if planned.is_none()
+        if (planned.is_none() && booting)
             || planned.as_ref() == Some(resolved)
             || resolved.schedule == Schedule::Manual
         {

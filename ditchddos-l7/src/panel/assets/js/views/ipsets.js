@@ -23,7 +23,7 @@ import {
   toast,
   toggle,
 } from "../ui.js";
-import { countryChips, countryLabel } from "../countries.js";
+import { COUNTRY_CODES, countryChips, countryLabel, isCountryCode } from "../countries.js";
 import { agentsTab } from "./agents.js";
 import { t, tn } from "../i18n.js";
 import { nodeName } from "../nodes.js";
@@ -47,6 +47,11 @@ const INTERVALS = [
   ["cron", t("Custom cron")],
 ];
 const POLL_MS = 2000;
+// A node fetches nothing in its first minute, so a job may take that long to show up.
+const JOB_START_MS = 70_000;
+const LISTED = 20;
+// What RIPEstat takes for one country on average.
+const SECONDS_PER_COUNTRY = 2;
 
 const TRIGGERS = {
   schedule: t("Scheduled"),
@@ -449,6 +454,38 @@ function feedsSection(onChanged) {
   };
 }
 
+// A table that may hold every country: long ones start cut short, under a search that stays in place
+// while the rows are redrawn.
+function longList(placeholder, text, draw) {
+  let rows = [];
+  let wanted = "";
+  let whole = false;
+  const search = searchInput("", (value) => {
+    wanted = value.trim().toLowerCase();
+    redraw();
+  }, placeholder);
+  const list = el("div");
+  function redraw() {
+    search.hidden = rows.length <= LISTED;
+    const found = search.hidden ? rows : rows.filter((row) => text(row).toLowerCase().includes(wanted));
+    const cut = !whole && !wanted && found.length > LISTED;
+    list.replaceChildren(
+      found.length === 0 && rows.length > 0 ? el("p.hint", t("Nothing matches")) : draw(cut ? found.slice(0, LISTED) : found),
+      cut ? button(t("Show all {n}", { n: count(found.length) }), () => {
+        whole = true;
+        redraw();
+      }, { kind: "quiet" }) : "",
+    );
+  }
+  return {
+    node: el("div.long-list", search, list),
+    update(next) {
+      rows = next;
+      redraw();
+    },
+  };
+}
+
 // Polls only while a job runs, so an idle page sends nothing.
 function poller(load, running) {
   let timer = null;
@@ -639,8 +676,23 @@ function importDialog(onImported) {
   preview();
 }
 
+// `settings` with every country nobody fills yet, from RIPEstat. A list the operator uploaded or
+// another feed writes stays theirs.
+function withEveryCountry(settings, countries, feedNames) {
+  const draft = structuredClone(settings ?? { provider: "ripe", codes: [] });
+  const taken = new Set([...draft.codes, ...countries.filter((country) => country.provider || country.file).map((country) => country.iso), ...feedNames].map((code) => code.toUpperCase()));
+  const added = COUNTRY_CODES.filter((code) => !taken.has(code));
+  draft.codes = [...draft.codes, ...added];
+  if (draft.provider !== "ripe") {
+    draft.overrides = { ...draft.overrides, ...Object.fromEntries(added.map((code) => [code, "ripe"])) };
+  }
+  return { draft, added };
+}
+
 function countriesSection(onChanged) {
   const box = el("div");
+  let startsBy = 0;
+  let ran = false;
   const watcher = poller(async () => {
     try {
       const [view, feeds] = await Promise.all([api.countries(), api.feeds().catch(() => null)]);
@@ -650,7 +702,17 @@ function countriesSection(onChanged) {
       fill(box, notice("bad", t("Countries could not be loaded"), err.message));
       return null;
     }
-  }, (view) => jobRunning(pickReport(view.nodes)));
+  }, (view) => {
+    const running = jobRunning(pickReport(view.nodes));
+    if (running) startsBy = 0;
+    // The table of sets below is another request, so it follows once the job is done.
+    if (ran && !running) onChanged();
+    ran = running;
+    return running || Date.now() < startsBy;
+  });
+  let countryTable = () => "";
+  const long = longList(t("Find a country by name or code"), (country) => countryLabel(country.iso), (rows) => countryTable(rows));
+  const listed = el("section.panel", { hidden: true }, long.node);
 
   function draw(view, feeds) {
     const report = pickReport(view.nodes);
@@ -661,9 +723,29 @@ function countriesSection(onChanged) {
       .map((source) => source.name);
     const save = async (settings) => {
       await api.saveCountries(settings);
+      startsBy = Date.now() + JOB_START_MS;
       await watcher.run();
       onChanged();
     };
+    const all = withEveryCountry(view.settings, countries, (feeds?.sources ?? []).map((source) => source.name));
+    const addAll = async () => {
+      const sure = await confirmDialog({
+        title: t("Add all countries?"),
+        body: t("This adds every country missing here ({n}) and leaves the ones you have as they are. The server downloads their lists from RIPEstat one after another, which takes about {minutes} min. You can close this page meanwhile.", { n: count(all.added.length), minutes: Math.max(1, Math.ceil((all.added.length * SECONDS_PER_COUNTRY) / 60)) }),
+        action: t("Add all countries"),
+        danger: false,
+        cancel: t("Cancel"),
+      });
+      if (!sure) return;
+      await save(all.draft);
+      // Only a schedule fetches new countries by itself.
+      if (all.draft.schedule === "manual") {
+        await api.updateCountries(all.added);
+        await watcher.run();
+      }
+      toast(t("Saved the countries"));
+    };
+    const addAllButton = (kind) => button(t("Add all countries"), addAll, { kind, name: "bx-globe" });
     fill(box, 
       nodeErrors(view.nodes),
       notice(
@@ -676,7 +758,8 @@ function countriesSection(onChanged) {
         progressLine(report, (n) => tn(n, "{n} country", "{n} countries")),
         el(
           "div.table-tools-end",
-          button(t("Choose countries"), () => countriesDialog(view.settings, databaseFeeds, save), { kind: "primary", name: "bx-cog" }),
+          countries.length > 0 && all.added.length > 0 && addAllButton("primary"),
+          button(t("Choose countries"), () => countriesDialog(view.settings, databaseFeeds, save), { name: "bx-cog" }),
           button(t("Update all"), async () => {
             await api.updateCountries();
             toast(t("Updating every country from RIPEstat"));
@@ -689,51 +772,53 @@ function countriesSection(onChanged) {
         ),
       ),
       countries.length === 0
-        ? empty(t("No countries yet"), t("Choose countries for RIPEstat to fill, import a database, or upload a country file below."))
-        : table(
-            [
-              { title: t("Country"), cell: (country) => countryLabel(country.iso) },
-              {
-                title: t("Source"),
-                cell: (country) => ({ ripe: t("RIPEstat"), upload: t("Uploaded") })[country.provider] ?? (country.provider ? t("Feed {provider}", { provider: country.provider }) : t("Uploaded")),
-              },
-              { title: t("IPv4 / IPv6"), cell: (country) => `${count(country.state.prefixes_v4)} / ${count(country.state.prefixes_v6)}` },
-              { title: t("Last update"), cell: (country) => ago(country.state.last_success) },
-              { title: t("Last run"), cell: (country) => lastResult(report, "iso", country.iso) },
-              {
-                title: t("Used by"),
-                cell: (country) => [used[country.iso]?.rules && t("GeoIP rules"), used[country.iso]?.xdp && t("XDP geoblock")].filter(Boolean).join(", ") || t("Nothing"),
-              },
-              { title: t("Status"), cell: (country) => statusCell(sourceStatus(country.state), country.state) },
-              {
-                title: "",
-                cell: (country) => el(
-                  "div.row-actions",
-                  country.provider === "ripe" && button(t("Update"), async () => {
-                    await api.updateCountries([country.iso]);
-                    await watcher.run();
-                  }, { kind: "quiet", name: "bx-refresh" }),
-                  country.state.held && button(t("Apply anyway"), async () => {
-                    await api.applyHeldCountry(country.iso);
-                    toast(t("Applied the held result of {iso}", { iso: country.iso }));
-                    await watcher.run();
-                    onChanged();
-                  }, { kind: "quiet", name: "bx-check" }),
-                  button(t("History"), async () => {
-                    historyDialog(t("History of {iso}", { iso: country.iso }), await api.countryHistory(country.iso));
-                  }, { kind: "quiet", name: "bx-history" }),
-                ),
-              },
-            ],
-            countries,
-            { rowKey: (country) => country.iso },
-          ),
+        && empty(t("No countries yet"), t("Without these lists the traffic map cannot tell where an address is from, and country rules match nothing. Add all countries, or only the ones you need."), addAllButton("primary")),
     );
+    listed.hidden = countries.length === 0;
+    countryTable = (rows) => table(
+      [
+        { title: t("Country"), cell: (country) => countryLabel(country.iso) },
+        {
+          title: t("Source"),
+          cell: (country) => ({ ripe: t("RIPEstat"), upload: t("Uploaded") })[country.provider] ?? (country.provider ? t("Feed {provider}", { provider: country.provider }) : t("Uploaded")),
+        },
+        { title: t("IPv4 / IPv6"), cell: (country) => `${count(country.state.prefixes_v4)} / ${count(country.state.prefixes_v6)}` },
+        { title: t("Last update"), cell: (country) => ago(country.state.last_success) },
+        { title: t("Last run"), cell: (country) => lastResult(report, "iso", country.iso) },
+        {
+          title: t("Used by"),
+          cell: (country) => [used[country.iso]?.rules && t("GeoIP rules"), used[country.iso]?.xdp && t("XDP geoblock")].filter(Boolean).join(", ") || t("Nothing"),
+        },
+        { title: t("Status"), cell: (country) => statusCell(sourceStatus(country.state), country.state) },
+        {
+          title: "",
+          cell: (country) => el(
+            "div.row-actions",
+            country.provider === "ripe" && button(t("Update"), async () => {
+              await api.updateCountries([country.iso]);
+              await watcher.run();
+            }, { kind: "quiet", name: "bx-refresh" }),
+            country.state.held && button(t("Apply anyway"), async () => {
+              await api.applyHeldCountry(country.iso);
+              toast(t("Applied the held result of {iso}", { iso: country.iso }));
+              await watcher.run();
+              onChanged();
+            }, { kind: "quiet", name: "bx-check" }),
+            button(t("History"), async () => {
+              historyDialog(t("History of {iso}", { iso: country.iso }), await api.countryHistory(country.iso));
+            }, { kind: "quiet", name: "bx-history" }),
+          ),
+        },
+      ],
+      rows,
+      { rowKey: (country) => country.iso },
+    );
+    long.update(countries);
   }
 
   watcher.run();
   return {
-    node: section(t("Countries"), t("One set per country, from RIPEstat or a database of your own."), box),
+    node: el("div.panel-stack", section(t("Countries"), t("One set per country, from RIPEstat or a database of your own."), box), listed),
     stop: () => watcher.stop(),
   };
 }
@@ -1256,8 +1341,7 @@ const TAB_NOTES = {
   custom: [t("Your IP sets"), t("Named lists you create once and attach to any number of domains: as a rule under WAF rules, as set:NAME in Always allow or Always block, or at L3 with XDP.")],
 };
 
-function setsTable(sets, category, draw) {
-  const inCategory = sets;
+function setsTable(inCategory, draw) {
   if (inCategory.length === 0) return empty(t("Nothing loaded here yet"));
   return table(
     [
@@ -1315,6 +1399,11 @@ export async function render(root, [requested]) {
   const lists = el("div");
   const tabBar = el("div");
   let sets = [];
+  const long = longList(
+    t("Search"),
+    (set) => (set.category === "geoip" && isCountryCode(set.name) ? countryLabel(set.name) : set.name),
+    (rows) => setsTable(rows, draw),
+  );
 
   const drawTabs = () => {
     const counted = (entry) => sets.filter((set) => entry[2].includes(set.category) && (entry[3] ?? (() => true))(set)).length;
@@ -1328,15 +1417,16 @@ export async function render(root, [requested]) {
       lists.replaceChildren();
       return;
     }
-    const [category, label, hint] = CATEGORIES.find(([value]) => value === categories[0]);
+    const [, label, hint] = CATEGORIES.find(([value]) => value === categories[0]);
     const note = TAB_NOTES[key];
     lists.replaceChildren(
       section(
         note ? note[0] : t("Set files"),
         note ? note[1] : `${label}: ${hint}`,
-        setsTable(sets.filter((set) => categories.includes(set.category) && only(set)), category, draw),
+        long.node,
       ),
     );
+    long.update(sets.filter((set) => categories.includes(set.category) && only(set)));
   }
 
   const refreshSets = async () => {

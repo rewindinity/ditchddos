@@ -1,120 +1,222 @@
-name: Release
-
-# Pushing a tag such as v1.2.0 runs the checks of ci.yml on it, builds x86_64 Linux binaries and
-# publishes them as the tag's GitHub release with the installers, SHA256SUMS and build provenance
-# attestations. Release notes are generated from merged pull requests (there is no changelog).
-# A tag with a hyphen (v1.2.0-rc.1) becomes a pre-release.
+# Builds the x86_64 Linux package and publishes it with the installers, SHA256SUMS and build
+# provenance attestations as the tag's GitHub release. The tag has to equal `version` in
+# ditchddos-l7/Cargo.toml. Release notes are generated from merged pull requests (there is no
+# changelog). A tag with a hyphen (v1.2.0-rc.1) becomes a pre-release.
 #
 # Asset names follow <name>-<os>-<arch>[.tar.gz], the scheme every rewindinity installer expects;
 # the version is inside the package (VERSION) and in the release, not in the file name.
 # The tests on distribution kernels are not part of CI: run them locally before tagging.
+#
+# Two ways to start it; neither runs the tests, which ci.yml runs on pull requests:
+#   - Push a tag vX.Y.Z (creating a release with a new tag in the GitHub UI does that too). Every
+#     platform is built on GitHub's runners.
+#   - Actions > Release > Run workflow: enter the tag and choose per platform:
+#       empty    build it on a runner hosted by GitHub
+#       0        leave it out of the release
+#       1        build it on our self-hosted runner
+#       run ID   reuse the files that platform got in an earlier Release run
+#     An existing tag is built as it is; a new one is created on the chosen branch at the end.
+name: Release
+
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Existing tag to test, build and release"
+      release_tag:
+        description: "Release tag, e.g. v1.2.0 (created if it does not exist)"
         required: true
+        type: string
+      linux_amd64_run_id:
+        description: "Linux amd64: empty = build, 1 = self-hosted, 0 = skip, run ID = reuse"
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  group: release-${{ inputs.release_tag || github.ref_name }}
   cancel-in-progress: false
-
 env:
-  TAG: ${{ github.event.inputs.tag || github.ref_name }}
   RUST_TOOLCHAIN: "1.100.0"
   CARGO_TERM_COLOR: always
 
 jobs:
-  checks:
-    name: CI checks
-    uses: ./.github/workflows/ci.yml
-    with:
-      ref: ${{ github.event.inputs.tag || github.ref_name }}
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
-
-  release:
-    name: Build and publish
-    needs: [checks]
-    # The oldest supported runner, so the binaries need only glibc 2.35: Debian 12, Ubuntu 22.04,
-    # RHEL 9 and later run them.
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      sha: ${{ steps.plan.outputs.sha }}
+      build: ${{ steps.plan.outputs.build }}
+      reuse: ${{ steps.plan.outputs.reuse }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Decide what to build, reuse and skip
+        id: plan
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          # The oldest supported runner, so the binaries need only glibc 2.35: Debian 12, Ubuntu 22.04,
+          # RHEL 9 and later run them. A self-hosted runner should not have a newer glibc.
+          PLATFORMS: |
+            [
+            {"id": "linux_amd64", "name": "linux-x86_64", "hosted": "ubuntu-22.04", "self_hosted": ["self-hosted", "linux", "x64"]}
+            ]
         with:
-          ref: ${{ env.TAG }}
+          script: |
+            const { default: plan } = await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/plan-release.mjs`);
+            await plan({ github, context, core });
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ steps.plan.outputs.sha }}
+          path: source
           persist-credentials: false
-
-      - name: Install build dependencies
+      - name: Tag matches ditchddos-l7/Cargo.toml
+        working-directory: source
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            make gcc libc6-dev libelf-dev zlib1g-dev pkg-config
-          sudo scripts/install-clang.sh
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup default "$RUST_TOOLCHAIN"
-
-      - name: Check the tag against Cargo.toml
-        run: |
-          crate=$(sed -n 's/^version = "\(.*\)"/\1/p' ditchddos-l7/Cargo.toml | head -n1)
-          if [ "v$crate" != "$TAG" ]; then
-            echo "::error::tag $TAG differs from ditchddos-l7 version $crate, which --version prints"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' ditchddos-l7/Cargo.toml | head -n1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tag $TAG differs from the version $version in ditchddos-l7/Cargo.toml"
             exit 1
           fi
 
+  build:
+    name: Build (${{ matrix.name }})
+    needs: plan
+    if: needs.plan.outputs.build != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.build) }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          .github/scripts/ensure-deps.sh curl=curl make=make gcc=gcc libc6-dev libelf-dev zlib1g-dev \
+            pkg-config=pkg-config
+          command -v clang-18 >/dev/null || sudo -n scripts/install-clang.sh
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       # Both layers in one archive with the units and `sudo make install`, as the README describes.
       # The BPF object is portable bytecode the kernel verifies at load, and the loader links libbpf
       # statically, so they run as widely as the L7 binary does.
       - name: Build the package
         run: |
-          make package VERSION="$TAG" TAG=linux ARCH=x86_64 PKGDIR=dist CLANG=clang-18
+          make package VERSION="$TAG" TAG=linux ARCH=x86_64 PKGDIR=packages CLANG=clang-18
+          pkg="ditchddos-$TAG-linux-x86_64"
           # Compare with the object vm-test.sh loaded on the 6.1 and 6.8 kernels before tagging:
           # the build is reproducible, so the same commit and clang give the same bytes.
-          sha256sum "dist/ditchddos-$TAG-linux-x86_64/ditchddos-l3/build/ditchddos_kern.o"
-          pkg="ditchddos-$TAG-linux-x86_64"
-          mv "dist/$pkg.tar.gz" dist/ditchddos-linux-x86_64.tar.gz
-          cp "dist/$pkg/ditchddos-l7/ditchddos" dist/ditchddos-l7-linux-x86_64
-          install -m 0755 install.sh update.sh dist/
-          cd dist
-          sha256sum ditchddos-linux-x86_64.tar.gz ditchddos-l7-linux-x86_64 install.sh update.sh > SHA256SUMS
-          cat SHA256SUMS
-
+          sha256sum "packages/$pkg/ditchddos-l3/build/ditchddos_kern.o"
+          mkdir -p dist
+          mv "packages/$pkg.tar.gz" dist/ditchddos-linux-x86_64.tar.gz
+          cp "packages/$pkg/ditchddos-l7/ditchddos" dist/ditchddos-l7-linux-x86_64
       - name: Smoke-test the binary
         run: |
           ldd dist/ditchddos-l7-linux-x86_64 ditchddos-l3/build/pkg-linux/ditchddos-xdp
           dist/ditchddos-l7-linux-x86_64 --version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
 
+  # Copies files of earlier runs into this one. The next release can then take everything from
+  # this run's ID.
+  reuse:
+    name: Reuse (${{ matrix.name }} from ${{ matrix.run_id }})
+    needs: plan
+    if: needs.plan.outputs.reuse != '[]'
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.reuse) }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-${{ matrix.name }}
+          path: dist
+          run-id: ${{ matrix.run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [plan, build, reuse]
+    # A job with nothing to do is skipped; that must not stop the release.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      SHA: ${{ needs.plan.outputs.sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
       # Attestations need a public repository (or GitHub Enterprise Cloud for a private one);
       # without them the release is still published.
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        if: hashFiles('dist/ditchddos-*') != ''
         continue-on-error: true
         with:
-          subject-path: |
-            dist/ditchddos-linux-x86_64.tar.gz
-            dist/ditchddos-l7-linux-x86_64
-
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
+          subject-path: dist/ditchddos-*
+      # Without this, a run that builds only some platforms would leave the others of an existing
+      # release without a line in SHA256SUMS, and the installers refuse such files.
+      - name: Keep the other files of an existing release
         run: |
-          files=(dist/ditchddos-linux-x86_64.tar.gz dist/ditchddos-l7-linux-x86_64 dist/install.sh
-            dist/update.sh dist/SHA256SUMS)
+          mkdir -p dist
+          gh release view "$TAG" >/dev/null 2>&1 || exit 0
+          gh release view "$TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/assets"
+          while IFS= read -r file; do
+            case "$file" in ditchddos-*) ;; *) continue ;; esac
+            [ -e "dist/$file" ] || gh release download "$TAG" --dir dist --pattern "$file"
+          done < "$RUNNER_TEMP/assets"
+      - name: Add the installers
+        run: |
+          find dist -name 'ditchddos-l7-*' -exec chmod 0755 {} +
+          install -m 0755 install.sh update.sh dist/
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish the release
+        run: |
           prerelease=()
           case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
           # A release made in the GitHub UI creates the tag and the release together; then only the
-          # files are added to it.
+          # files are added to it. A tag that does not exist yet is created on $SHA.
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${files[@]}" --clobber
+            gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" "${files[@]}" --title "$TAG" \
-              --generate-notes --verify-tag "${prerelease[@]}"
+            gh release create "$TAG" dist/* --title "$TAG" \
+              --generate-notes --target "$SHA" "${prerelease[@]}"
           fi

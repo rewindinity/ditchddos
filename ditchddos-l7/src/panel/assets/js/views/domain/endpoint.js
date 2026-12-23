@@ -3,6 +3,7 @@ import { clear, el } from "../../dom.js";
 import { facts, field, section, segmented, textarea, toggle } from "../../ui.js";
 import { domainEditor } from "./common.js";
 import { HEALTH_REFRESH_MS, limitsSection, modeSection, redirectsSection, waitingRoomSection, websocketSection } from "./sections.js";
+import { later } from "../../poll.js";
 import { t } from "../../i18n.js";
 
 const ERROR_STATUSES = [403, 429, 502];
@@ -165,11 +166,11 @@ export async function render(root, { domain: name, params }) {
             } catch {
               health.nodes = [];
             }
-            if (!stopped) timer = setTimeout(loadHealth, HEALTH_REFRESH_MS);
+            if (!stopped) timer = later(loadHealth, HEALTH_REFRESH_MS);
           };
           context.onLeave(() => {
             stopped = true;
-            clearTimeout(timer);
+            timer?.();
           });
           const mode = modeSection(view.domain, touch, health);
           loadHealth();

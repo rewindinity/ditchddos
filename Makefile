@@ -149,9 +149,14 @@ RUST_TOOLCHAIN ?= 1.100.0
 DISTRO    ?= debian:12
 DISTRO_TAG = $(subst :,-,$(DISTRO))
 
+# A linked ditchddos-l7/target, as on a machine that builds on another disk, is mounted at the path the
+# link names.
+LINKED_TARGET := $(shell [ -L ditchddos-l7/target ] && readlink -f ditchddos-l7/target)
+
 package-container:
 	@[ -n "$(CONTAINER)" ] || { echo "needs podman or docker"; exit 1; }
 	$(CONTAINER) run --rm -v "$(CURDIR)":/src -w /src \
+		$(if $(LINKED_TARGET),-v "$(LINKED_TARGET)":"$(LINKED_TARGET)") \
 		-v ditchddos-cargo:/root/.cargo -v ditchddos-rustup:/root/.rustup \
 		-e DEBIAN_FRONTEND=noninteractive $(DISTRO) sh -euc '\
 		apt-get update -qq; \
@@ -162,7 +167,7 @@ package-container:
 			sh -s -- -y -q --profile minimal --default-toolchain none; \
 		export PATH=/root/.cargo/bin:$$PATH; \
 		rustup toolchain install -q --profile minimal $(RUST_TOOLCHAIN) && rustup default $(RUST_TOOLCHAIN); \
-		trap "chown -R $(shell id -u):$(shell id -g) ditchddos-l3/build ditchddos-l7/target $(PKGDIR) 2>/dev/null || true" EXIT; \
+		trap "chown -R $(shell id -u):$(shell id -g) ditchddos-l3/build ditchddos-l7/target/ $(PKGDIR) 2>/dev/null || true" EXIT; \
 		make package VERSION=$(VERSION) TAG=$(DISTRO_TAG) PREFIX=$(PREFIX) ARCH=$(ARCH) PKGDIR=$(PKGDIR)'
 endif
 

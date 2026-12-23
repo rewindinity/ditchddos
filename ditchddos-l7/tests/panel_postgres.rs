@@ -484,6 +484,10 @@ async fn analytics_lists_the_top_of_every_column_from_one_scan() {
         keys("countries"),
         vec![("DE".to_string(), 2, 2), ("PL".to_string(), 13, 0)]
     );
+    assert_eq!(
+        body["analytics"]["unlocated"],
+        json!({ "count": 1, "stopped": 1 })
+    );
     assert_eq!(keys("clients")[0], ("192.0.2.2".to_string(), 2, 2));
     assert_eq!(keys("clients").len(), 10);
     assert_eq!(keys("paths")[0], ("/b".to_string(), 2, 2));
@@ -583,6 +587,32 @@ async fn logs_page_backwards_from_the_newest() {
         .map(|row| row["url_path"].as_str().expect("path"))
         .collect();
     assert_eq!(paths, ["/2", "/1"]);
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn stopped_logs_leave_out_what_passed() {
+    let rig = Rig::start().await;
+    let rows: Vec<LogRecord> = [
+        WafAction::Pass,
+        WafAction::Drop,
+        WafAction::Pass,
+        WafAction::FullDrop,
+        WafAction::Challenge,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, action)| record("192.0.2.1", &format!("/{index}"), None, action, None))
+    .collect();
+    rig.store().save_logs(&rows).await.expect("seed");
+
+    let found = rig.logs("action=stopped&hours=1").await;
+    let paths: Vec<_> = found
+        .iter()
+        .map(|row| row["url_path"].as_str().expect("path"))
+        .collect();
+    assert_eq!(paths, ["/4", "/3", "/1"]);
     rig.finish().await;
 }
 

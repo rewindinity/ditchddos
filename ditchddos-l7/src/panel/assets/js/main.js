@@ -2,9 +2,9 @@ import { ApiError, api } from "./api.js";
 import { clear, el, icon } from "./dom.js";
 import { getPasskey, passkeyError, passkeysAvailable } from "./passkey.js";
 import { language, LANGUAGES, t, tn } from "./i18n.js";
-import { adopt, keepInBrowser, choose, chooseLanguage, current, darkVariant } from "./theme.js";
+import { adopt, keepInBrowser, choose, chooseLanguage, current, THEMES } from "./theme.js";
 import { openSearch } from "./search.js";
-import { confirmDialog, expertView, failure, field, input, pill, select, viewSwitch } from "./ui.js";
+import { confirmDialog, expertView, failure, field, input, pill, segmented, select, viewSwitch } from "./ui.js";
 import * as account from "./views/account.js";
 import * as activity from "./views/activity.js";
 import * as analytics from "./views/analytics.js";
@@ -342,85 +342,83 @@ window.addEventListener("keydown", (event) => {
   }
 });
 
+// What belongs to the person rather than to the page: the account, the look, the language, the way out.
+function accountMenu(session) {
+  const themes = el("div");
+  const drawThemes = () => themes.replaceChildren(segmented(current().theme, THEMES, (theme) => {
+    choose({ theme }).catch(failure);
+  }, t("Theme")));
+  drawThemes();
+  window.addEventListener("appearance-changed", drawThemes);
+  const name = session.user?.username ?? session.username ?? t("Account");
+  const menu = el(
+    "div.account-menu",
+    { id: "account-menu", popover: "auto" },
+    el("p.account-name", icon("bx-user-circle"), el("strong", name)),
+    el("div.account-row", el("span.field-label", t("Theme")), themes),
+    LANGUAGES.length > 1 && el("div.account-row", el("span.field-label", t("Language")), languagePicker({ save: true })),
+    el(
+      "div.account-links",
+      el("a.nav-link", { href: "#/account", onclick: () => menu.hidePopover() }, icon("bx-user"), el("span", t("Account"))),
+      el("button.nav-link", {
+        type: "button",
+        onclick: async () => {
+          await api.logout().catch(() => {});
+          showLogin();
+        },
+      }, icon("bx-log-out"), el("span", t("Sign out"))),
+    ),
+  );
+  const open = el(
+    "button.button.button-quiet.account-button",
+    { type: "button", popovertarget: "account-menu", title: t("Account"), "aria-label": `${t("Account")}: ${name}` },
+    icon("bx-user-circle"),
+    el("span", name),
+  );
+  return [open, menu];
+}
+
 function shell(session) {
   const sidebar = el("aside.sidebar", { id: "sidebar", "aria-label": t("Navigation") });
   const scrim = el("div.scrim", { onclick: () => setDrawer(false) });
   const crumbs = el("nav.crumbs", { "aria-label": t("Breadcrumb") });
   const content = el("main.content", { id: "content", tabindex: "-1" });
   const page = el("div.page");
-  content.append(page);
+  content.append(crumbs, page);
   const uaChip = el(
     "a.ua-chip",
     { href: "#/overview", hidden: true, title: t("Under Attack mode is on") },
     icon("bx-error"),
     el("span", t("Under Attack")),
   );
-  const themeButton = el("button.icon-button", {
-    type: "button",
-    onclick: async () => {
-      try {
-        await choose({ theme: current().theme === "light" ? darkVariant() : "light" });
-      } catch (err) {
-        failure(err);
-      }
-    },
-  });
-  const drawThemeButton = () => {
-    const dark = current().theme !== "light";
-    const label = dark ? t("Switch to light mode") : t("Switch to dark mode");
-    themeButton.replaceChildren(icon(dark ? "bx-sun" : "bx-moon"));
-    themeButton.title = label;
-    themeButton.setAttribute("aria-label", label);
-  };
-  drawThemeButton();
-  window.addEventListener("appearance-changed", drawThemeButton);
-
   const menuButton = el(
     "button.icon-button.menu-button",
     { type: "button", "aria-label": t("Open navigation"), "aria-controls": "sidebar", "aria-expanded": "false", onclick: () => setDrawer(true) },
     icon("bx-menu"),
   );
-  const root = el(
-    "div.shell",
-    sidebar,
-    scrim,
+  const main = el(
+    "div.main",
     el(
-      "div.main",
+      "header.topbar",
+      menuButton,
+      el("a.brand.topbar-brand", { href: "#/overview", "aria-label": t("Overview") }, brandMark()),
       el(
-        "header.topbar",
-        menuButton,
-        crumbs,
-        el(
-          "button.search-button",
-          { type: "button", "aria-label": t("Search the panel"), title: t("Search the panel"), onclick: () => openSearch(searchScope()) },
-          icon("bx-search"),
-          el("span", t("Search or jump to…")),
-          el("kbd", "Ctrl K"),
-        ),
-        el(
-          "div.topbar-end",
-          uaChip,
-          languagePicker({ save: true }),
-          themeButton,
-          el("a.icon-button", { href: "#/account", title: t("Account"), "aria-label": t("Account") }, icon("bx-user-circle")),
-          el("button.icon-button", {
-            type: "button",
-            title: t("Sign out"),
-            "aria-label": t("Sign out"),
-            onclick: async () => {
-              await api.logout().catch(() => {});
-              showLogin();
-            },
-          }, icon("bx-log-out")),
-        ),
+        "button.search-button",
+        { type: "button", "aria-label": t("Search the panel"), title: t("Search the panel"), onclick: () => openSearch(searchScope()) },
+        icon("bx-search"),
+        el("span", t("Search or jump to…")),
+        el("kbd", "Ctrl K"),
       ),
-      content,
+      el("div.topbar-end", uaChip, accountMenu(session)),
     ),
+    content,
   );
+  const root = el("div.shell", sidebar, scrim, main);
 
   function setDrawer(open) {
     root.classList.toggle("nav-open", open);
     menuButton.setAttribute("aria-expanded", String(open));
+    main.inert = open;
     if (open) sidebar.querySelector("a, button, select")?.focus();
   }
 
@@ -483,19 +481,13 @@ async function loadDomainNames() {
   }
 }
 
-function drawCrumbs(frame, route, label) {
-  const sep = () => icon("bx-chevron-right");
-  if (route.context === "domain") {
-    frame.crumbs.replaceChildren(
-      el("a", { href: "#/domains" }, t("Domains")),
-      sep(),
-      el("a.crumb-domain", { href: domainHref(route.domain) }, route.domain),
-      sep(),
-      el("span", { "aria-current": "page" }, label),
-    );
-  } else {
-    frame.crumbs.replaceChildren(el("span", { "aria-current": "page" }, label));
-  }
+// The page's own heading names the page, so the trail holds only what is above it.
+function drawCrumbs(frame, route, view) {
+  frame.crumbs.hidden = route.context !== "domain";
+  frame.crumbs.replaceChildren(...(route.context === "domain" ? [
+    el("a", { href: "#/domains" }, t("Domains")),
+    ...(view === "overview" ? [] : [icon("bx-chevron-right"), el("a.crumb-domain", { href: domainHref(route.domain) }, route.domain)]),
+  ] : []));
 }
 
 let underAttack = null;
@@ -564,7 +556,12 @@ window.addEventListener("tab-changed", () => {
   if (frame) markCurrent(frame, parseHash().name);
 });
 // Automatic activations happen without anyone here, so the badge looks again on its own.
-setInterval(refreshUnderAttack, BADGE_REFRESH_MS);
+setInterval(() => {
+  if (!document.hidden) refreshUnderAttack();
+}, BADGE_REFRESH_MS);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshUnderAttack();
+});
 
 function markCurrent(frame, name) {
   const { context, params } = parseHash();
@@ -619,7 +616,7 @@ async function route() {
     frame.root.dataset.context = parsed.context;
   }
   markCurrent(frame, view[0]);
-  drawCrumbs(frame, parsed, view[1]);
+  drawCrumbs(frame, parsed, view[0]);
   drawUnderAttack();
 
   const page = frame.page;

@@ -40,7 +40,7 @@ export function button(label, action, { kind = "plain", name, title } = {}) {
   return node;
 }
 
-export function confirmDialog({ title, body, action, danger = true }) {
+export function confirmDialog({ title, body, action, danger = true, cancel = t("Keep it") }) {
   return new Promise((resolve) => {
     const finish = (answer) => {
       dialog.close();
@@ -54,7 +54,7 @@ export function confirmDialog({ title, body, action, danger = true }) {
       el("p", body),
       el(
         "div.dialog-actions",
-        el("button.button.button-plain", { type: "button", onclick: () => finish(false) }, t("Keep it")),
+        el("button.button.button-plain", { type: "button", onclick: () => finish(false) }, cancel),
         el(
           `button.button.${danger ? "button-danger" : "button-primary"}`,
           { type: "button", onclick: () => finish(true) },
@@ -108,6 +108,20 @@ export function formDialog({ title, intro, fields, submit, onSubmit }) {
   const dialog = el("dialog.dialog", { oncancel: () => dialog.remove() }, form);
   document.body.append(dialog);
   dialog.showModal();
+}
+
+// Arrow keys, Home and End walk a row of tabs or choices, as screen readers announce them.
+function arrowKeys(event) {
+  const items = [...event.currentTarget.querySelectorAll("[role=tab], [role=radio]")];
+  const at = items.indexOf(event.target);
+  const next = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: items.length - 1 }[event.key];
+  if (at < 0 || next === undefined) return;
+  event.preventDefault();
+  const strip = event.currentTarget;
+  const index = (next + items.length) % items.length;
+  items[index].click();
+  // A choice may draw the row again, so the item is looked up once more.
+  (strip.querySelectorAll("[role=tab], [role=radio]")[index] ?? items[index]).focus();
 }
 
 let nextId = 0;
@@ -217,7 +231,7 @@ export function toggle(checked, onChange, label, hint, { hideLabel = false } = {
 }
 
 export function segmented(value, options, onChange, label) {
-  const group = el("div.segmented", { role: "radiogroup", "aria-label": label });
+  const group = el("div.segmented", { role: "radiogroup", "aria-label": label, onkeydown: arrowKeys });
   const draw = (current) => {
     clear(group);
     for (const [optionValue, optionLabel] of options) {
@@ -229,6 +243,7 @@ export function segmented(value, options, onChange, label) {
             type: "button",
             role: "radio",
             "aria-checked": active ? "true" : "false",
+            tabindex: active ? "0" : "-1",
             onclick: () => {
               draw(optionValue);
               onChange(optionValue);
@@ -272,6 +287,8 @@ export function header(title, intro, ...tools) {
   );
 }
 
+// On phones each row is a card: its first cell is the heading, the others sit under their column's
+// name. `card: "inline"` puts a short cell beside its neighbours, `card: "bare"` also drops its name.
 export function table(columns, rows, { rowKey } = {}) {
   return el(
     "div.table-frame.table-cards",
@@ -285,9 +302,9 @@ export function table(columns, rows, { rowKey } = {}) {
           el(
             "tr",
             { "data-key": rowKey?.(row) },
-            columns.map((column) =>
+            columns.map((column, index) =>
               el(
-                column.mono ? "td.mono" : "td",
+                `td${column.mono ? ".mono" : ""}.card-${column.card ?? (index === 0 ? "head" : "row")}`,
                 typeof column.title === "string" && column.title ? { "data-label": column.title } : null,
                 column.cell(row),
               ),
@@ -461,7 +478,7 @@ export function searchInput(value, onInput, placeholder = t("Search")) {
 export function tabs(items, current, onSelect) {
   return el(
     "div.tabs",
-    { role: "tablist" },
+    { role: "tablist", onkeydown: arrowKeys },
     items.map(([value, label, extra]) => {
       const selected = value === current;
       const props = {
@@ -637,7 +654,7 @@ function keepTab(key) {
 export function paneTabs(items, current) {
   const known = items.some(([key]) => key === current) ? current : items[0][0];
   const panes = new Map(items.map(([key]) => [key, el("div.tab-pane", { "data-pane": key, hidden: key !== known })]));
-  const strip = el("div.tabs.page-tabs", { role: "tablist" });
+  const strip = el("div.tabs.page-tabs", { role: "tablist", onkeydown: arrowKeys });
   const hint = el("p.hint.tab-hint");
   let active = known;
 
@@ -665,8 +682,16 @@ export function paneTabs(items, current) {
     const entry = items.find(([key]) => key === active);
     hint.textContent = entry?.[2] ?? "";
     hint.hidden = !entry?.[2];
+    reveal();
+  }
+  // On a narrow screen the strip scrolls sideways; the open tab must not be the one cut off.
+  function reveal() {
+    const open = strip.querySelector("[aria-selected=true]");
+    const before = open.getBoundingClientRect().left - strip.getBoundingClientRect().left;
+    strip.scrollLeft += before - (strip.clientWidth - open.offsetWidth) / 2;
   }
   draw();
+  requestAnimationFrame(reveal);
   return {
     nodes: [strip, hint, ...panes.values()],
     pane: (key) => panes.get(key),
@@ -711,7 +736,7 @@ const foldProps = (title) => ({
 
 // Settings most people never change, folded away until someone opens them.
 export function advanced(summary, ...content) {
-  return el("details.advanced", foldProps(summary), el("summary", icon("bx-slider-alt"), summary), el("div.advanced-body", content));
+  return el("details.advanced", foldProps(summary), el("summary", summary), el("div.advanced-body", content));
 }
 
 // Whole sections folded the same way, with a line that says what is inside.
@@ -719,7 +744,7 @@ export function fold(title, hint, ...content) {
   return el(
     "details.advanced.fold",
     foldProps(title),
-    el("summary", icon("bx-slider-alt"), el("span.fold-title", el("strong", title), hint && el("span.hint", hint))),
+    el("summary", el("span.fold-title", el("strong", title), hint && el("span.hint", hint))),
     el("div.fold-body", content),
   );
 }

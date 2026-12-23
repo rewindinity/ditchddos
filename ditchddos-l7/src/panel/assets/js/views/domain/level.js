@@ -97,7 +97,6 @@ export function securityLevel(domain, touch, context) {
     ),
     el(
       "p.hint.level-attack",
-      icon("bx-error"),
       t("Under attack right now? Turn on Under Attack mode on the overview: every visitor gets a challenge first."),
       " ",
       el("a", { href: domainHref(domain.domain, "overview") }, t("Open overview")),

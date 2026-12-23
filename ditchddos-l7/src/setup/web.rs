@@ -46,6 +46,7 @@ const SCRIPT: &[u8] = include_bytes!("assets/setup.js");
 /// Shared with the panel; nothing else of it is served here.
 const PANEL_ASSETS: &[&str] = &[
     "css/panel.css",
+    "img/chevron.svg",
     "img/logo.svg",
     "js/dom.js",
     "js/i18n.js",

@@ -1,6 +1,6 @@
 // What the statistics pages share: long ranges, comparison with the range before, the
 // encryption mix with its post-quantum share, and the tables per domain and per node.
-import { bars } from "./charts.js";
+import { bars, sparkline } from "./charts.js";
 import { el } from "./dom.js";
 import { bytes, compact, percent } from "./format.js";
 import { table } from "./ui.js";
@@ -31,8 +31,29 @@ const KEY_EXCHANGES = {
 
 export const keyExchangeName = (key) => KEY_EXCHANGES[key] ?? key;
 
-export function metric(label, value, note) {
-  return el("div.metric", el("span.metric-label", label), el("span.metric-value", value), note && el("span.metric-note", note));
+// `notes` is one line under the number, or a list of them; `line` is its trend over the range.
+export function metric(label, value, notes, line) {
+  return el(
+    "div.metric",
+    line,
+    el("span.metric-label", label),
+    el("span.metric-value", value),
+    [notes].flat().filter(Boolean).map((note) => el("span.metric-note", note)),
+  );
+}
+
+// The points of a series without the first and the last while they cover only part of their time:
+// drawn as whole ones, they look like traffic breaking down.
+export function wholeBuckets(analytics, hours) {
+  const series = analytics?.series ?? [];
+  const now = Date.now() / 1000;
+  const whole = series.filter((point) => point.t >= now - hours * 3600 && point.t + analytics.bucket_secs <= now);
+  return whole.length > 1 ? whole : series;
+}
+
+// The course of one number over the range, to stand in its tile.
+export function trend(series, value, color) {
+  return series?.length > 2 ? sparkline(series.map(value), color, "") : null;
 }
 
 // "+12% against the previous 7 days", or nothing when there is nothing to compare with.
@@ -50,7 +71,7 @@ export function pqMetric(summary, previous) {
   if (previous?.total) {
     notes.push(t("{share} in the range before", { share: percent(previous.pq, previous.total) }));
   }
-  return metric(t("Post-quantum TLS"), percent(summary.pq, summary.total), notes.join(" · "));
+  return metric(t("Post-quantum TLS"), percent(summary.pq, summary.total), notes);
 }
 
 // Three lines per bucket: plaintext, TLS with a classic key exchange, and post-quantum TLS.
@@ -83,7 +104,7 @@ export function domainTable(rows, href) {
   if (!rows.length) return el("p.hint", t("Nothing recorded in this range."));
   return table(
     [
-      { title: t("Domain"), cell: (row) => el("a.mono", { href: href(row.domain) }, row.domain) },
+      { title: t("Domain"), cell: (row) => el("a.row-link", { href: href(row.domain) }, row.domain) },
       { title: t("Requests"), cell: (row) => compact(row.total) },
       { title: t("Stopped"), cell: (row) => `${compact(stopped(row))} (${percent(stopped(row), row.total)})` },
       { title: t("Bandwidth"), cell: (row) => bytes(row.bytes) },

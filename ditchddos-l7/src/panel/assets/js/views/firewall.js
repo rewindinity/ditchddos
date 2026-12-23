@@ -30,6 +30,7 @@ import {
 import { limitsSection } from "./xdplimits.js";
 import { captureSection, hostFirewallSection, servicesSection } from "./xdpfirewall.js";
 import { shieldSections } from "./xdpshield.js";
+import { later } from "../poll.js";
 import { t, tn } from "../i18n.js";
 import { nodeName } from "../nodes.js";
 
@@ -726,7 +727,7 @@ export async function render(root, params = []) {
   }
 
   async function load() {
-    clearTimeout(timer);
+    timer?.();
     try {
       [nodes, manual] = await Promise.all([api.bans(), api.manualBans(), loadXdp()]);
       if (stale) return;
@@ -736,7 +737,7 @@ export async function render(root, params = []) {
     } catch (err) {
       if (!stale) state.replaceChildren(notice("bad", t("Bans could not be loaded"), err.message));
     } finally {
-      if (!stale) timer = setTimeout(load, REFRESH_MS);
+      if (!stale) timer = later(load, REFRESH_MS);
     }
   }
 
@@ -832,7 +833,7 @@ export async function render(root, params = []) {
   await load();
   return () => {
     stale = true;
-    clearTimeout(timer);
+    timer?.();
     window.removeEventListener("tab-changed", drawTitle);
     hostFirewall.stop();
   };

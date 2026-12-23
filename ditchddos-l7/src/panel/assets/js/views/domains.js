@@ -272,15 +272,17 @@ export async function render(root, [action]) {
         },
         {
           title: t("Status"),
+          card: "bare",
           cell: (row) => row.domain.waf?.paused
             ? pill("warn", t("Paused"))
             : row.ua && isActive(row.ua)
               ? pill("bad", t("Under Attack"))
               : pill("good", t("Active")),
         },
-        { title: t("Serving Type"), cell: (row) => (row.domain.mode.type === "proxy" ? t("Reverse Proxy") : t("Static")) },
+        { title: t("Serving Type"), card: "bare", cell: (row) => (row.domain.mode.type === "proxy" ? t("Reverse Proxy") : t("Static")) },
         {
           title: "SSL",
+          card: "inline",
           cell: (row) => el(
             "div.domain-cell",
             sslState(row.tls),
@@ -288,12 +290,12 @@ export async function render(root, [action]) {
           ),
         },
         {
-          title: t("Rules"),
-          cell: (row) => el("a.button.button-small", { href: domainHref(row.name, "waf") }, icon("bx-shield-quarter"), t("Rules")),
-        },
-        {
-          title: t("Manage"),
-          cell: (row) => el("a.button.button-small", { href: domainHref(row.name) }, t("Manage")),
+          title: "",
+          cell: (row) => el(
+            "div.row-actions",
+            el("a.button.button-small", { href: domainHref(row.name, "waf") }, icon("bx-shield-quarter"), t("Rules")),
+            el("a.button.button-small", { href: domainHref(row.name) }, t("Manage")),
+          ),
         },
       ],
       shown,

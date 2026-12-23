@@ -1,15 +1,18 @@
 import { api } from "../../api.js";
-import { ACTION_COLORS, bars, drawLines, legend, seriesTable } from "../../charts.js";
+import { attackMap } from "../../attackmap.js";
+import { ACTION_COLORS, bars, drawLines, seriesTable } from "../../charts.js";
 import { el } from "../../dom.js";
 import { bytes, compact, percent, rangeName } from "../../format.js";
 import { ruleName } from "../../explain.js";
+import { stoppedFeed } from "../../livefeed.js";
+import { later } from "../../poll.js";
 import { CHALLENGE_TYPES, button, confirmDialog, failure, facts, notice, panel, pill, segmented, select, skeleton, toast } from "../../ui.js";
 import { sslState } from "../overview.js";
 import { applySwitch, isActive, stateLabel } from "../underattack.js";
 import { accessDialog } from "./accessrules.js";
 import { domainHref, domainsChanged, loadDomain, missing } from "./common.js";
 import { applyLevel, currentLevel, levelName, LEVEL_CHOICES } from "./level.js";
-import { LONG_RANGES, change, encryptionBars, encryptionLines, nodeTable, pqMetric, sourceHint } from "../../stats.js";
+import { LONG_RANGES, change, encryptionBars, encryptionLines, metric, nodeTable, pqMetric, sourceHint, trend, wholeBuckets } from "../../stats.js";
 import { t } from "../../i18n.js";
 
 const REFRESH_MS = 10_000;
@@ -20,10 +23,6 @@ const DURATIONS = [
   ["on:3600", t("For 1 hour")],
   ["on:21600", t("For 6 hours")],
 ];
-
-function metric(label, value, note) {
-  return el("div.metric", el("span.metric-label", label), el("span.metric-value", value), note && el("span.metric-note", note));
-}
 
 function bucketUnit(secs) {
   if (secs >= 86_400) return t("requests per day");
@@ -110,7 +109,7 @@ function attackBand(name, onChanged) {
 
 // The everyday jobs of one domain, saved at once.
 function quickActions(name, onChanged) {
-  const node = el("section.panel.quick-actions");
+  const node = el("section.quick-actions");
 
   async function change(edit, done) {
     const fresh = await loadDomain(name);
@@ -128,7 +127,7 @@ function quickActions(name, onChanged) {
     const level = currentLevel(waf);
     const choices = level === "custom" ? [...LEVEL_CHOICES, ["custom", t("Custom")]] : LEVEL_CHOICES;
     node.replaceChildren(
-      el("h2", t("Quick actions")),
+      el("h2.screen-reader", t("Quick actions")),
       el(
         "div.quick-level",
         el("div", el("strong", t("Security level")), el("span.hint", t("How strictly bots and busy clients are treated."))),
@@ -180,6 +179,8 @@ export async function render(root, { domain: name }) {
   let hours = 24;
   let timer = null;
   let stale = false;
+  const map = attackMap();
+  const feed = stoppedFeed(name);
   const loading = skeleton(4);
   root.append(loading);
 
@@ -242,9 +243,8 @@ export async function render(root, { domain: name }) {
       }, t("Time range"))),
     ),
     pausedNote,
-    panel(t("Status"), null, statusFacts),
-    band.node,
-    quick.node,
+    el("section.panel.domain-status", el("h2.screen-reader", t("Status")), statusFacts),
+    el("div.status-board", band.node, quick.node),
     statsNote,
     l7Metrics,
     panel(t("Requests and blocks per second"), t("The last 15 minutes."), chartLegend, chart, chartTable),
@@ -254,6 +254,8 @@ export async function render(root, { domain: name }) {
       panel(t("Top stopped clients"), null, topClients),
       panel(t("Top stopped paths"), null, topPaths),
     ),
+    panel(t("Where requests come from"), null, map.node),
+    feed.node,
     panel(t("Requests over the range"), null, historyHint, historyLegend, history, historyTable),
     panel(
       t("Encryption and post-quantum TLS"),
@@ -265,7 +267,7 @@ export async function render(root, { domain: name }) {
   );
 
   function drawHistory(data) {
-    const series = data?.series ?? [];
+    const series = wholeBuckets(data, hours);
     historyHint.replaceChildren(sourceHint(data?.source));
     if (series.length > 1) {
       const times = series.map((point) => point.t);
@@ -275,12 +277,10 @@ export async function render(root, { domain: name }) {
         { name: t("Challenged"), color: ACTION_COLORS.challenge, values: series.map((point) => point.challenged) },
         { name: t("Blocked"), color: ACTION_COLORS.fulldrop, values: series.map((point) => point.blocked) },
       ];
-      historyLegend.replaceChildren(legend(lines));
-      drawLines(history, { times, series: lines, unit, long: hours > 24 });
+      drawLines(history, { times, series: lines, unit, long: hours > 24, legend: historyLegend, group: "domain" });
       historyTable.replaceChildren(seriesTable(times, lines, t("requests")));
       const secured = encryptionLines(series);
-      encryptionLegend.replaceChildren(legend(secured));
-      drawLines(encryption, { times, series: secured, unit, long: hours > 24 });
+      drawLines(encryption, { times, series: secured, unit, long: hours > 24, legend: encryptionLegend, group: "domain" });
     } else {
       historyLegend.replaceChildren();
       historyTable.replaceChildren();
@@ -294,7 +294,7 @@ export async function render(root, { domain: name }) {
   }
 
   async function refresh() {
-    clearTimeout(timer);
+    timer?.();
     try {
       const [overview, analytics, ua, upstreams, tls, fresh] = await Promise.all([
         api.overview(hours, name),
@@ -326,12 +326,13 @@ export async function render(root, { domain: name }) {
 
       const summary = overview.summary;
       const previous = analytics?.analytics?.previous;
+      const points = wholeBuckets(analytics?.analytics, hours);
       l7Metrics.replaceChildren(
-        metric(t("Requests"), summary ? compact(summary.total) : "–", [rangeName(hours), summary && previous ? change(summary.total, previous.total) : null].filter(Boolean).join(" · ")),
-        metric(t("Allowed"), summary ? compact(summary.pass) : "–"),
-        metric(t("Challenged"), summary ? compact(summary.challenge) : "–"),
-        metric(t("Blocked"), summary ? compact(summary.drop + summary.fulldrop) : "–", summary && previous ? change(summary.drop + summary.fulldrop, previous.drop + previous.fulldrop) : null),
-        metric(t("Bandwidth"), summary ? bytes(summary.bytes) : "–"),
+        metric(t("Requests"), summary ? compact(summary.total) : "–", [rangeName(hours), summary && previous && change(summary.total, previous.total)], trend(points, (point) => point.allowed + point.blocked + point.challenged, ACTION_COLORS.pass)),
+        metric(t("Allowed"), summary ? compact(summary.pass) : "–", null, trend(points, (point) => point.allowed, ACTION_COLORS.pass)),
+        metric(t("Challenged"), summary ? compact(summary.challenge) : "–", null, trend(points, (point) => point.challenged, ACTION_COLORS.challenge)),
+        metric(t("Blocked"), summary ? compact(summary.drop + summary.fulldrop) : "–", summary && previous ? change(summary.drop + summary.fulldrop, previous.drop + previous.fulldrop) : null, trend(points, (point) => point.blocked, ACTION_COLORS.fulldrop)),
+        metric(t("Bandwidth"), summary ? bytes(summary.bytes) : "–", null, trend(points, (point) => point.bytes, ACTION_COLORS.pass)),
         pqMetric(summary, previous),
       );
       drawHistory(analytics?.analytics);
@@ -342,8 +343,7 @@ export async function render(root, { domain: name }) {
           { name: t("Blocked or challenged"), color: ACTION_COLORS.fulldrop, values: overview.series.map((point) => point.blocked) },
         ];
         const times = overview.series.map((point) => point.t);
-        chartLegend.replaceChildren(legend(series));
-        drawLines(chart, { times, series, unit: t("requests per second") });
+        drawLines(chart, { times, series, unit: t("requests per second"), legend: chartLegend, live: true });
         chartTable.replaceChildren(seriesTable(times, series, t("req/s")));
       } else {
         chart.replaceChildren(el("p.hint", t("No traffic recorded yet.")));
@@ -351,6 +351,8 @@ export async function render(root, { domain: name }) {
 
       const top = analytics?.analytics?.top;
       const full = analytics?.telemetry?.mode === "full";
+      map.update(top?.countries ?? [], analytics?.analytics?.unlocated);
+      feed.refresh(full);
       const fallback = el("p.hint", full ? t("Nothing recorded in this range.") : t("Needs request logs: set statistics to Full under Settings."));
       const stopped = (entries) => (entries ?? []).filter((entry) => entry.stopped > 0);
       topClients.replaceChildren(top && full ? bars(stopped(top.clients), { mono: true }) : fallback.cloneNode(true));
@@ -359,12 +361,12 @@ export async function render(root, { domain: name }) {
     } catch (err) {
       if (!stale) statsNote.replaceChildren(notice("bad", t("This page could not refresh"), err.message));
     } finally {
-      if (!stale) timer = setTimeout(refresh, REFRESH_MS);
+      if (!stale) timer = later(refresh, REFRESH_MS);
     }
   }
   refresh();
   return () => {
     stale = true;
-    clearTimeout(timer);
+    timer?.();
   };
 }

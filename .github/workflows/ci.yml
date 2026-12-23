@@ -1,21 +1,20 @@
+# Checks the L3 build and its datapath tests, L7 clippy and tests (with PostgreSQL), known
+# vulnerabilities, the code map and the OpenAPI spec.
+#
+# Runs on every pull request, and by hand on any branch (Actions > CI > Run workflow). Releases do
+# not run it again (release.yml only builds), so merge and tag only what is green here.
 name: CI
 
 on:
   pull_request:
-  workflow_call:
-    inputs:
-      ref:
-        description: "Commit, branch or tag to check out"
-        type: string
-        required: true
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ inputs.ref || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   # The toolchain the code is tested with locally; a new stable can bring lints that fail the gate.
@@ -34,7 +33,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Install build dependencies
@@ -86,7 +84,6 @@ jobs:
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
@@ -97,8 +94,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ditchddos-l7
-          # A tag's cache is never shared, so only runs on a branch save one.
-          save-if: ${{ inputs.ref == '' }}
 
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
@@ -117,15 +112,26 @@ jobs:
         if: always()
         run: df -h / && du -sh target 2>/dev/null || true
 
+  audit:
+    name: Known vulnerabilities (cargo audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        with:
+          tool: cargo-audit
+      # Fails on vulnerabilities; unmaintained and yanked crates are only reported.
+      - run: cargo audit
+        working-directory: ditchddos-l7
+
   codemap:
     name: Code map, route summary and OpenAPI are current
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: tools/codemap/go.mod
           cache-dependency-path: tools/codemap/go.sum
@@ -136,7 +142,7 @@ jobs:
           git diff --exit-code -- .agent/schema_summary.md ||
             { echo "::error::.agent/schema_summary.md is stale: run make map"; exit 1; }
           make openapi-check
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: lts/*
       - name: OpenAPI spec is valid

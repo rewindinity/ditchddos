@@ -102,13 +102,29 @@ the code (through `.agent/schema_summary.md`) and those pages into
 ## Continuous integration and releases
 
 - **Pull requests** (`.github/workflows/ci.yml`): L3 build and datapath tests, L7 clippy and tests
-  with PostgreSQL, and a check that `.codemap/`, `.agent/schema_summary.md` and `openapi.yaml` are
-  current and the spec is valid.
+  with PostgreSQL, `cargo audit`, and a check that `.codemap/`, `.agent/schema_summary.md` and
+  `openapi.yaml` are current and the spec is valid. It also runs by hand on any branch (**Actions > CI > Run workflow**).
 - **Before tagging, locally**: KVM kernels, the installer test, shellcheck and `make audit`
   ([installing.md](../ditchddos-l7/docs/installing.md#release-builds)).
 - **Releases** (`.github/workflows/release.yml`): set `version` in `ditchddos-l7/Cargo.toml`,
-  merge, push the tag `vX.Y.Z`. The workflow runs the CI checks, builds on Ubuntu 22.04 and
-  publishes `ditchddos-linux-x86_64.tar.gz` (both layers, `sudo make install`),
+  merge, push the tag `vX.Y.Z`. The workflow only builds, it does not repeat the checks: tag a
+  commit whose CI is green. It builds on Ubuntu 22.04 and publishes `ditchddos-linux-x86_64.tar.gz` (both layers, `sudo make install`),
   `ditchddos-l7-linux-x86_64`, `install.sh`, `update.sh`, `SHA256SUMS` and build provenance
   attestations. Release notes are generated from the merged pull requests (there is no changelog);
   operator actions go into [upgrade-notes.md](../ditchddos-l7/docs/upgrade-notes.md).
+
+  To choose what is built, use **Actions > Release > Run workflow** and enter the tag (a new one is
+  created at the end). Each platform (only Linux amd64 for now) has a field:
+
+  | Value | Effect |
+  |---|---|
+  | empty | build it on a runner hosted by GitHub |
+  | `0` | leave it out |
+  | `1` | build it on our self-hosted runner |
+  | a run ID | reuse the files that platform got in that earlier Release run |
+
+  The run ID is the number at the end of the run's address. If one platform fails, start a new run
+  with the failed run's ID in the fields of the platforms that worked. Reused files keep the version
+  they were built with. A self-hosted runner must not have a newer glibc than 2.35,
+  or the binaries stop running on Debian 12 and Ubuntu 22.04. The logic is in `.github/scripts/plan-release.mjs`, the list of platforms in
+  `release.yml`.

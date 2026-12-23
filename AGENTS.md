@@ -96,7 +96,7 @@ Layer-specific notes: [ditchddos-l3/AGENTS.md](ditchddos-l3/AGENTS.md),
 | Deploy | `ditchddos-l7/systemd/`, `ditchddos-l3/systemd/`, `ditchddos-l7/tests/deploy/` (KVM systemd + load tests) | examples `ditchddos-l7/examples/configs/`; `install.sh`, `.github/workflows/release.yml` |
 | Process supervision | `supervise.rs` (`spawn_critical`, panic hook, systemd READY/watchdog) | |
 | Emergency bypass | `emergency.rs` (`bypassed()`, marker `<base>/emergency-off`), console switch `scripts/ditchddos-emergency` | checked in `WafEngine` entry points, `apiguard::inspect_body`, `server/limits.rs`; L7 starts without XDP maps and notes `state/xdp-unavailable` |
-| Installer | `install.sh` (repo root: install/update/repair/uninstall/status, SHA256 check) | CI `.github/workflows/ci.yml` (every pull request, and from release), release `release.yml` (calls ci.yml, publishes `SHA256SUMS`) |
+| Installer | `install.sh` (repo root: install/update/repair/uninstall/status, SHA256 check) | CI `.github/workflows/ci.yml` (every pull request, or by hand), release `release.yml` (only builds, publishes `SHA256SUMS`) |
 
 ## Golden-path templates
 
@@ -140,11 +140,11 @@ Layer-specific notes: [ditchddos-l3/AGENTS.md](ditchddos-l3/AGENTS.md),
 ## Releases and upgrades between versions
 
 Releases are SemVer tags `vMAJOR.MINOR.PATCH`; pushing one runs `.github/workflows/release.yml`
-(the `ci.yml` checks, then the x86_64 package on Ubuntu 22.04: `ditchddos-linux-x86_64.tar.gz`,
+(no checks, only the x86_64 package on Ubuntu 22.04: `ditchddos-linux-x86_64.tar.gz`,
 `ditchddos-l7-linux-x86_64`, `install.sh`, `update.sh`, `SHA256SUMS` and build provenance
 attestations). CI runs on every pull request and holds only the basic checks: L3 build +
-`datapath_test`, L7 clippy + tests (with PostgreSQL), the code map; KVM kernels, install-test,
-shellcheck and the audit run locally before tagging. Set `version`
+`datapath_test`, L7 clippy + tests (with PostgreSQL), `cargo audit`, the code map; KVM kernels, install-test,
+shellcheck and `make audit` run locally before tagging. Set `version`
 in `ditchddos-l7/Cargo.toml` to the tag first: the release job refuses a mismatch. `install.sh` (repo root) installs or updates a server from a
 release: it checks `config.json` with the new binary (`check-config`), reloads `ditchddos-xdp@*`,
 restarts `ditchddos`, and restores the old binaries if the check or the start fails.
