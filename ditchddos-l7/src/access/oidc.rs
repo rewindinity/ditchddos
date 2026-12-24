@@ -302,9 +302,23 @@ pub(super) fn session(
     )
 }
 
+/// When the session that lets this request in ends.
+pub(super) fn session_expiry(
+    req: &Request<ReqBody>,
+    ctx: &RequestContext,
+    domain: &DomainConfig,
+) -> Option<u64> {
+    let seal = Seal::new(ctx, domain, "session")?;
+    live_session(req, &domain.access.oidc, &seal).map(|session| session.expires)
+}
+
 fn session_user(req: &Request<ReqBody>, config: &OidcConfig, seal: &Seal) -> Option<String> {
+    live_session(req, config, seal).map(|session| session.name().to_owned())
+}
+
+fn live_session(req: &Request<ReqBody>, config: &OidcConfig, seal: &Seal) -> Option<Session> {
     let session: Session = seal.read(&cookie(req, SESSION_COOKIE)?)?;
-    (session.expires > unix_now() && session.is_allowed(config)).then(|| session.name().to_owned())
+    (session.expires > unix_now() && session.is_allowed(config)).then_some(session)
 }
 
 /// A trusted proxy that ends TLS says so in `X-Forwarded-Proto`.

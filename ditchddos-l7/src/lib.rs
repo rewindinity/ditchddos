@@ -141,6 +141,7 @@ impl RuntimeContext {
 
         let layout = DirectoryLayout::with_config_path(args.base_dir(), args.config_path());
         layout.ensure_directories()?;
+        static_host::guard::protect(&layout);
 
         let config_engine = ConfigEngine::load_or_init(layout.config_file()).await?;
         let post_quantum = config_engine.load().listeners.post_quantum;

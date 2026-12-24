@@ -385,3 +385,72 @@ async fn names_stay_apart_and_networks_do_not_reveal_a_password() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     server.shutdown().await;
 }
+
+/// A static domain serves whatever its directory holds, so the choice of it is a way to read the
+/// node's files, `config.json` with its password hashes first.
+#[tokio::test]
+async fn a_files_directory_never_opens_the_nodes_own_files() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (server, admin_password) = start(&tmp).await;
+    let addr = server.local_addr();
+    let (mut admin, _) = signed_in(addr, "admin", &admin_password).await;
+    let (status, body) = admin
+        .send(
+            Method::POST,
+            "/api/account/users",
+            &json!({
+                "username": "dave", "password": "dave-pass-12345",
+                "permissions": { "domains": "write" }, "domains": ["a.example"],
+                "admin_password": admin_password,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (mut dave, _) = signed_in(addr, "dave", "dave-pass-12345").await;
+
+    let site = tmp.path().join("www");
+    fs::create_dir(&site).expect("mkdir");
+    let restore = "/api/domains/a.example/restore/apply";
+    let serving = |root: &std::path::Path| {
+        json!({ "ditchddos_domain": 1, "domain": {
+            "domain": "a.example", "mode": { "type": "static", "root_dir": root },
+            "tls": { "mode": "none" },
+        }})
+    };
+    for root in [
+        tmp.path().to_path_buf(),
+        tmp.path().join("state"),
+        "/".into(),
+    ] {
+        let (status, body) = admin.send(Method::POST, restore, &serving(&root)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = dave.send(Method::POST, restore, &serving(&root)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let (status, body) = dave.send(Method::POST, restore, &serving(&site)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = admin.send(Method::POST, restore, &serving(&site)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The user still edits everything else about the domain an administrator set up.
+    let (_, current) = dave
+        .send(Method::GET, "/api/domains/a.example", &Value::Null)
+        .await;
+    let current: Value = serde_json::from_str(&current).expect("json");
+    let update = async |client: &mut Client, change: &dyn Fn(&mut Value)| {
+        let mut domain = current["domain"].clone();
+        change(&mut domain);
+        let body = json!({ "domain": domain, "revision": current["revision"] });
+        client
+            .send(Method::PUT, "/api/domains/a.example", &body)
+            .await
+    };
+    let (status, body) = update(&mut dave, &|domain| {
+        domain["mode"]["root_dir"] = json!(tmp.path());
+    })
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = update(&mut dave, &|domain| domain["waf"]["paused"] = json!(true)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    server.shutdown().await;
+}

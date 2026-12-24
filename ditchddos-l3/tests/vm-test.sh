@@ -38,7 +38,7 @@ install_with_libraries() {
 }
 
 for tool in bash ip mount ping curl sleep cat grep rm seq insmod mkdir sed env sysctl tc ls cp head tail stat chmod \
-	setpriv ln sh awk sort basename date id mv timeout tr readlink; do
+	setpriv ln sh awk sort basename date id mv timeout tr readlink cut; do
 	# From the system directories: a wrapper earlier in PATH is a script that the guest cannot run.
 	install_with_libraries "$(PATH=/usr/bin:/usr/sbin:/bin:/sbin type -P "$tool")" "$root/usr/bin/$tool"
 done

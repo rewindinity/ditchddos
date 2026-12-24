@@ -403,17 +403,23 @@ impl Writer {
                 path,
                 max_bytes,
                 keep,
-            } => Self::File(Some(FileSink {
-                path: if path.is_absolute() {
-                    path.clone()
-                } else {
-                    layout.base_dir().join(path)
-                },
-                max_bytes: *max_bytes,
-                keep: *keep,
-                file: None,
-                size: 0,
-            })),
+            } => {
+                let path = layout.base_dir().join(path);
+                // It would append to that file and, when it is large enough, rotate it away.
+                if crate::static_host::guard::holds_what_is_loaded(&path) {
+                    return Err(format!(
+                        "`{}` is among the files DitchDDoS itself loads",
+                        path.display()
+                    ));
+                }
+                Self::File(Some(FileSink {
+                    path,
+                    max_bytes: *max_bytes,
+                    keep: *keep,
+                    file: None,
+                    size: 0,
+                }))
+            }
             ExportTarget::Syslog {
                 address,
                 transport,

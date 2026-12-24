@@ -6,6 +6,17 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.6: a static site never serves DitchDDoS' own files: those directly in the base directory
+  (`/etc/ditchddos` by default) and everything in its `certs`, `state`, `ipsets`, `agents` and
+  `templates`. A directory of yours beside them, such as `/etc/ditchddos/www`, is served as before.
+  Users and tokens limited to some domains can no longer choose or change a site's files directory;
+  someone with access to every domain has to. If you gave such access to people you do not fully
+  trust, look at the files directories of their domains, and if one held the base directory, change
+  the passwords and keys in `config.json`.
+- To v0.0.6: an event export file may not lie over `config.json` or in the certificate, set, agent or
+  template directories; such a sink is skipped with an error in the log.
+- To v0.0.6: reinstall `ditchddos-off` and `ditchddos-on` with the installer (`update` does it): the
+  earlier ones trusted files that the service account could replace.
 - To v0.0.6: **adaptive protection** limits requests by what they cost the backend and by how a client
   behaves ([waf.md](waf.md#adaptive-protection)). An updated server only observes: nothing is stopped,
   and each domain shows how many requests would have been. After a few days without surprises, set it

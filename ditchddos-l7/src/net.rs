@@ -274,29 +274,38 @@ pub async fn connect_tcp_cached(host: &str, port: u16) -> io::Result<TcpStream> 
         return TcpStream::connect(canonical(SocketAddr::new(ip, port))).await;
     }
 
-    let key = (host.to_owned(), port);
-    let cache = resolved();
-    let known = cache
-        .get(&key)
-        .filter(|entry| entry.0.elapsed() < RESOLVE_TTL)
-        .map(|entry| entry.1.clone());
-    let addresses = match known {
-        Some(addresses) => addresses,
-        None => {
-            let found: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
-            let ordered = order(found, prefers_ipv6());
-            if cache.len() >= RESOLVE_CACHE_MAX {
-                cache.clear();
-            }
-            cache.insert(key.clone(), (Instant::now(), ordered.clone()));
-            ordered
-        }
-    };
+    let addresses = resolve_cached(host, port).await?;
     let connected = race(addresses).await;
     if connected.is_err() {
-        cache.remove(&key);
+        resolved().remove(&(host.to_owned(), port));
     }
     connected
+}
+
+/// The addresses of `host` in the order to try them, from an answer at most [`RESOLVE_TTL`] old.
+pub(crate) async fn resolve_cached(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![canonical(SocketAddr::new(ip, port))]);
+    }
+    let key = (host.to_owned(), port);
+    let cache = resolved();
+    if let Some(entry) = cache
+        .get(&key)
+        .filter(|entry| entry.0.elapsed() < RESOLVE_TTL)
+    {
+        return Ok(entry.1.clone());
+    }
+    let found: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let ordered = order(found, prefers_ipv6());
+    if cache.len() >= RESOLVE_CACHE_MAX {
+        cache.clear();
+    }
+    cache.insert(key, (Instant::now(), ordered.clone()));
+    Ok(ordered)
 }
 
 /// Alternates the families, beginning with IPv6 when it is preferred and otherwise with the
@@ -382,12 +391,45 @@ pub fn listen_group(
         let listener = listen_tcp(addr, prefer_ipv6)?;
         return Ok(vec![tokio::net::TcpListener::from_std(listener)?]);
     }
+    shared_group(addr, Type::STREAM, Protocol::TCP, prefer_ipv6, count)?
+        .into_iter()
+        .map(|socket| tokio::net::TcpListener::from_std(listening(socket)?))
+        .collect()
+}
+
+/// [`listen_group`] for datagrams: each client's reach one socket, in the order they came.
+pub(crate) fn bind_udp_group(
+    addr: SocketAddr,
+    prefer_ipv6: bool,
+    count: usize,
+) -> io::Result<Vec<tokio::net::UdpSocket>> {
+    let sockets = if count <= 1 {
+        vec![open(addr, Type::DGRAM, Protocol::UDP, prefer_ipv6, false)?]
+    } else {
+        shared_group(addr, Type::DGRAM, Protocol::UDP, prefer_ipv6, count)?
+    };
+    sockets
+        .into_iter()
+        .map(|socket| {
+            socket.set_nonblocking(true)?;
+            tokio::net::UdpSocket::from_std(socket.into())
+        })
+        .collect()
+}
+
+fn shared_group(
+    addr: SocketAddr,
+    kind: Type,
+    protocol: Protocol,
+    prefer_ipv6: bool,
+    count: usize,
+) -> io::Result<Vec<Socket>> {
     // `SO_REUSEPORT` would join a port another instance of this user holds instead of failing.
     // Port `0` needs no check: the kernel never picks a port that is in use for it.
     if addr.port() != 0 {
-        drop(open(addr, Type::STREAM, Protocol::TCP, prefer_ipv6, false)?);
+        drop(open(addr, kind, protocol, prefer_ipv6, false)?);
     }
-    let first = open(addr, Type::STREAM, Protocol::TCP, prefer_ipv6, true)?;
+    let first = open(addr, kind, protocol, prefer_ipv6, true)?;
     let bound = first
         .local_addr()?
         .as_socket()
@@ -398,10 +440,9 @@ pub fn listen_group(
         None
     };
     let mut group = Vec::with_capacity(count);
-    group.push(tokio::net::TcpListener::from_std(listening(first)?)?);
+    group.push(first);
     for _ in 1..count {
-        let socket = bind(bound, Type::STREAM, Protocol::TCP, only_v6, true)?;
-        group.push(tokio::net::TcpListener::from_std(listening(socket)?)?);
+        group.push(bind(bound, kind, protocol, only_v6, true)?);
     }
     Ok(group)
 }
@@ -642,6 +683,37 @@ mod tests {
         drop(listener);
         assert!(connect_tcp_cached("localhost", port).await.is_err());
         assert!(!resolved().contains_key(&key), "a failure resolves afresh");
+    }
+
+    #[tokio::test]
+    async fn a_datagram_group_keeps_each_client_on_one_socket() {
+        use std::io::Read as _;
+        let group = bind_udp_group(addr("127.0.0.1:0"), false, 4).expect("group");
+        let bound = group[0].local_addr().expect("address");
+        assert!(bind_udp_group(bound, false, 4).is_err(), "a taken port");
+
+        let mut holders = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("client");
+            for _ in 0..3 {
+                client.send_to(b"x", bound).await.expect("send");
+            }
+            let mut buf = [0; 8];
+            let got: Vec<usize> = group
+                .iter()
+                .map(|socket| {
+                    // Straight from the socket: `try_recv` would wait for the reactor's word.
+                    let socket = socket2::SockRef::from(socket);
+                    std::iter::from_fn(|| (&*socket).read(&mut buf).ok()).count()
+                })
+                .collect();
+            assert_eq!(got.iter().filter(|&&count| count > 0).count(), 1, "{got:?}");
+            assert_eq!(got.iter().sum::<usize>(), 3);
+            holders.insert(got.iter().position(|&count| count > 0));
+        }
+        assert!(holders.len() > 1, "clients spread over the sockets");
     }
 
     #[tokio::test]

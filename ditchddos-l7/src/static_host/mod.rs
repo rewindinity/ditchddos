@@ -1,3 +1,4 @@
+pub(crate) mod guard;
 pub mod mime;
 
 use crate::config::DomainConfig;
@@ -483,7 +484,14 @@ fn open_beneath(root: &Path, sanitized: &SanitizedPath) -> Result<Option<Opened>
         _ => false,
     };
 
-    let root_dir = root_descriptor(root).map_err(map_io_error)?;
+    let root = root_descriptor(root).map_err(map_io_error)?;
+    let open = |dir: RawFd, path: &std::ffi::CStr| {
+        let file = open(dir, path)?;
+        if root.guarded && guard::is_protected(&guard::path_of(&file)?) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(file)
+    };
 
     let index = c"index.html";
     let rel = sanitized.rel_path.as_os_str();
@@ -495,7 +503,7 @@ fn open_beneath(root: &Path, sanitized: &SanitizedPath) -> Result<Option<Opened>
         std::borrow::Cow::Owned(path)
     };
 
-    let file = match open(root_dir.as_raw_fd(), &path) {
+    let file = match open(root.dir.as_raw_fd(), &path) {
         Ok(file) => file,
         Err(err) if outside_fast_path(&err) => return Ok(None),
         Err(err) => return Err(map_io_error(err)),
@@ -524,20 +532,28 @@ fn open_beneath(root: &Path, sanitized: &SanitizedPath) -> Result<Option<Opened>
     Ok(Some((file, meta, true)))
 }
 
+#[cfg(target_os = "linux")]
+struct OpenRoot {
+    dir: std::fs::File,
+    /// Every file opened beneath it is checked with [`guard`].
+    guarded: bool,
+}
+
 /// One `O_PATH` descriptor per document root, reopened after [`RECHECK_EVERY`] so that a root
 /// behind a swapped symlink follows the swap.
 #[cfg(target_os = "linux")]
-fn root_descriptor(root: &Path) -> io::Result<Arc<std::fs::File>> {
+fn root_descriptor(root: &Path) -> io::Result<Arc<OpenRoot>> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    static ROOTS: RootCache<std::fs::File> = RootCache::new();
+    static ROOTS: RootCache<OpenRoot> = RootCache::new();
     ROOTS.get_or_load(root, || {
-        Ok(Arc::new(
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-                .open(root)?,
-        ))
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(root)?;
+        // Without `/proc` nothing can be told about the files either, so none is served fast.
+        let guarded = guard::path_of(&dir).map_or(true, |path| guard::reaches_protected(&path));
+        Ok(Arc::new(OpenRoot { dir, guarded }))
     })
 }
 
@@ -580,6 +596,9 @@ fn open_without_links(
     let rel = canonical
         .strip_prefix(canonical_root)
         .map_err(|_| StaticHostError::TraversalAttempt)?;
+    if guard::is_protected(canonical) {
+        return Err(StaticHostError::Forbidden);
+    }
     let names = rel
         .components()
         .map(|part| match part {
@@ -1176,6 +1195,40 @@ mod tests {
         assert!(
             matches!(&through_link.content, Content::Whole(file) if file.bytes[..] == b"inside"[..])
         );
+    }
+
+    #[test]
+    fn own_files_are_never_served_from_a_root_that_holds_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("node");
+        let layout = crate::layout::DirectoryLayout::new(&base);
+        layout.ensure_directories().expect("directories");
+        std::fs::create_dir(base.join("www")).expect("mkdir");
+        std::fs::write(base.join("config.json"), b"secret").expect("write");
+        std::fs::write(base.join("state/index.html"), b"secret").expect("write");
+        std::fs::write(base.join("www/page.html"), b"page").expect("write");
+        std::os::unix::fs::symlink(base.join("config.json"), base.join("www/link.json"))
+            .expect("link");
+        guard::protect(&layout);
+
+        for (root, path) in [
+            (base.clone(), "/config.json"),
+            (base.clone(), "/state/"),
+            (base.clone(), "/state/index.html"),
+            // Through the slow path, as an absolute link inside the root.
+            (base.clone(), "/www/link.json"),
+            (dir.path().to_path_buf(), "/node/config.json"),
+            (base.join("state"), "/"),
+        ] {
+            let found = find(&root, path, &[]);
+            assert!(
+                matches!(found, Err(StaticHostError::Forbidden)),
+                "{} {path}",
+                root.display()
+            );
+        }
+        find(&base, "/www/page.html", &[]).expect("an operator's own directory");
+        find(&base.join("www"), "/page.html", &[]).expect("as a root of its own");
     }
 
     #[cfg(unix)]

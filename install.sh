@@ -179,8 +179,13 @@ fetch() {
 	local extra=(--proto '=https')
 	# A mirror may be plain HTTP or a local directory.
 	[ -n "${DITCHDDOS_DOWNLOAD_BASE:-}" ] && extra=()
-	[ -n "${GITHUB_TOKEN:-}" ] && extra+=(-H "Authorization: Bearer $GITHUB_TOKEN")
-	curl -fsSL --retry 3 --connect-timeout 15 "${extra[@]}" "$@"
+	if [ -n "${GITHUB_TOKEN:-}" ]; then
+		# Not as an argument, which every account on the host can read in the process list.
+		curl -fsSL --retry 3 --connect-timeout 15 "${extra[@]}" \
+			-H @<(printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN") "$@"
+	else
+		curl -fsSL --retry 3 --connect-timeout 15 "${extra[@]}" "$@"
+	fi
 }
 
 first_tag() {
@@ -469,9 +474,11 @@ restore_previous() {
 	if [ -n "$config_backup" ] && [ -f "$config_backup" ]; then
 		local saved="$work/saved-config"
 		mkdir -p "$saved"
+		# Moved rather than copied: the account that owns $CONFDIR could have left a link there,
+		# which a copy would write through as root.
 		tar -xzf "$config_backup" -C "$saved" "${CONFDIR#/}/config.json" 2>/dev/null &&
 			! cmp -s "$saved/${CONFDIR#/}/config.json" "$CONFDIR/config.json" &&
-			cp -p "$saved/${CONFDIR#/}/config.json" "$CONFDIR/config.json" &&
+			mv -fT "$saved/${CONFDIR#/}/config.json" "$CONFDIR/config.json" &&
 			warn "config.json was changed by the new release and is back as it was"
 	fi
 	systemctl daemon-reload

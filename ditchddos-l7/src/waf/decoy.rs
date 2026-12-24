@@ -88,6 +88,17 @@ pub fn choose(
 /// What a probe for this path hopes to find. Only names no site serves on purpose.
 #[must_use]
 pub fn bait_for(path: &str) -> Option<Bait> {
+    // Nearly every request ends here, without the copy below.
+    let bytes = path.as_bytes();
+    let may_be_bait = bytes
+        .split(|&byte| byte == b'/')
+        .any(|segment| matches!(segment.first(), Some(b'.' | b'w' | b'W' | b'i' | b'I')))
+        || bytes
+            .windows(4)
+            .any(|part| part.eq_ignore_ascii_case(b".sql"));
+    if !may_be_bait {
+        return None;
+    }
     let lower = path.to_ascii_lowercase();
     let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
     let named = |segment: &str, name: &str| {

@@ -157,6 +157,9 @@ Removes the domain from every node. Reply: `{}`.
 ### `mode`
 
 `{ "type": "static", "root_dir": "/srv/www/shop" }` serves files from an absolute directory.
+Setting or changing `root_dir` takes access to every domain: a user or token limited to some domains
+gets `403`. A directory that is, holds or lies in DitchDDoS' own files, `/proc`, `/sys` or `/dev` is
+refused with `422`. A directory set before stays as it is.
 `{ "type": "proxy", … }` forwards to backends:
 
 | Field | Default | Meaning |

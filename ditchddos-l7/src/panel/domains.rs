@@ -100,11 +100,35 @@ fn check_certificate_files(
     ))
 }
 
+/// A files directory already stored as it is may stay, whoever saves the domain.
+fn check_files_directory(
+    mode: &crate::config::DomainMode,
+    current: Option<&crate::config::DomainMode>,
+    may_choose: bool,
+) -> Result<(), Refusal> {
+    let crate::config::DomainMode::Static { root_dir } = mode else {
+        return Ok(());
+    };
+    if matches!(current, Some(crate::config::DomainMode::Static { root_dir: stored }) if stored == root_dir)
+    {
+        return Ok(());
+    }
+    if !may_choose {
+        return Err(Refusal::new(
+            StatusCode::FORBIDDEN,
+            "choosing the directory a site serves files from needs access to every domain",
+        ));
+    }
+    crate::static_host::guard::check_new_root(root_dir).map_err(Refusal::unprocessable)
+}
+
 /// What a caller may change on a domain beyond the domain area itself.
 #[derive(Clone, Copy)]
 pub(super) struct DomainRights {
     certificate: bool,
     trust_monitors: bool,
+    /// Someone limited to some domains must not read the node's other files through one of them.
+    choose_files: bool,
 }
 
 impl DomainRights {
@@ -112,6 +136,7 @@ impl DomainRights {
         Self {
             certificate: may_set_certificate(grant),
             trust_monitors: may_trust_monitors(grant),
+            choose_files: grant.is_none_or(|grant| !grant.is_limited()),
         }
     }
 
@@ -135,6 +160,11 @@ pub(super) fn place_domain(
     }
     check_certificate_files(&domain.tls, current_tls.as_ref(), &domain.domain)?;
     check_domain(&domain, config, index)?;
+    check_files_directory(
+        &domain.mode,
+        index.map(|index| &config.domains[index].mode),
+        rights.choose_files,
+    )?;
     let trusted_before = crate::xdp::monitors_pass_by_address(config);
     match index {
         Some(index) => config.domains[index] = domain,

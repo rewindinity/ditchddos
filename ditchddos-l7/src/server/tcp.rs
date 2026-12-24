@@ -407,8 +407,8 @@ async fn serve_https_connection(
         .map(str::to_owned)
         .or_else(|| parsed_hello.as_ref().and_then(|h| h.sni.clone()));
 
-    let (selected_cfg, domain) = match policy_matrix
-        .select_tcp_server_config(sni.as_deref(), parsed_hello.as_ref())
+    let (selected_cfg, domain, authorities) = match policy_matrix
+        .select_with_authorities(sni.as_deref(), parsed_hello.as_ref())
     {
         Ok(selected) => selected,
         Err(rejection) => {
@@ -460,9 +460,9 @@ async fn serve_https_connection(
     let client_certificate = tls_session
         .peer_certificates()
         .and_then(|chain| chain.first())
-        .zip(crate::tls::client_authorities(&config, &domain))
+        .zip(authorities)
         .and_then(|(leaf, ca_pem)| {
-            crate::access::ClientIdentity::read(leaf, domain.clone(), ca_pem.into())
+            crate::access::ClientIdentity::read(leaf, domain.clone(), ca_pem)
         });
     let conn_meta = Arc::new(
         ConnectionMetadata::tls(peer_addr, local_addr, tls_version, sni, alpn.clone(), ja4)

@@ -33,7 +33,7 @@ static ROOMS: LazyLock<DashMap<String, Arc<Room>>> = LazyLock::new(DashMap::new)
 #[derive(Default)]
 struct Room {
     /// Admitted visitors and when each was last seen, in milliseconds.
-    active: DashMap<u64, u64>,
+    active: DashMap<u64, u64, foldhash::fast::RandomState>,
     /// Tickets that have been let in, until their cookie expires (in seconds). A ticket admits
     /// once: replayed, or handed to others, it would take a new place every time.
     consumed: DashMap<u64, u64>,
@@ -135,7 +135,10 @@ impl Room {
     }
 
     fn admit(&self, id: u64, now_ms: u64) {
-        if self.active.len() < MAX_TRACKED && self.active.insert(id, now_ms).is_none() {
+        // Not `active.len()`, which locks every shard in turn, for each request of a visitor.
+        if self.counted.load(Ordering::Acquire) < MAX_TRACKED
+            && self.active.insert(id, now_ms).is_none()
+        {
             self.counted.fetch_add(1, Ordering::AcqRel);
         }
         self.last_admit_ms.store(now_ms, Ordering::Release);

@@ -217,6 +217,9 @@ the source sent are the source's to manage; the receiver's panel refuses edits t
 scopes it takes), and accepts any change to its own domains, which the source never changes or
 removes. The Clusters page of the receiver lists them.
 
+`cluster.accept` holds for files as well: the source neither writes nor deletes certificates, sets or
+templates of a scope the receiver does not take.
+
 ## Edges that sync each other
 
 Two `--all` edges, such as a primary and a standby that both send clean traffic to the same homelab

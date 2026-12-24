@@ -289,3 +289,107 @@ async fn a_udp_stream_keeps_clients_apart_and_marks_every_datagram() {
         eventually("the header", async || ask(&first, say).await == expected).await;
     }
 }
+
+/// Forged sources never send again after an answer, so they must not keep a full stream closed,
+/// nor cost a real conversation its place.
+#[tokio::test]
+async fn a_flood_of_silent_udp_sources_does_not_close_the_stream() {
+    let (addr, backend) = (free_address().await, udp_backend().await);
+    let _edge = Edge::start(vec![json!({
+        "name": "flooded", "protocol": "udp", "bind": addr, "backends": [backend],
+        "max_connections": 20, "per_client": 0, "new_per_minute": 0,
+    })])
+    .await;
+    let ask = async |socket: &UdpSocket, say: &[u8]| {
+        let _ = socket.send_to(say, addr).await;
+        let mut buffer = [0u8; 2048];
+        match timeout(Duration::from_millis(500), socket.recv_from(&mut buffer)).await {
+            Ok(Ok((length, _))) => buffer[..length].to_vec(),
+            _ => Vec::new(),
+        }
+    };
+    let player = UdpSocket::bind("127.0.0.31:0").await.expect("bind");
+    eventually("the stream", async || ask(&player, b"hi").await == b"hi").await;
+    assert_eq!(ask(&player, b"again").await, b"again");
+
+    let mut silent = Vec::new();
+    for _ in 0..60 {
+        let socket = UdpSocket::bind("127.0.0.32:0").await.expect("bind");
+        socket.send_to(b"flood", addr).await.expect("send");
+        silent.push(socket);
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    for turn in 0..3 {
+        let newcomer = UdpSocket::bind("127.0.0.33:0").await.expect("bind");
+        assert_eq!(ask(&newcomer, b"new").await, b"new", "newcomer {turn}");
+        assert_eq!(ask(&newcomer, b"more").await, b"more", "newcomer {turn}");
+    }
+    assert_eq!(ask(&player, b"still here").await, b"still here");
+}
+
+/// Datagrams sent while the backend is still being connected to arrive too, in their order.
+#[tokio::test]
+async fn a_udp_burst_from_a_new_client_arrives_in_order() {
+    let (addr, backend) = (free_address().await, udp_backend().await);
+    let _edge = Edge::start(vec![json!({
+        "name": "burst", "protocol": "udp", "bind": addr, "backends": [backend],
+    })])
+    .await;
+    let probe = UdpSocket::bind("127.0.0.41:0").await.expect("bind");
+    let mut buffer = [0u8; 64];
+    eventually("the stream", async || {
+        let _ = probe.send_to(b"up", addr).await;
+        timeout(Duration::from_millis(300), probe.recv_from(&mut [0u8; 64]))
+            .await
+            .is_ok_and(|received| received.is_ok())
+    })
+    .await;
+    let client = UdpSocket::bind("127.0.0.42:0").await.expect("bind");
+    for number in 0..40u8 {
+        client.send_to(&[number], addr).await.expect("send");
+    }
+    for number in 0..40u8 {
+        let (length, _) = timeout(SHORT, client.recv_from(&mut buffer))
+            .await
+            .expect("an answer")
+            .expect("receive");
+        assert_eq!(buffer[..length], [number]);
+    }
+}
+
+/// More than any one buffer holds, both ways at once.
+#[tokio::test]
+async fn a_tcp_stream_carries_a_large_transfer_unchanged() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let backend = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut read, mut write) = stream.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+                let _ = write.shutdown().await;
+            });
+        }
+    });
+    let addr = free_address().await;
+    let _edge = Edge::start(vec![json!({
+        "name": "large", "bind": addr, "backends": [backend],
+    })])
+    .await;
+    opens(addr).await;
+    let sent: Vec<u8> = (0..8_000_003u32).map(|n| (n % 251) as u8).collect();
+    let stream = TcpStream::connect(addr).await.expect("connect");
+    let (mut read, mut write) = stream.into_split();
+    let outgoing = sent.clone();
+    let writer = tokio::spawn(async move {
+        write.write_all(&outgoing).await.expect("write");
+        write.shutdown().await.expect("shutdown");
+    });
+    let mut heard = Vec::new();
+    timeout(SHORT * 4, read.read_to_end(&mut heard))
+        .await
+        .expect("the stream ends")
+        .expect("read");
+    writer.await.expect("writer");
+    assert!(heard == sent, "{} of {} bytes", heard.len(), sent.len());
+}

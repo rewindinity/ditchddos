@@ -551,7 +551,7 @@ impl DefaultL7Handler {
             .is_some_and(|domain| matches!(domain.mode, DomainMode::Proxy(_)));
         let mut response = if proxied && is_ws_upgrade_request(&req) {
             if let Some(live) = req.extensions_mut().remove::<LiveConfig>() {
-                let check = self.tunnel_check(live, &ctx);
+                let check = self.tunnel_check(live, &req, &ctx);
                 req.extensions_mut().insert(check);
             }
             self.proxy.forward(req, &ctx).await
@@ -767,25 +767,33 @@ fn same_backends(domain: &crate::config::DomainConfig, admitted: &[(String, u32,
 
 impl DefaultL7Handler {
     /// A tunnel closes once its client is banned, its domain is gone, paused or has other
-    /// backends, or Under Attack came on after it opened: the client then reconnects through the
-    /// checks that apply now.
+    /// backends or another access gate, the visitor's sign-in ran out, or Under Attack came on
+    /// after it opened: the client then reconnects through the checks that apply now.
     fn tunnel_check(
         &self,
         live: LiveConfig,
+        req: &Request<ReqBody>,
         ctx: &RequestContext,
     ) -> crate::proxy::websocket::TunnelCheck {
         let waf = self.waf.clone();
         let client = ctx.client().clone();
         let host = ctx.host().to_owned();
-        let admitted = ctx
-            .domain()
-            .map(|domain| (backends(domain), domain.waf.active_under_attack.is_some()));
+        let admitted = ctx.domain().map(|domain| {
+            (
+                backends(domain),
+                domain.waf.active_under_attack.is_some(),
+                crate::access::TunnelAccess::of(req, ctx, domain),
+            )
+        });
         // The domain's verdict depends on the snapshot alone; held, its `Arc` cannot be reused.
         let last = std::sync::Mutex::new(None::<(Arc<crate::config::DitchConfig>, bool)>);
         crate::proxy::websocket::TunnelCheck(Arc::new(move || {
-            let Some((admitted_backends, admitted_under_attack)) = &admitted else {
+            let Some((admitted_backends, admitted_under_attack, access)) = &admitted else {
                 return false;
             };
+            if access.has_expired() {
+                return false;
+            }
             let config = live.under_attack.derive(&live.engine.snapshot());
             let mut last = last
                 .lock()
@@ -796,6 +804,7 @@ impl DefaultL7Handler {
                     let allows = config.find_domain(&host).is_some_and(|domain| {
                         !domain.waf.paused
                             && same_backends(domain, admitted_backends)
+                            && access.still_stands(&config, domain)
                             && (*admitted_under_attack || domain.waf.active_under_attack.is_none())
                     });
                     *last = Some((Arc::clone(&config), allows));
@@ -1241,6 +1250,11 @@ mod tests {
                 engine: engine.clone(),
                 under_attack: under_attack.clone(),
             },
+            &Request::new(
+                Full::new(Bytes::new())
+                    .map_err(|never| match never {})
+                    .boxed(),
+            ),
             &ctx,
         );
         let allowed = || (check.0)();
@@ -1266,6 +1280,11 @@ mod tests {
 
         save(&|domain| domain.mode = DomainMode::proxy("http://127.0.0.1:9001".to_string()));
         assert!(!allowed());
+        save(&|_| {});
+        assert!(allowed());
+
+        save(&|domain| domain.access.mode = crate::config::AccessMode::ClientCertificate);
+        assert!(!allowed(), "a gate that came on asks everyone");
         save(&|_| {});
         assert!(allowed());
 

@@ -426,7 +426,10 @@ impl SyncedFiles {
 
         let written = if matches!(
             kind,
-            FileKind::Bans | FileKind::UnderAttack | FileKind::Certificate
+            FileKind::Bans
+                | FileKind::UnderAttack
+                | FileKind::Certificate
+                | FileKind::AcmeCertificate
         ) {
             atomic_write_private(&path, bytes)
         } else {
@@ -649,6 +652,20 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    #[test]
+    fn synced_private_keys_are_readable_by_their_owner_only() {
+        let tmp = TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(tmp.path());
+        layout.ensure_directories().expect("directories");
+        let files = SyncedFiles::new(layout.clone());
+        for kind in [FileKind::Certificate, FileKind::AcmeCertificate] {
+            files
+                .write(kind, "a.example.key", b"-----BEGIN PRIVATE KEY-----")
+                .expect("write");
+            assert_eq!(mode(&kind.dir(&layout).join("a.example.key")), 0o600);
+        }
     }
 
     #[test]

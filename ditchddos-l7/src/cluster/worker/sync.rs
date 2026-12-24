@@ -260,6 +260,21 @@ impl ApiState {
         })
     }
 
+    /// A node that names the scopes it takes keeps its other files from being replaced or deleted.
+    fn takes_files(&self, kind: FileKind) -> Result<(), Refusal> {
+        let config = self.context.engine.load();
+        if config.cluster.accept.is_none()
+            || crate::cluster::scopes::file_kinds(&crate::cluster::scopes::accepted(&config))
+                .contains(&kind)
+        {
+            return Ok(());
+        }
+        Err(Refusal::new(
+            StatusCode::FORBIDDEN,
+            format!("this node does not take {} files", kind.as_str()),
+        ))
+    }
+
     pub(super) async fn put_file(
         &self,
         kind: &str,
@@ -267,16 +282,7 @@ impl ApiState {
         req: Request<Incoming>,
     ) -> Result<Done, Refusal> {
         let (kind, name) = file_target(kind, name)?;
-        let config = self.context.engine.snapshot();
-        if config.cluster.accept.is_some()
-            && !crate::cluster::scopes::file_kinds(&crate::cluster::scopes::accepted(&config))
-                .contains(&kind)
-        {
-            return Err(Refusal::new(
-                StatusCode::FORBIDDEN,
-                format!("this node does not take {} files", kind.as_str()),
-            ));
-        }
+        self.takes_files(kind)?;
         let gzipped = req
             .headers()
             .get(CONTENT_ENCODING)
@@ -305,6 +311,7 @@ impl ApiState {
 
     pub(super) async fn delete_file(&self, kind: &str, name: &str) -> Result<Done, Refusal> {
         let (kind, name) = file_target(kind, name)?;
+        self.takes_files(kind)?;
 
         let _serialized = self.mutations.lock().await;
         self.on_files(move |files| files.remove(kind, &name))

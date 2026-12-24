@@ -28,6 +28,8 @@ const RETRY: Duration = Duration::from_secs(10);
 const BACKEND_REST: Duration = Duration::from_secs(10);
 /// Clients whose new connections are counted; past it only the stream's own limit holds.
 const MAX_COUNTED_CLIENTS: usize = 1 << 16;
+/// Each core gets a socket of a UDP stream, up to this many descriptors per stream.
+const MAX_UDP_SOCKETS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -216,6 +218,8 @@ struct Stream {
     clients: DashMap<IpAddr, usize>,
     /// When the minute of a client began, and its new connections since.
     recent: DashMap<IpAddr, (Instant, u32)>,
+    /// Entries in `recent`, since `DashMap::len` locks every shard in turn.
+    recent_len: AtomicUsize,
     engine: ConfigEngine,
     waf: WafEngine,
     ip_sets: Option<IpSetManager>,
@@ -260,6 +264,7 @@ impl Stream {
             open: AtomicUsize::new(0),
             clients: DashMap::new(),
             recent: DashMap::new(),
+            recent_len: AtomicUsize::new(0),
             engine: shared.engine.clone(),
             waf: shared.waf.clone(),
             ip_sets: shared.ip_sets.clone(),
@@ -269,7 +274,13 @@ impl Stream {
 
     /// Counts what it refuses. An accepted client is counted once its backend answers.
     fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Place> {
-        match self.judge(ip) {
+        self.admit_or(ip, || false)
+    }
+
+    /// `make_room` is asked, when only the stream's own limit is in the way, to end a connection
+    /// in favour of this one.
+    fn admit_or(self: &Arc<Self>, ip: IpAddr, make_room: impl FnOnce() -> bool) -> Option<Place> {
+        match self.judge(ip, make_room) {
             Ok(place) => Some(place),
             Err(outcome) => {
                 self.counters.count(outcome);
@@ -289,7 +300,11 @@ impl Stream {
         self.waf.ban_at_l7(&client, &self.engine.load()).is_some()
     }
 
-    fn judge(self: &Arc<Self>, ip: IpAddr) -> Result<Place, Outcome> {
+    fn judge(
+        self: &Arc<Self>,
+        ip: IpAddr,
+        make_room: impl FnOnce() -> bool,
+    ) -> Result<Place, Outcome> {
         let ip = ip.to_canonical();
         if self.is_banned(ip) {
             return Err(Outcome::Banned);
@@ -318,7 +333,7 @@ impl Stream {
             stream: Arc::clone(self),
             client,
         };
-        if too_many || full {
+        if too_many || (full && !make_room()) {
             return Err(Outcome::Limit);
         }
         Ok(place)
@@ -331,10 +346,18 @@ impl Stream {
         }
         const MINUTE: Duration = Duration::from_secs(60);
         let now = Instant::now();
-        if self.recent.len() >= MAX_COUNTED_CLIENTS && !self.recent.contains_key(&client) {
-            return true;
-        }
-        let mut recent = self.recent.entry(client).or_insert((now, 0));
+        let mut recent = match self.recent.entry(client) {
+            dashmap::Entry::Occupied(entry) => entry.into_ref(),
+            dashmap::Entry::Vacant(_)
+                if self.recent_len.load(Ordering::Relaxed) >= MAX_COUNTED_CLIENTS =>
+            {
+                return true;
+            }
+            dashmap::Entry::Vacant(entry) => {
+                self.recent_len.fetch_add(1, Ordering::Relaxed);
+                entry.insert((now, 0))
+            }
+        };
         if now.duration_since(recent.0) >= MINUTE {
             *recent = (now, 0);
         }
@@ -344,8 +367,13 @@ impl Stream {
 
     /// Forgets the clients whose minute is over.
     fn sweep(&self) {
-        self.recent
-            .retain(|_, (began, _)| began.elapsed() < Duration::from_secs(60));
+        let mut removed = 0;
+        self.recent.retain(|_, (began, _)| {
+            let keep = began.elapsed() < Duration::from_secs(60);
+            removed += usize::from(!keep);
+            keep
+        });
+        self.recent_len.fetch_sub(removed, Ordering::Relaxed);
     }
 
     /// In turn, the ones that failed lately last.
@@ -480,10 +508,10 @@ fn start(shared: &Shared, config: &StreamConfig) -> std::io::Result<Running> {
             Box::pin(tcp::serve(stream, listener, stopped))
         }
         StreamProtocol::Udp => {
-            let socket = crate::net::bind_udp(address, true)?;
-            socket.set_nonblocking(true)?;
-            let socket = tokio::net::UdpSocket::from_std(socket)?;
-            Box::pin(udp::serve(stream, socket, stopped))
+            let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            let count = cores.min(MAX_UDP_SOCKETS);
+            let sockets = crate::net::bind_udp_group(address, true, count)?;
+            Box::pin(udp::serve(stream, sockets, stopped))
         }
     };
     let task = tokio::spawn(async move {

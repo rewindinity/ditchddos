@@ -1092,12 +1092,16 @@ ditchddos-l7/src/access/mod.rs:23 const OIDC_RULE | const OIDC_RULE: &str = "acc
 ditchddos-l7/src/access/mod.rs:24 const CERTIFICATE_RULE | const CERTIFICATE_RULE: &str = "access:certificate";
 ditchddos-l7/src/access/mod.rs:26 type Refused | type Refused = Box<(Response<RespBody>, WafDecision)>;
 ditchddos-l7/src/access/mod.rs:29 func check | pub(crate) async fn check( req: &mut Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig, ) -> Result<(), Refused>
-ditchddos-l7/src/access/mod.rs:61 func set_user_header | fn set_user_header(headers: &mut HeaderMap, config: &AccessConfig, user: &str)
-ditchddos-l7/src/access/mod.rs:71 func strip_user_header | fn strip_user_header(headers: &mut HeaderMap, config: &AccessConfig)
-ditchddos-l7/src/access/mod.rs:84 func certificate_user | fn certificate_user( req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig, ) -> Result<String, Refused>
-ditchddos-l7/src/access/mod.rs:115 func refusal | fn refusal(rule: &'static str, response: Response<RespBody>) -> Refused
-ditchddos-l7/src/access/mod.rs:126 func locale | fn locale(req: &Request<ReqBody>, ctx: &RequestContext) -> &'static crate::i18n::Locale
-ditchddos-l7/src/access/mod.rs:135 func page | fn page( req: &Request<ReqBody>, status: StatusCode, l: &crate::i18n::Locale, title: &str, text: &str, link: Option<(&str, &str)>, ) -> Response<RespBody>
+ditchddos-l7/src/access/mod.rs:62 struct TunnelAccess | pub(crate) struct TunnelAccess
+ditchddos-l7/src/access/mod.rs:70 method TunnelAccess.of | pub(crate) fn of(req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig) -> Self
+ditchddos-l7/src/access/mod.rs:85 method TunnelAccess.has_expired | pub(crate) fn has_expired(&self) -> bool
+ditchddos-l7/src/access/mod.rs:92 method TunnelAccess.still_stands | pub(crate) fn still_stands( &self, config: &crate::config::DitchConfig, domain: &DomainConfig, ) -> bool
+ditchddos-l7/src/access/mod.rs:108 func set_user_header | fn set_user_header(headers: &mut HeaderMap, config: &AccessConfig, user: &str)
+ditchddos-l7/src/access/mod.rs:118 func strip_user_header | fn strip_user_header(headers: &mut HeaderMap, config: &AccessConfig)
+ditchddos-l7/src/access/mod.rs:131 func certificate_user | fn certificate_user( req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig, ) -> Result<String, Refused>
+ditchddos-l7/src/access/mod.rs:162 func refusal | fn refusal(rule: &'static str, response: Response<RespBody>) -> Refused
+ditchddos-l7/src/access/mod.rs:173 func locale | fn locale(req: &Request<ReqBody>, ctx: &RequestContext) -> &'static crate::i18n::Locale
+ditchddos-l7/src/access/mod.rs:182 func page | fn page( req: &Request<ReqBody>, status: StatusCode, l: &crate::i18n::Locale, title: &str, text: &str, link: Option<(&str, &str)>, ) -> Response<RespBody>
 ditchddos-l7/src/access/oidc.rs:28 const SESSION_COOKIE | const SESSION_COOKIE: &str = "__Host-ditch-access";
 ditchddos-l7/src/access/oidc.rs:30 const ATTEMPT_COOKIE | const ATTEMPT_COOKIE: &str = "__Host-ditch-signin-";
 ditchddos-l7/src/access/oidc.rs:31 const ATTEMPT_SECS | const ATTEMPT_SECS: u64 = 600;
@@ -1130,17 +1134,19 @@ ditchddos-l7/src/access/oidc.rs:256 func redirect | fn redirect(location: &str, 
 ditchddos-l7/src/access/oidc.rs:272 func authority | fn authority(req: &Request<ReqBody>, ctx: &RequestContext) -> String
 ditchddos-l7/src/access/oidc.rs:283 func is_navigation | fn is_navigation(req: &Request<ReqBody>) -> bool
 ditchddos-l7/src/access/oidc.rs:293 func session | pub(super) fn session( req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig, ) -> Option<String>
-ditchddos-l7/src/access/oidc.rs:305 func session_user | fn session_user(req: &Request<ReqBody>, config: &OidcConfig, seal: &Seal) -> Option<String>
-ditchddos-l7/src/access/oidc.rs:311 func used_https | fn used_https(req: &Request<ReqBody>, ctx: &RequestContext) -> bool
-ditchddos-l7/src/access/oidc.rs:320 func user | pub(super) async fn user( req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig, ) -> Result<String, Refused>
-ditchddos-l7/src/access/oidc.rs:458 func start | async fn start( req: &Request<ReqBody>, ctx: &RequestContext, config: &OidcConfig, seal: &Seal, ) -> Result<Response<RespBody>, String>
-ditchddos-l7/src/access/oidc.rs:502 enum Failure | enum Failure
-ditchddos-l7/src/access/oidc.rs:510 method Failure.from | fn from(why: String) -> Self
-ditchddos-l7/src/access/oidc.rs:515 func finish | async fn finish( req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig, sessions: &Seal, attempts: &Seal, ) -> Result<Response<RespBody>, Failure>
-ditchddos-l7/src/access/oidc.rs:571 struct Tokens | struct Tokens
-ditchddos-l7/src/access/oidc.rs:577 func exchange | async fn exchange( config: &OidcConfig, provider: &Provider, attempt: &Attempt, code: &str, redirect_uri: &str, ) -> Result<Session, String>
-ditchddos-l7/src/access/oidc.rs:681 func verified_email | fn verified_email(claims: &Value) -> Option<String>
-ditchddos-l7/src/access/oidc.rs:694 func groups | fn groups(claims: &Value, config: &OidcConfig) -> Vec<String>
+ditchddos-l7/src/access/oidc.rs:306 func session_expiry | pub(super) fn session_expiry( req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig, ) -> Option<u64>
+ditchddos-l7/src/access/oidc.rs:315 func session_user | fn session_user(req: &Request<ReqBody>, config: &OidcConfig, seal: &Seal) -> Option<String>
+ditchddos-l7/src/access/oidc.rs:319 func live_session | fn live_session(req: &Request<ReqBody>, config: &OidcConfig, seal: &Seal) -> Option<Session>
+ditchddos-l7/src/access/oidc.rs:325 func used_https | fn used_https(req: &Request<ReqBody>, ctx: &RequestContext) -> bool
+ditchddos-l7/src/access/oidc.rs:334 func user | pub(super) async fn user( req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig, ) -> Result<String, Refused>
+ditchddos-l7/src/access/oidc.rs:472 func start | async fn start( req: &Request<ReqBody>, ctx: &RequestContext, config: &OidcConfig, seal: &Seal, ) -> Result<Response<RespBody>, String>
+ditchddos-l7/src/access/oidc.rs:516 enum Failure | enum Failure
+ditchddos-l7/src/access/oidc.rs:524 method Failure.from | fn from(why: String) -> Self
+ditchddos-l7/src/access/oidc.rs:529 func finish | async fn finish( req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig, sessions: &Seal, attempts: &Seal, ) -> Result<Response<RespBody>, Failure>
+ditchddos-l7/src/access/oidc.rs:585 struct Tokens | struct Tokens
+ditchddos-l7/src/access/oidc.rs:591 func exchange | async fn exchange( config: &OidcConfig, provider: &Provider, attempt: &Attempt, code: &str, redirect_uri: &str, ) -> Result<Session, String>
+ditchddos-l7/src/access/oidc.rs:695 func verified_email | fn verified_email(claims: &Value) -> Option<String>
+ditchddos-l7/src/access/oidc.rs:708 func groups | fn groups(claims: &Value, config: &OidcConfig) -> Vec<String>
 ditchddos-l7/src/adaptive/client.rs:12 const MAX_ENTRIES | const MAX_ENTRIES: usize = 1 << 17;
 ditchddos-l7/src/adaptive/client.rs:13 const SWEEP_AT | const SWEEP_AT: usize = 1 << 14;
 ditchddos-l7/src/adaptive/client.rs:14 const SWEEP_INTERVAL_SECS | const SWEEP_INTERVAL_SECS: u64 = 5;
@@ -2254,36 +2260,37 @@ ditchddos-l7/src/cluster/files.rs:336 method SyncedFiles.manifest | pub fn manif
 ditchddos-l7/src/cluster/files.rs:359 method SyncedFiles.resolve | fn resolve(&self, kind: FileKind, name: &str) -> Result<PathBuf, SyncedFileError>
 ditchddos-l7/src/cluster/files.rs:386 method SyncedFiles.read | pub fn read(&self, kind: FileKind, name: &str) -> Result<Vec<u8>, SyncedFileError>
 ditchddos-l7/src/cluster/files.rs:391 method SyncedFiles.write | pub fn write(&self, kind: FileKind, name: &str, bytes: &[u8]) -> Result<(), SyncedFileError>
-ditchddos-l7/src/cluster/files.rs:439 method SyncedFiles.remove | pub fn remove(&self, kind: FileKind, name: &str) -> Result<bool, SyncedFileError>
-ditchddos-l7/src/cluster/files.rs:449 func collect_names | fn collect_names( dir: &Path, prefix: &str, kind: FileKind, depth: usize, names: &mut Vec<String>, ) -> Result<(), SyncedFileError>
-ditchddos-l7/src/cluster/files.rs:491 func gzip | pub(crate) async fn gzip(bytes: Vec<u8>) -> io::Result<Vec<u8>>
-ditchddos-l7/src/cluster/files.rs:507 func gunzip | pub(crate) async fn gunzip(bytes: bytes::Bytes, limit: usize) -> io::Result<Option<Vec<u8>>>
-ditchddos-l7/src/cluster/files.rs:526 enum UnfitFile | pub(crate) enum UnfitFile
-ditchddos-l7/src/cluster/files.rs:537 func read_regular_file | pub(crate) fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>, UnfitFile>
-ditchddos-l7/src/cluster/files.rs:567 func atomic_write_private | pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()>
-ditchddos-l7/src/cluster/files.rs:571 func atomic_write | pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()>
-ditchddos-l7/src/cluster/files.rs:576 func write_private | pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()>
-ditchddos-l7/src/cluster/files.rs:580 func write_then_rename | fn write_then_rename(path: &Path, bytes: &[u8], private: bool) -> io::Result<()>
-ditchddos-l7/src/cluster/files.rs:587 module tests | mod tests
-ditchddos-l7/src/cluster/files.rs:592 func tests.only_a_regular_file_within_the_limit_is_read test | fn only_a_regular_file_within_the_limit_is_read()
-ditchddos-l7/src/cluster/files.rs:631 func tests.hidden_leftovers test | fn hidden_leftovers(dir: &std::path::Path) -> Vec<String>
-ditchddos-l7/src/cluster/files.rs:645 func tests.mode test | fn mode(path: &std::path::Path) -> u32
-ditchddos-l7/src/cluster/files.rs:655 func tests.replaced_files_create_their_directory_and_clean_up_after_a_failure test | fn replaced_files_create_their_directory_and_clean_up_after_a_failure()
-ditchddos-l7/src/cluster/files.rs:673 func tests.files test | fn files() -> (TempDir, SyncedFiles)
-ditchddos-l7/src/cluster/files.rs:680 func tests.digest_of test | fn digest_of(files: &SyncedFiles, name: &str) -> String
-ditchddos-l7/src/cluster/files.rs:691 func tests.digests_follow_rewrites_whether_or_not_they_were_cached test | fn digests_follow_rewrites_whether_or_not_they_were_cached()
-ditchddos-l7/src/cluster/files.rs:717 func tests.hostile_names_are_refused_for_every_kind test | fn hostile_names_are_refused_for_every_kind()
-ditchddos-l7/src/cluster/files.rs:746 func tests.ordinary_names_are_accepted test | fn ordinary_names_are_accepted()
-ditchddos-l7/src/cluster/files.rs:754 func tests.only_templates_may_be_nested_and_only_so_deep test | fn only_templates_may_be_nested_and_only_so_deep()
-ditchddos-l7/src/cluster/files.rs:761 func tests.a_second_spelling_of_one_set_is_refused_and_the_first_is_kept test | fn a_second_spelling_of_one_set_is_refused_and_the_first_is_kept()
-ditchddos-l7/src/cluster/files.rs:787 func tests.writes_land_in_the_right_directory_and_leave_no_temporary_file test | fn writes_land_in_the_right_directory_and_leave_no_temporary_file()
-ditchddos-l7/src/cluster/files.rs:807 func tests.a_feed_sized_list_passes_where_an_upload_would_not test | fn a_feed_sized_list_passes_where_an_upload_would_not()
-ditchddos-l7/src/cluster/files.rs:838 func tests.garbage_never_replaces_a_good_list test | fn garbage_never_replaces_a_good_list()
-ditchddos-l7/src/cluster/files.rs:856 func tests.lists_the_loader_tolerates_are_accepted test | fn lists_the_loader_tolerates_are_accepted()
-ditchddos-l7/src/cluster/files.rs:868 func tests.oversized_files_are_refused test | fn oversized_files_are_refused()
-ditchddos-l7/src/cluster/files.rs:880 func tests.the_manifest_hashes_each_file_and_skips_what_it_cannot_sync test | fn the_manifest_hashes_each_file_and_skips_what_it_cannot_sync()
-ditchddos-l7/src/cluster/files.rs:910 func tests.removing_reports_whether_anything_was_there test | fn removing_reports_whether_anything_was_there()
-ditchddos-l7/src/cluster/files.rs:930 func tests.a_symlinked_directory_cannot_redirect_a_write test | fn a_symlinked_directory_cannot_redirect_a_write()
+ditchddos-l7/src/cluster/files.rs:442 method SyncedFiles.remove | pub fn remove(&self, kind: FileKind, name: &str) -> Result<bool, SyncedFileError>
+ditchddos-l7/src/cluster/files.rs:452 func collect_names | fn collect_names( dir: &Path, prefix: &str, kind: FileKind, depth: usize, names: &mut Vec<String>, ) -> Result<(), SyncedFileError>
+ditchddos-l7/src/cluster/files.rs:494 func gzip | pub(crate) async fn gzip(bytes: Vec<u8>) -> io::Result<Vec<u8>>
+ditchddos-l7/src/cluster/files.rs:510 func gunzip | pub(crate) async fn gunzip(bytes: bytes::Bytes, limit: usize) -> io::Result<Option<Vec<u8>>>
+ditchddos-l7/src/cluster/files.rs:529 enum UnfitFile | pub(crate) enum UnfitFile
+ditchddos-l7/src/cluster/files.rs:540 func read_regular_file | pub(crate) fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>, UnfitFile>
+ditchddos-l7/src/cluster/files.rs:570 func atomic_write_private | pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()>
+ditchddos-l7/src/cluster/files.rs:574 func atomic_write | pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()>
+ditchddos-l7/src/cluster/files.rs:579 func write_private | pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()>
+ditchddos-l7/src/cluster/files.rs:583 func write_then_rename | fn write_then_rename(path: &Path, bytes: &[u8], private: bool) -> io::Result<()>
+ditchddos-l7/src/cluster/files.rs:590 module tests | mod tests
+ditchddos-l7/src/cluster/files.rs:595 func tests.only_a_regular_file_within_the_limit_is_read test | fn only_a_regular_file_within_the_limit_is_read()
+ditchddos-l7/src/cluster/files.rs:634 func tests.hidden_leftovers test | fn hidden_leftovers(dir: &std::path::Path) -> Vec<String>
+ditchddos-l7/src/cluster/files.rs:648 func tests.mode test | fn mode(path: &std::path::Path) -> u32
+ditchddos-l7/src/cluster/files.rs:658 func tests.synced_private_keys_are_readable_by_their_owner_only test | fn synced_private_keys_are_readable_by_their_owner_only()
+ditchddos-l7/src/cluster/files.rs:672 func tests.replaced_files_create_their_directory_and_clean_up_after_a_failure test | fn replaced_files_create_their_directory_and_clean_up_after_a_failure()
+ditchddos-l7/src/cluster/files.rs:690 func tests.files test | fn files() -> (TempDir, SyncedFiles)
+ditchddos-l7/src/cluster/files.rs:697 func tests.digest_of test | fn digest_of(files: &SyncedFiles, name: &str) -> String
+ditchddos-l7/src/cluster/files.rs:708 func tests.digests_follow_rewrites_whether_or_not_they_were_cached test | fn digests_follow_rewrites_whether_or_not_they_were_cached()
+ditchddos-l7/src/cluster/files.rs:734 func tests.hostile_names_are_refused_for_every_kind test | fn hostile_names_are_refused_for_every_kind()
+ditchddos-l7/src/cluster/files.rs:763 func tests.ordinary_names_are_accepted test | fn ordinary_names_are_accepted()
+ditchddos-l7/src/cluster/files.rs:771 func tests.only_templates_may_be_nested_and_only_so_deep test | fn only_templates_may_be_nested_and_only_so_deep()
+ditchddos-l7/src/cluster/files.rs:778 func tests.a_second_spelling_of_one_set_is_refused_and_the_first_is_kept test | fn a_second_spelling_of_one_set_is_refused_and_the_first_is_kept()
+ditchddos-l7/src/cluster/files.rs:804 func tests.writes_land_in_the_right_directory_and_leave_no_temporary_file test | fn writes_land_in_the_right_directory_and_leave_no_temporary_file()
+ditchddos-l7/src/cluster/files.rs:824 func tests.a_feed_sized_list_passes_where_an_upload_would_not test | fn a_feed_sized_list_passes_where_an_upload_would_not()
+ditchddos-l7/src/cluster/files.rs:855 func tests.garbage_never_replaces_a_good_list test | fn garbage_never_replaces_a_good_list()
+ditchddos-l7/src/cluster/files.rs:873 func tests.lists_the_loader_tolerates_are_accepted test | fn lists_the_loader_tolerates_are_accepted()
+ditchddos-l7/src/cluster/files.rs:885 func tests.oversized_files_are_refused test | fn oversized_files_are_refused()
+ditchddos-l7/src/cluster/files.rs:897 func tests.the_manifest_hashes_each_file_and_skips_what_it_cannot_sync test | fn the_manifest_hashes_each_file_and_skips_what_it_cannot_sync()
+ditchddos-l7/src/cluster/files.rs:927 func tests.removing_reports_whether_anything_was_there test | fn removing_reports_whether_anything_was_there()
+ditchddos-l7/src/cluster/files.rs:947 func tests.a_symlinked_directory_cannot_redirect_a_write test | fn a_symlinked_directory_cannot_redirect_a_write()
 ditchddos-l7/src/cluster/join.rs:11 const PREFIX | const PREFIX: &str = "ddjoin1.";
 ditchddos-l7/src/cluster/join.rs:14 const JOIN_VALID_SECS | pub const JOIN_VALID_SECS: u64 = 24 * 60 * 60;
 ditchddos-l7/src/cluster/join.rs:15 const DEFAULT_PORT | pub const DEFAULT_PORT: u16 = 9443;
@@ -2542,38 +2549,46 @@ ditchddos-l7/src/cluster/tunnel.rs:38 const SLOTS | const SLOTS: usize = 3;
 ditchddos-l7/src/cluster/tunnel.rs:39 const MAX_PARKED | const MAX_PARKED: usize = 2 * SLOTS;
 ditchddos-l7/src/cluster/tunnel.rs:41 const MAX_ACTIVE | const MAX_ACTIVE: usize = 16;
 ditchddos-l7/src/cluster/tunnel.rs:42 const MAX_HANDSHAKES | const MAX_HANDSHAKES: usize = 64;
-ditchddos-l7/src/cluster/tunnel.rs:43 const RETRY_MIN | const RETRY_MIN: Duration = Duration::from_secs(1);
-ditchddos-l7/src/cluster/tunnel.rs:44 const RETRY_MAX | const RETRY_MAX: Duration = Duration::from_secs(60);
-ditchddos-l7/src/cluster/tunnel.rs:46 const GONE_AFTER | const GONE_AFTER: Duration = Duration::from_secs(2 * 60);
-ditchddos-l7/src/cluster/tunnel.rs:48 type Waiting | type Waiting = tokio_rustls::server::TlsStream<TcpStream>;
-ditchddos-l7/src/cluster/tunnel.rs:50 struct Parked | struct Parked
-ditchddos-l7/src/cluster/tunnel.rs:57 struct Tunnels | pub(crate) struct Tunnels
-ditchddos-l7/src/cluster/tunnel.rs:64 method Tunnels.park | fn park(&self, name: &str, stream: Waiting, peer: IpAddr) -> bool
-ditchddos-l7/src/cluster/tunnel.rs:98 method Tunnels.pop | fn pop(&self, name: &str) -> Option<Waiting>
-ditchddos-l7/src/cluster/tunnel.rs:109 method Tunnels.last_seen | pub(crate) fn last_seen(&self, name: &str) -> Option<(u64, IpAddr)>
-ditchddos-l7/src/cluster/tunnel.rs:117 method Tunnels.connected | pub(crate) fn connected(&self, name: &str) -> bool
-ditchddos-l7/src/cluster/tunnel.rs:126 method Tunnels.take | pub(crate) async fn take(&self, name: &str, wait: Duration) -> Result<Waiting, ClusterError>
-ditchddos-l7/src/cluster/tunnel.rs:150 func keep_alive | fn keep_alive(stream: &TcpStream)
-ditchddos-l7/src/cluster/tunnel.rs:157 func read_line | async fn read_line<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<String>
-ditchddos-l7/src/cluster/tunnel.rs:177 struct PullServer | pub(crate) struct PullServer
-ditchddos-l7/src/cluster/tunnel.rs:187 method PullServer.start | pub(crate) async fn start( bind: &str, tls: rustls::ServerConfig, engine: ConfigEngine, tunnels: Arc<Tunnels>, returned: Arc<dyn Fn() + Send + Sync>, ) -> Result<Self, ClusterErro…
-ditchddos-l7/src/cluster/tunnel.rs:290 method PullServer.bind | pub(crate) fn bind(&self) -> &str
-ditchddos-l7/src/cluster/tunnel.rs:295 method PullServer.replace | pub(crate) fn replace(&self, tls: rustls::ServerConfig)
-ditchddos-l7/src/cluster/tunnel.rs:302 method PullServer.stop | pub(crate) async fn stop(self)
-ditchddos-l7/src/cluster/tunnel.rs:309 func admit | fn admit(config: &crate::config::DitchConfig, hello: &str) -> Result<String, &'static str>
-ditchddos-l7/src/cluster/tunnel.rs:328 enum Ended | enum Ended
-ditchddos-l7/src/cluster/tunnel.rs:336 struct Health | struct Health
-ditchddos-l7/src/cluster/tunnel.rs:341 method Health.report | fn report(&self, outcome: Option<&str>, source: &str)
-ditchddos-l7/src/cluster/tunnel.rs:359 func spawn_dialer | pub(crate) fn spawn_dialer<H, F>( engine: ConfigEngine, base_dir: PathBuf, handler: H, shutdown: watch::Receiver<bool>, ) -> Vec<JoinHandle<()>> where H: Fn(Request<Incoming>, Soc…
-ditchddos-l7/src/cluster/tunnel.rs:429 func dial | async fn dial( config: &crate::config::DitchConfig, base_dir: &std::path::Path, ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, SocketAddr), Ended>
-ditchddos-l7/src/cluster/tunnel.rs:496 module tests | mod tests
-ditchddos-l7/src/cluster/tunnel.rs:503 const tests.NAME test | const NAME: &str = "backup-de";
-ditchddos-l7/src/cluster/tunnel.rs:505 func tests.engine test | fn engine(dir: &TempDir, config: DitchConfig) -> ConfigEngine
-ditchddos-l7/src/cluster/tunnel.rs:513 func tests.source_and_node test | async fn source_and_node( key: &str, ) -> (TempDir, TempDir, PullServer, Arc<Tunnels>, DitchConfig)
-ditchddos-l7/src/cluster/tunnel.rs:579 func tests.the_source_sends_requests_over_the_connections_the_node_opened test | async fn the_source_sends_requests_over_the_connections_the_node_opened()
-ditchddos-l7/src/cluster/tunnel.rs:627 func tests.a_node_with_a_wrong_key_is_turned_away test | async fn a_node_with_a_wrong_key_is_turned_away()
-ditchddos-l7/src/cluster/tunnel.rs:642 func tests.a_client_without_a_cluster_certificate_gets_no_hello test | async fn a_client_without_a_cluster_certificate_gets_no_hello()
-ditchddos-l7/src/cluster/tunnel.rs:656 func tests.a_hello_needs_the_name_and_key_of_a_fetching_node test | fn a_hello_needs_the_name_and_key_of_a_fetching_node()
+ditchddos-l7/src/cluster/tunnel.rs:45 const MAX_STRANGERS | const MAX_STRANGERS: usize = 48;
+ditchddos-l7/src/cluster/tunnel.rs:46 const MAX_PER_STRANGER | const MAX_PER_STRANGER: usize = 16;
+ditchddos-l7/src/cluster/tunnel.rs:47 const RETRY_MIN | const RETRY_MIN: Duration = Duration::from_secs(1);
+ditchddos-l7/src/cluster/tunnel.rs:48 const RETRY_MAX | const RETRY_MAX: Duration = Duration::from_secs(60);
+ditchddos-l7/src/cluster/tunnel.rs:50 const GONE_AFTER | const GONE_AFTER: Duration = Duration::from_secs(2 * 60);
+ditchddos-l7/src/cluster/tunnel.rs:52 type Waiting | type Waiting = tokio_rustls::server::TlsStream<TcpStream>;
+ditchddos-l7/src/cluster/tunnel.rs:54 struct Parked | struct Parked
+ditchddos-l7/src/cluster/tunnel.rs:61 struct Tunnels | pub(crate) struct Tunnels
+ditchddos-l7/src/cluster/tunnel.rs:68 method Tunnels.park | fn park(&self, name: &str, stream: Waiting, peer: IpAddr) -> bool
+ditchddos-l7/src/cluster/tunnel.rs:102 method Tunnels.pop | fn pop(&self, name: &str) -> Option<Waiting>
+ditchddos-l7/src/cluster/tunnel.rs:113 method Tunnels.last_seen | pub(crate) fn last_seen(&self, name: &str) -> Option<(u64, IpAddr)>
+ditchddos-l7/src/cluster/tunnel.rs:122 method Tunnels.knows | fn knows(&self, peer: IpAddr) -> bool
+ditchddos-l7/src/cluster/tunnel.rs:130 method Tunnels.connected | pub(crate) fn connected(&self, name: &str) -> bool
+ditchddos-l7/src/cluster/tunnel.rs:139 method Tunnels.take | pub(crate) async fn take(&self, name: &str, wait: Duration) -> Result<Waiting, ClusterError>
+ditchddos-l7/src/cluster/tunnel.rs:163 func keep_alive | fn keep_alive(stream: &TcpStream)
+ditchddos-l7/src/cluster/tunnel.rs:170 func read_line | async fn read_line<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<String>
+ditchddos-l7/src/cluster/tunnel.rs:190 struct Strangers | struct Strangers
+ditchddos-l7/src/cluster/tunnel.rs:193 struct StrangerSlot | struct StrangerSlot
+ditchddos-l7/src/cluster/tunnel.rs:196 method Strangers.admit | fn admit(self: &Arc<Self>, peer: IpAddr) -> Option<StrangerSlot>
+ditchddos-l7/src/cluster/tunnel.rs:216 method StrangerSlot.drop | fn drop(&mut self)
+ditchddos-l7/src/cluster/tunnel.rs:232 struct PullServer | pub(crate) struct PullServer
+ditchddos-l7/src/cluster/tunnel.rs:242 method PullServer.start | pub(crate) async fn start( bind: &str, tls: rustls::ServerConfig, engine: ConfigEngine, tunnels: Arc<Tunnels>, returned: Arc<dyn Fn() + Send + Sync>, ) -> Result<Self, ClusterErro…
+ditchddos-l7/src/cluster/tunnel.rs:355 method PullServer.bind | pub(crate) fn bind(&self) -> &str
+ditchddos-l7/src/cluster/tunnel.rs:360 method PullServer.replace | pub(crate) fn replace(&self, tls: rustls::ServerConfig)
+ditchddos-l7/src/cluster/tunnel.rs:367 method PullServer.stop | pub(crate) async fn stop(self)
+ditchddos-l7/src/cluster/tunnel.rs:374 func admit | fn admit(config: &crate::config::DitchConfig, hello: &str) -> Result<String, &'static str>
+ditchddos-l7/src/cluster/tunnel.rs:393 enum Ended | enum Ended
+ditchddos-l7/src/cluster/tunnel.rs:401 struct Health | struct Health
+ditchddos-l7/src/cluster/tunnel.rs:406 method Health.report | fn report(&self, outcome: Option<&str>, source: &str)
+ditchddos-l7/src/cluster/tunnel.rs:424 func spawn_dialer | pub(crate) fn spawn_dialer<H, F>( engine: ConfigEngine, base_dir: PathBuf, handler: H, shutdown: watch::Receiver<bool>, ) -> Vec<JoinHandle<()>> where H: Fn(Request<Incoming>, Soc…
+ditchddos-l7/src/cluster/tunnel.rs:494 func dial | async fn dial( config: &crate::config::DitchConfig, base_dir: &std::path::Path, ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, SocketAddr), Ended>
+ditchddos-l7/src/cluster/tunnel.rs:561 module tests | mod tests
+ditchddos-l7/src/cluster/tunnel.rs:568 const tests.NAME test | const NAME: &str = "backup-de";
+ditchddos-l7/src/cluster/tunnel.rs:570 func tests.engine test | fn engine(dir: &TempDir, config: DitchConfig) -> ConfigEngine
+ditchddos-l7/src/cluster/tunnel.rs:578 func tests.source_and_node test | async fn source_and_node( key: &str, ) -> (TempDir, TempDir, PullServer, Arc<Tunnels>, DitchConfig)
+ditchddos-l7/src/cluster/tunnel.rs:644 func tests.the_source_sends_requests_over_the_connections_the_node_opened test | async fn the_source_sends_requests_over_the_connections_the_node_opened()
+ditchddos-l7/src/cluster/tunnel.rs:692 func tests.a_node_with_a_wrong_key_is_turned_away test | async fn a_node_with_a_wrong_key_is_turned_away()
+ditchddos-l7/src/cluster/tunnel.rs:707 func tests.a_client_without_a_cluster_certificate_gets_no_hello test | async fn a_client_without_a_cluster_certificate_gets_no_hello()
+ditchddos-l7/src/cluster/tunnel.rs:721 func tests.a_hello_needs_the_name_and_key_of_a_fetching_node test | fn a_hello_needs_the_name_and_key_of_a_fetching_node()
+ditchddos-l7/src/cluster/tunnel.rs:743 func tests.strangers_cannot_take_every_handshake test | fn strangers_cannot_take_every_handshake()
 ditchddos-l7/src/cluster/wire.rs:9 const API_PREFIX | pub(super) const API_PREFIX: &str = "/cluster/v1";
 ditchddos-l7/src/cluster/wire.rs:12 struct FileDigest | pub struct FileDigest
 ditchddos-l7/src/cluster/wire.rs:19 struct NodeState | pub struct NodeState
@@ -2671,13 +2686,14 @@ ditchddos-l7/src/cluster/worker/sync.rs:48 method ApiState.on_files | async fn o
 ditchddos-l7/src/cluster/worker/sync.rs:59 method ApiState.state | pub(super) async fn state(&self) -> Result<NodeState, Refusal>
 ditchddos-l7/src/cluster/worker/sync.rs:117 method ApiState.put_config | pub(super) async fn put_config( &self, body: Incoming, query: Option<&str>, ) -> Result<ConfigReply, Refusal>
 ditchddos-l7/src/cluster/worker/sync.rs:184 method ApiState.put_scoped | async fn put_scoped( &self, edit: &crate::config::ConfigEdit<'_>, pushed: DitchConfig, current: &Arc<DitchConfig>, offered: &BTreeSet<SyncScope>, overrides: &crate::cluster::scope…
-ditchddos-l7/src/cluster/worker/sync.rs:263 method ApiState.put_file | pub(super) async fn put_file( &self, kind: &str, name: &str, req: Request<Incoming>, ) -> Result<Done, Refusal>
-ditchddos-l7/src/cluster/worker/sync.rs:306 method ApiState.delete_file | pub(super) async fn delete_file(&self, kind: &str, name: &str) -> Result<Done, Refusal>
-ditchddos-l7/src/cluster/worker/sync.rs:318 method ApiState.reload | pub(super) async fn reload(&self) -> Result<Done, Refusal>
-ditchddos-l7/src/cluster/worker/sync.rs:356 method ApiState.leave | pub(super) async fn leave(&self, body: Incoming) -> Result<Done, Refusal>
-ditchddos-l7/src/cluster/worker/sync.rs:391 method ApiState.put_feeds_mode | pub(super) async fn put_feeds_mode(&self, body: Incoming) -> Result<Done, Refusal>
-ditchddos-l7/src/cluster/worker/sync.rs:413 method ApiState.put_tls | pub(super) async fn put_tls(&self, body: Incoming) -> Result<Done, Refusal>
-ditchddos-l7/src/cluster/worker/sync.rs:461 method ApiState.put_api_key | pub(super) async fn put_api_key(&self, body: Incoming) -> Result<Done, Refusal>
+ditchddos-l7/src/cluster/worker/sync.rs:264 method ApiState.takes_files | fn takes_files(&self, kind: FileKind) -> Result<(), Refusal>
+ditchddos-l7/src/cluster/worker/sync.rs:278 method ApiState.put_file | pub(super) async fn put_file( &self, kind: &str, name: &str, req: Request<Incoming>, ) -> Result<Done, Refusal>
+ditchddos-l7/src/cluster/worker/sync.rs:312 method ApiState.delete_file | pub(super) async fn delete_file(&self, kind: &str, name: &str) -> Result<Done, Refusal>
+ditchddos-l7/src/cluster/worker/sync.rs:325 method ApiState.reload | pub(super) async fn reload(&self) -> Result<Done, Refusal>
+ditchddos-l7/src/cluster/worker/sync.rs:363 method ApiState.leave | pub(super) async fn leave(&self, body: Incoming) -> Result<Done, Refusal>
+ditchddos-l7/src/cluster/worker/sync.rs:398 method ApiState.put_feeds_mode | pub(super) async fn put_feeds_mode(&self, body: Incoming) -> Result<Done, Refusal>
+ditchddos-l7/src/cluster/worker/sync.rs:420 method ApiState.put_tls | pub(super) async fn put_tls(&self, body: Incoming) -> Result<Done, Refusal>
+ditchddos-l7/src/cluster/worker/sync.rs:468 method ApiState.put_api_key | pub(super) async fn put_api_key(&self, body: Incoming) -> Result<Done, Refusal>
 ditchddos-l7/src/cluster/worker/xdp.rs:14 method ApiState.bans | pub(super) async fn bans(&self, query: Option<&str>) -> Result<BanList, Refusal>
 ditchddos-l7/src/cluster/worker/xdp.rs:26 method ApiState.xdp_status | pub(super) async fn xdp_status(&self) -> Result<XdpNodeStatus, Refusal>
 ditchddos-l7/src/cluster/worker/xdp.rs:34 method ApiState.xdp_drops | pub(super) async fn xdp_drops(&self) -> Result<XdpDrops, Refusal>
@@ -4011,24 +4027,24 @@ ditchddos-l7/src/export/sinks.rs:383 func header | fn header(name: &str, value: 
 ditchddos-l7/src/export/sinks.rs:390 func loki_body_of | fn loki_body_of(events: &[ExportEvent], labels: &BTreeMap<String, String>) -> Vec<u8>
 ditchddos-l7/src/export/sinks.rs:394 func otlp_body_of | fn otlp_body_of(events: &[ExportEvent], _: &BTreeMap<String, String>) -> Vec<u8>
 ditchddos-l7/src/export/sinks.rs:399 method Writer.new | fn new(target: &ExportTarget, layout: &DirectoryLayout) -> Result<Self, String>
-ditchddos-l7/src/export/sinks.rs:466 method Writer.lingers | const fn lingers(&self) -> bool
-ditchddos-l7/src/export/sinks.rs:470 method Writer.write | async fn write(&mut self, batch: Vec<ExportEvent>) -> Result<(), String>
-ditchddos-l7/src/export/sinks.rs:556 func connect_syslog | async fn connect_syslog(address: &str, transport: SyslogTransport) -> Result<SyslogStream, String>
-ditchddos-l7/src/export/sinks.rs:615 func send_syslog | async fn send_syslog(stream: &mut SyslogStream, lines: &[String]) -> Result<(), String>
-ditchddos-l7/src/export/sinks.rs:640 module tests | mod tests
-ditchddos-l7/src/export/sinks.rs:645 func tests.event test | fn event() -> ExportEvent
-ditchddos-l7/src/export/sinks.rs:660 func tests.syslog_lines_follow_rfc_5424 test | fn syslog_lines_follow_rfc_5424()
-ditchddos-l7/src/export/sinks.rs:673 func tests.loki_and_otlp_bodies_carry_labels_and_attributes test | fn loki_and_otlp_bodies_carry_labels_and_attributes()
-ditchddos-l7/src/export/sinks.rs:692 func tests.batch test | fn batch() -> Vec<ExportEvent>
-ditchddos-l7/src/export/sinks.rs:741 func tests.loki_and_otlp_bodies_are_byte_identical_to_the_recorded_ones test | fn loki_and_otlp_bodies_are_byte_identical_to_the_recorded_ones()
-ditchddos-l7/src/export/sinks.rs:758 func tests.syslog_lines_are_identical_to_the_recorded_ones test | fn syslog_lines_are_identical_to_the_recorded_ones()
-ditchddos-l7/src/export/sinks.rs:772 func tests.syslog_over_tcp_is_octet_counted_in_bytes test | async fn syslog_over_tcp_is_octet_counted_in_bytes()
-ditchddos-l7/src/export/sinks.rs:790 func tests.batch_of test | async fn batch_of( receiver: &mut mpsc::Receiver<ExportEvent>, linger: bool, ) -> (usize, Duration)
-ditchddos-l7/src/export/sinks.rs:800 func tests.a_lingering_sink_waits_once_and_takes_what_arrived_meanwhile test | async fn a_lingering_sink_waits_once_and_takes_what_arrived_meanwhile()
-ditchddos-l7/src/export/sinks.rs:814 func tests.a_full_batch_ships_without_lingering_and_the_rest_still_lingers test | async fn a_full_batch_ships_without_lingering_and_the_rest_still_lingers()
-ditchddos-l7/src/export/sinks.rs:825 func tests.a_full_queue_ships_without_lingering test | async fn a_full_queue_ships_without_lingering()
-ditchddos-l7/src/export/sinks.rs:838 func tests.a_sink_that_does_not_linger_ships_what_is_queued_at_once test | async fn a_sink_that_does_not_linger_ships_what_is_queued_at_once()
-ditchddos-l7/src/export/sinks.rs:853 func tests.a_file_sink_rotates_by_size_and_keeps_its_count test | fn a_file_sink_rotates_by_size_and_keeps_its_count()
+ditchddos-l7/src/export/sinks.rs:472 method Writer.lingers | const fn lingers(&self) -> bool
+ditchddos-l7/src/export/sinks.rs:476 method Writer.write | async fn write(&mut self, batch: Vec<ExportEvent>) -> Result<(), String>
+ditchddos-l7/src/export/sinks.rs:562 func connect_syslog | async fn connect_syslog(address: &str, transport: SyslogTransport) -> Result<SyslogStream, String>
+ditchddos-l7/src/export/sinks.rs:621 func send_syslog | async fn send_syslog(stream: &mut SyslogStream, lines: &[String]) -> Result<(), String>
+ditchddos-l7/src/export/sinks.rs:646 module tests | mod tests
+ditchddos-l7/src/export/sinks.rs:651 func tests.event test | fn event() -> ExportEvent
+ditchddos-l7/src/export/sinks.rs:666 func tests.syslog_lines_follow_rfc_5424 test | fn syslog_lines_follow_rfc_5424()
+ditchddos-l7/src/export/sinks.rs:679 func tests.loki_and_otlp_bodies_carry_labels_and_attributes test | fn loki_and_otlp_bodies_carry_labels_and_attributes()
+ditchddos-l7/src/export/sinks.rs:698 func tests.batch test | fn batch() -> Vec<ExportEvent>
+ditchddos-l7/src/export/sinks.rs:747 func tests.loki_and_otlp_bodies_are_byte_identical_to_the_recorded_ones test | fn loki_and_otlp_bodies_are_byte_identical_to_the_recorded_ones()
+ditchddos-l7/src/export/sinks.rs:764 func tests.syslog_lines_are_identical_to_the_recorded_ones test | fn syslog_lines_are_identical_to_the_recorded_ones()
+ditchddos-l7/src/export/sinks.rs:778 func tests.syslog_over_tcp_is_octet_counted_in_bytes test | async fn syslog_over_tcp_is_octet_counted_in_bytes()
+ditchddos-l7/src/export/sinks.rs:796 func tests.batch_of test | async fn batch_of( receiver: &mut mpsc::Receiver<ExportEvent>, linger: bool, ) -> (usize, Duration)
+ditchddos-l7/src/export/sinks.rs:806 func tests.a_lingering_sink_waits_once_and_takes_what_arrived_meanwhile test | async fn a_lingering_sink_waits_once_and_takes_what_arrived_meanwhile()
+ditchddos-l7/src/export/sinks.rs:820 func tests.a_full_batch_ships_without_lingering_and_the_rest_still_lingers test | async fn a_full_batch_ships_without_lingering_and_the_rest_still_lingers()
+ditchddos-l7/src/export/sinks.rs:831 func tests.a_full_queue_ships_without_lingering test | async fn a_full_queue_ships_without_lingering()
+ditchddos-l7/src/export/sinks.rs:844 func tests.a_sink_that_does_not_linger_ships_what_is_queued_at_once test | async fn a_sink_that_does_not_linger_ships_what_is_queued_at_once()
+ditchddos-l7/src/export/sinks.rs:859 func tests.a_file_sink_rotates_by_size_and_keeps_its_count test | fn a_file_sink_rotates_by_size_and_keeps_its_count()
 ditchddos-l7/src/feeds/agents.rs:21 const DEFAULT_MAX_BYTES | const DEFAULT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 ditchddos-l7/src/feeds/agents.rs:22 const MAX_MAX_BYTES | const MAX_MAX_BYTES: u64 = 16 * 1024 * 1024;
 ditchddos-l7/src/feeds/agents.rs:23 const DEFAULT_SHRINK_MILLI | const DEFAULT_SHRINK_MILLI: u32 = 500;
@@ -4898,21 +4914,21 @@ ditchddos-l7/src/lib.rs:46 module xdp | pub mod xdp;
 ditchddos-l7/src/lib.rs:97 enum BootstrapError | pub enum BootstrapError
 ditchddos-l7/src/lib.rs:118 struct RuntimeContext | pub struct RuntimeContext
 ditchddos-l7/src/lib.rs:138 method RuntimeContext.bootstrap | pub async fn bootstrap(args: &CliArgs) -> Result<Self, BootstrapError>
-ditchddos-l7/src/lib.rs:215 method RuntimeContext.save_ban_snapshot | pub async fn save_ban_snapshot(&self)
-ditchddos-l7/src/lib.rs:238 func open_xdp | fn open_xdp( layout: &DirectoryLayout, config_engine: &ConfigEngine, mode: OperatingMode, xdp_active: bool, ) -> Option<Arc<XdpMaps>>
-ditchddos-l7/src/lib.rs:279 func start_xdp_upkeep | fn start_xdp_upkeep(maps: &Arc<XdpMaps>)
-ditchddos-l7/src/lib.rs:314 struct Stores | struct Stores
-ditchddos-l7/src/lib.rs:320 func open_stores | fn open_stores( layout: &DirectoryLayout, config_engine: &ConfigEngine, mode: OperatingMode, ) -> Result<Stores, BootstrapError>
-ditchddos-l7/src/lib.rs:342 func start_ban_backend | async fn start_ban_backend( maps: Option<Arc<XdpMaps>>, config_engine: &ConfigEngine, ip_sets: &IpSetManager, manual_bans: &bans::ManualBans, under_attack: &under_attack::UnderAtt…
-ditchddos-l7/src/lib.rs:379 func open_xdp_maps | fn open_xdp_maps( layout: &DirectoryLayout, bpf_pin_dir: &std::path::Path, ) -> Result<Arc<XdpMaps>, BootstrapError>
-ditchddos-l7/src/lib.rs:387 func note_xdp_unavailable | fn note_xdp_unavailable(layout: &DirectoryLayout, err: Option<&BootstrapError>)
-ditchddos-l7/src/lib.rs:401 func restore_ban_snapshot | async fn restore_ban_snapshot(layout: &DirectoryLayout, bans: &BanBackend)
-ditchddos-l7/src/lib.rs:416 module tests | mod tests
-ditchddos-l7/src/lib.rs:422 func tests.bootstrap_succeeds_with_no_xdp_flag test | async fn bootstrap_succeeds_with_no_xdp_flag()
-ditchddos-l7/src/lib.rs:444 func tests.bootstrap_runs_without_xdp_when_the_maps_are_missing test | async fn bootstrap_runs_without_xdp_when_the_maps_are_missing()
-ditchddos-l7/src/lib.rs:473 func tests.no_xdp_args test | fn no_xdp_args(tmp: &TempDir) -> CliArgs
-ditchddos-l7/src/lib.rs:484 func tests.bootstrap_loads_ip_sets_from_the_base_dir test | async fn bootstrap_loads_ip_sets_from_the_base_dir()
-ditchddos-l7/src/lib.rs:500 func tests.bootstrap_fails_rather_than_running_without_a_broken_ip_set test | async fn bootstrap_fails_rather_than_running_without_a_broken_ip_set()
+ditchddos-l7/src/lib.rs:216 method RuntimeContext.save_ban_snapshot | pub async fn save_ban_snapshot(&self)
+ditchddos-l7/src/lib.rs:239 func open_xdp | fn open_xdp( layout: &DirectoryLayout, config_engine: &ConfigEngine, mode: OperatingMode, xdp_active: bool, ) -> Option<Arc<XdpMaps>>
+ditchddos-l7/src/lib.rs:280 func start_xdp_upkeep | fn start_xdp_upkeep(maps: &Arc<XdpMaps>)
+ditchddos-l7/src/lib.rs:315 struct Stores | struct Stores
+ditchddos-l7/src/lib.rs:321 func open_stores | fn open_stores( layout: &DirectoryLayout, config_engine: &ConfigEngine, mode: OperatingMode, ) -> Result<Stores, BootstrapError>
+ditchddos-l7/src/lib.rs:343 func start_ban_backend | async fn start_ban_backend( maps: Option<Arc<XdpMaps>>, config_engine: &ConfigEngine, ip_sets: &IpSetManager, manual_bans: &bans::ManualBans, under_attack: &under_attack::UnderAtt…
+ditchddos-l7/src/lib.rs:380 func open_xdp_maps | fn open_xdp_maps( layout: &DirectoryLayout, bpf_pin_dir: &std::path::Path, ) -> Result<Arc<XdpMaps>, BootstrapError>
+ditchddos-l7/src/lib.rs:388 func note_xdp_unavailable | fn note_xdp_unavailable(layout: &DirectoryLayout, err: Option<&BootstrapError>)
+ditchddos-l7/src/lib.rs:402 func restore_ban_snapshot | async fn restore_ban_snapshot(layout: &DirectoryLayout, bans: &BanBackend)
+ditchddos-l7/src/lib.rs:417 module tests | mod tests
+ditchddos-l7/src/lib.rs:423 func tests.bootstrap_succeeds_with_no_xdp_flag test | async fn bootstrap_succeeds_with_no_xdp_flag()
+ditchddos-l7/src/lib.rs:445 func tests.bootstrap_runs_without_xdp_when_the_maps_are_missing test | async fn bootstrap_runs_without_xdp_when_the_maps_are_missing()
+ditchddos-l7/src/lib.rs:474 func tests.no_xdp_args test | fn no_xdp_args(tmp: &TempDir) -> CliArgs
+ditchddos-l7/src/lib.rs:485 func tests.bootstrap_loads_ip_sets_from_the_base_dir test | async fn bootstrap_loads_ip_sets_from_the_base_dir()
+ditchddos-l7/src/lib.rs:501 func tests.bootstrap_fails_rather_than_running_without_a_broken_ip_set test | async fn bootstrap_fails_rather_than_running_without_a_broken_ip_set()
 ditchddos-l7/src/main.rs:23 type LateRefresh | type LateRefresh = Arc<OnceLock<NodeRefresh>>;
 ditchddos-l7/src/main.rs:26 const SHUTDOWN_GRACE | const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 ditchddos-l7/src/main.rs:28 func main | fn main() -> Result<ExitCode>
@@ -5128,39 +5144,43 @@ ditchddos-l7/src/net.rs:257 const RESOLVE_CACHE_MAX | const RESOLVE_CACHE_MAX: u
 ditchddos-l7/src/net.rs:259 type Resolved | type Resolved = dashmap::DashMap<(String, u16), (Instant, Vec<SocketAddr>)>;
 ditchddos-l7/src/net.rs:261 func resolved | fn resolved() -> &'static Resolved
 ditchddos-l7/src/net.rs:268 func connect_tcp_cached | pub async fn connect_tcp_cached(host: &str, port: u16) -> io::Result<TcpStream>
-ditchddos-l7/src/net.rs:304 func order | fn order(addresses: Vec<SocketAddr>, prefer_ipv6: bool) -> Vec<SocketAddr>
-ditchddos-l7/src/net.rs:327 func race | async fn race(addresses: Vec<SocketAddr>) -> io::Result<TcpStream>
-ditchddos-l7/src/net.rs:364 func listen_tcp | pub fn listen_tcp(addr: SocketAddr, prefer_ipv6: bool) -> io::Result<std::net::TcpListener>
-ditchddos-l7/src/net.rs:368 func listening | fn listening(socket: Socket) -> io::Result<std::net::TcpListener>
-ditchddos-l7/src/net.rs:376 func listen_group | pub fn listen_group( addr: SocketAddr, prefer_ipv6: bool, count: usize, ) -> io::Result<Vec<tokio::net::TcpListener>>
-ditchddos-l7/src/net.rs:409 func listen | pub async fn listen(addr: SocketAddr, prefer_ipv6: bool) -> io::Result<tokio::net::TcpListener>
-ditchddos-l7/src/net.rs:413 func bind_udp | pub fn bind_udp(addr: SocketAddr, prefer_ipv6: bool) -> io::Result<std::net::UdpSocket>
-ditchddos-l7/src/net.rs:417 func open | fn open( addr: SocketAddr, kind: Type, protocol: Protocol, prefer: bool, shared: bool, ) -> io::Result<Socket>
-ditchddos-l7/src/net.rs:444 func bind | fn bind( addr: SocketAddr, kind: Type, protocol: Protocol, only_v6: Option<bool>, shared: bool, ) -> io::Result<Socket>
-ditchddos-l7/src/net.rs:467 func no_ipv6 | fn no_ipv6(err: &io::Error) -> bool
-ditchddos-l7/src/net.rs:475 const ACCEPT_RETRY_DELAY | const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
-ditchddos-l7/src/net.rs:476 const ACCEPT_LOG_INTERVAL | const ACCEPT_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-ditchddos-l7/src/net.rs:479 struct AcceptErrors | pub(crate) struct AcceptErrors
-ditchddos-l7/src/net.rs:486 method AcceptErrors.handle | pub(crate) async fn handle(&mut self, err: &std::io::Error, listener: &'static str)
-ditchddos-l7/src/net.rs:517 var ADMIN_LISTENERS | static ADMIN_LISTENERS: std::sync::Mutex<Vec<SocketAddr>> = std::sync::Mutex::new(Vec::new());
-ditchddos-l7/src/net.rs:519 func register_admin_listener | pub(crate) fn register_admin_listener(addr: SocketAddr)
-ditchddos-l7/src/net.rs:529 func is_admin_listener | pub(crate) fn is_admin_listener(peer: SocketAddr) -> bool
-ditchddos-l7/src/net.rs:555 module tests | mod tests
-ditchddos-l7/src/net.rs:559 func tests.admin_listeners_are_recognized_by_port_and_local_address test | fn admin_listeners_are_recognized_by_port_and_local_address()
-ditchddos-l7/src/net.rs:576 func tests.only_addresses_the_internet_can_reach_are_public test | fn only_addresses_the_internet_can_reach_are_public()
-ditchddos-l7/src/net.rs:611 func tests.token_chosen_destinations_never_reach_loopback test | async fn token_chosen_destinations_never_reach_loopback()
-ditchddos-l7/src/net.rs:622 func tests.addr test | fn addr(raw: &str) -> SocketAddr
-ditchddos-l7/src/net.rs:627 func tests.a_resolved_host_is_remembered_until_a_connect_fails test | async fn a_resolved_host_is_remembered_until_a_connect_fails()
-ditchddos-l7/src/net.rs:648 func tests.a_listener_group_shares_one_port_and_still_refuses_a_busy_one test | async fn a_listener_group_shares_one_port_and_still_refuses_a_busy_one()
-ditchddos-l7/src/net.rs:678 func tests.a_prefix_keeps_only_its_leading_bits test | fn a_prefix_keeps_only_its_leading_bits()
-ditchddos-l7/src/net.rs:697 func tests.mapped_clients_count_as_ipv4_and_ipv6_as_their_prefix test | fn mapped_clients_count_as_ipv4_and_ipv6_as_their_prefix()
-ditchddos-l7/src/net.rs:712 func tests.the_wider_count_covers_ipv6_prefixes_shorter_than_a_client test | fn the_wider_count_covers_ipv6_prefixes_shorter_than_a_client()
-ditchddos-l7/src/net.rs:727 func tests.a_ban_stays_narrow_where_its_prefix_would_reach_a_protected_address test | fn a_ban_stays_narrow_where_its_prefix_would_reach_a_protected_address()
-ditchddos-l7/src/net.rs:745 func tests.protected_addresses_come_from_the_node_its_cluster_and_its_proxies test | fn protected_addresses_come_from_the_node_its_cluster_and_its_proxies()
-ditchddos-l7/src/net.rs:771 func tests.families_alternate_from_the_preferred_one test | fn families_alternate_from_the_preferred_one()
-ditchddos-l7/src/net.rs:805 func tests.an_address_that_never_answers_does_not_hold_up_the_next test | async fn an_address_that_never_answers_does_not_hold_up_the_next()
-ditchddos-l7/src/net.rs:824 func tests.a_dual_stack_listener_takes_ipv4_clients_as_mapped_addresses test | async fn a_dual_stack_listener_takes_ipv4_clients_as_mapped_addresses()
-ditchddos-l7/src/net.rs:845 func tests.a_plain_ipv4_bind_stays_ipv4_without_the_preference test | async fn a_plain_ipv4_bind_stays_ipv4_without_the_preference()
+ditchddos-l7/src/net.rs:286 func resolve_cached | pub(crate) async fn resolve_cached(host: &str, port: u16) -> io::Result<Vec<SocketAddr>>
+ditchddos-l7/src/net.rs:313 func order | fn order(addresses: Vec<SocketAddr>, prefer_ipv6: bool) -> Vec<SocketAddr>
+ditchddos-l7/src/net.rs:336 func race | async fn race(addresses: Vec<SocketAddr>) -> io::Result<TcpStream>
+ditchddos-l7/src/net.rs:373 func listen_tcp | pub fn listen_tcp(addr: SocketAddr, prefer_ipv6: bool) -> io::Result<std::net::TcpListener>
+ditchddos-l7/src/net.rs:377 func listening | fn listening(socket: Socket) -> io::Result<std::net::TcpListener>
+ditchddos-l7/src/net.rs:385 func listen_group | pub fn listen_group( addr: SocketAddr, prefer_ipv6: bool, count: usize, ) -> io::Result<Vec<tokio::net::TcpListener>>
+ditchddos-l7/src/net.rs:401 func bind_udp_group | pub(crate) fn bind_udp_group( addr: SocketAddr, prefer_ipv6: bool, count: usize, ) -> io::Result<Vec<tokio::net::UdpSocket>>
+ditchddos-l7/src/net.rs:420 func shared_group | fn shared_group( addr: SocketAddr, kind: Type, protocol: Protocol, prefer_ipv6: bool, count: usize, ) -> io::Result<Vec<Socket>>
+ditchddos-l7/src/net.rs:450 func listen | pub async fn listen(addr: SocketAddr, prefer_ipv6: bool) -> io::Result<tokio::net::TcpListener>
+ditchddos-l7/src/net.rs:454 func bind_udp | pub fn bind_udp(addr: SocketAddr, prefer_ipv6: bool) -> io::Result<std::net::UdpSocket>
+ditchddos-l7/src/net.rs:458 func open | fn open( addr: SocketAddr, kind: Type, protocol: Protocol, prefer: bool, shared: bool, ) -> io::Result<Socket>
+ditchddos-l7/src/net.rs:485 func bind | fn bind( addr: SocketAddr, kind: Type, protocol: Protocol, only_v6: Option<bool>, shared: bool, ) -> io::Result<Socket>
+ditchddos-l7/src/net.rs:508 func no_ipv6 | fn no_ipv6(err: &io::Error) -> bool
+ditchddos-l7/src/net.rs:516 const ACCEPT_RETRY_DELAY | const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+ditchddos-l7/src/net.rs:517 const ACCEPT_LOG_INTERVAL | const ACCEPT_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+ditchddos-l7/src/net.rs:520 struct AcceptErrors | pub(crate) struct AcceptErrors
+ditchddos-l7/src/net.rs:527 method AcceptErrors.handle | pub(crate) async fn handle(&mut self, err: &std::io::Error, listener: &'static str)
+ditchddos-l7/src/net.rs:558 var ADMIN_LISTENERS | static ADMIN_LISTENERS: std::sync::Mutex<Vec<SocketAddr>> = std::sync::Mutex::new(Vec::new());
+ditchddos-l7/src/net.rs:560 func register_admin_listener | pub(crate) fn register_admin_listener(addr: SocketAddr)
+ditchddos-l7/src/net.rs:570 func is_admin_listener | pub(crate) fn is_admin_listener(peer: SocketAddr) -> bool
+ditchddos-l7/src/net.rs:596 module tests | mod tests
+ditchddos-l7/src/net.rs:600 func tests.admin_listeners_are_recognized_by_port_and_local_address test | fn admin_listeners_are_recognized_by_port_and_local_address()
+ditchddos-l7/src/net.rs:617 func tests.only_addresses_the_internet_can_reach_are_public test | fn only_addresses_the_internet_can_reach_are_public()
+ditchddos-l7/src/net.rs:652 func tests.token_chosen_destinations_never_reach_loopback test | async fn token_chosen_destinations_never_reach_loopback()
+ditchddos-l7/src/net.rs:663 func tests.addr test | fn addr(raw: &str) -> SocketAddr
+ditchddos-l7/src/net.rs:668 func tests.a_resolved_host_is_remembered_until_a_connect_fails test | async fn a_resolved_host_is_remembered_until_a_connect_fails()
+ditchddos-l7/src/net.rs:689 func tests.a_datagram_group_keeps_each_client_on_one_socket test | async fn a_datagram_group_keeps_each_client_on_one_socket()
+ditchddos-l7/src/net.rs:720 func tests.a_listener_group_shares_one_port_and_still_refuses_a_busy_one test | async fn a_listener_group_shares_one_port_and_still_refuses_a_busy_one()
+ditchddos-l7/src/net.rs:750 func tests.a_prefix_keeps_only_its_leading_bits test | fn a_prefix_keeps_only_its_leading_bits()
+ditchddos-l7/src/net.rs:769 func tests.mapped_clients_count_as_ipv4_and_ipv6_as_their_prefix test | fn mapped_clients_count_as_ipv4_and_ipv6_as_their_prefix()
+ditchddos-l7/src/net.rs:784 func tests.the_wider_count_covers_ipv6_prefixes_shorter_than_a_client test | fn the_wider_count_covers_ipv6_prefixes_shorter_than_a_client()
+ditchddos-l7/src/net.rs:799 func tests.a_ban_stays_narrow_where_its_prefix_would_reach_a_protected_address test | fn a_ban_stays_narrow_where_its_prefix_would_reach_a_protected_address()
+ditchddos-l7/src/net.rs:817 func tests.protected_addresses_come_from_the_node_its_cluster_and_its_proxies test | fn protected_addresses_come_from_the_node_its_cluster_and_its_proxies()
+ditchddos-l7/src/net.rs:843 func tests.families_alternate_from_the_preferred_one test | fn families_alternate_from_the_preferred_one()
+ditchddos-l7/src/net.rs:877 func tests.an_address_that_never_answers_does_not_hold_up_the_next test | async fn an_address_that_never_answers_does_not_hold_up_the_next()
+ditchddos-l7/src/net.rs:896 func tests.a_dual_stack_listener_takes_ipv4_clients_as_mapped_addresses test | async fn a_dual_stack_listener_takes_ipv4_clients_as_mapped_addresses()
+ditchddos-l7/src/net.rs:917 func tests.a_plain_ipv4_bind_stays_ipv4_without_the_preference test | async fn a_plain_ipv4_bind_stays_ipv4_without_the_preference()
 ditchddos-l7/src/notify/blocked_share.rs:5 const MIN_REQUESTS | const MIN_REQUESTS: u64 = 100;
 ditchddos-l7/src/notify/blocked_share.rs:9 struct BlockedShare | pub struct BlockedShare
 ditchddos-l7/src/notify/blocked_share.rs:21 method BlockedShare.new | pub fn new(settings: BlockedShareConfig, blocked: u64, total: u64) -> Self
@@ -7250,22 +7270,23 @@ ditchddos-l7/src/panel/domains.rs:44 func refuse_new_monitor_trust | fn refuse_n
 ditchddos-l7/src/panel/domains.rs:61 func may_set_certificate | fn may_set_certificate(grant: Option<&TokenGrant>) -> bool
 ditchddos-l7/src/panel/domains.rs:72 func own_certificate_files | pub(super) fn own_certificate_files(tls: &crate::config::TlsCertConfig, domain: &str) -> bool
 ditchddos-l7/src/panel/domains.rs:80 func check_certificate_files | fn check_certificate_files( tls: &crate::config::TlsCertConfig, current: Option<&crate::config::TlsCertConfig>, domain: &str, ) -> Result<(), Refusal>
-ditchddos-l7/src/panel/domains.rs:105 struct DomainRights | pub(super) struct DomainRights
-ditchddos-l7/src/panel/domains.rs:111 method DomainRights.of | pub(super) fn of(grant: Option<&TokenGrant>) -> Self
-ditchddos-l7/src/panel/domains.rs:118 method DomainRights.certificate | pub(super) fn certificate(self) -> bool
-ditchddos-l7/src/panel/domains.rs:126 func place_domain | pub(super) fn place_domain( config: &mut DitchConfig, index: Option<usize>, mut domain: DomainConfig, rights: DomainRights, ) -> Result<(), Refusal>
-ditchddos-l7/src/panel/domains.rs:146 func outside_token | fn outside_token(grant: Option<&TokenGrant>, domain: &str) -> Result<(), Refusal>
-ditchddos-l7/src/panel/domains.rs:157 method Panel.domains_route | pub(super) async fn domains_route( &self, method: &Method, parts: &[&str], req: Request<Incoming>, _peer: SocketAddr, grant: Option<&TokenGrant>, ) -> ApiResponse
-ditchddos-l7/src/panel/domains.rs:234 method Panel.domains | fn domains(&self, grant: Option<&TokenGrant>) -> Result<Vec<DomainView>, Refusal>
-ditchddos-l7/src/panel/domains.rs:245 method Panel.domain | fn domain(&self, name: &str) -> Result<DomainView, Refusal>
-ditchddos-l7/src/panel/domains.rs:251 method Panel.create_domain | async fn create_domain( &self, req: Request<Incoming>, grant: Option<&TokenGrant>, ) -> Result<DomainView, Refusal>
-ditchddos-l7/src/panel/domains.rs:303 method Panel.update_domain | async fn update_domain( &self, name: &str, req: Request<Incoming>, grant: Option<&TokenGrant>, ) -> Result<DomainView, Refusal>
-ditchddos-l7/src/panel/domains.rs:384 method Panel.delete_domain | async fn delete_domain(&self, name: &str) -> Result<serde_json::Value, Refusal>
-ditchddos-l7/src/panel/domains.rs:394 method Panel.purge | async fn purge(&self, name: &str, body: Incoming) -> Result<Vec<NodeOutcome>, Refusal>
-ditchddos-l7/src/panel/domains.rs:417 method Panel.cache_entries | async fn cache_entries(&self, name: &str, uri: &Uri) -> Result<serde_json::Value, Refusal>
-ditchddos-l7/src/panel/domains.rs:442 method Panel.connections | async fn connections(&self, name: &str, uri: &Uri) -> Result<serde_json::Value, Refusal>
-ditchddos-l7/src/panel/domains.rs:468 method Panel.error_page_preview | async fn error_page_preview(&self, name: &str, status: &str) -> ApiResponse
-ditchddos-l7/src/panel/domains.rs:518 method Panel.test_cache_rule | fn test_cache_rule( &self, name: &str, test_req: &crate::optimization::CacheTestRequest, ) -> Result<crate::optimization::CacheTestResult, Refusal>
+ditchddos-l7/src/panel/domains.rs:104 func check_files_directory | fn check_files_directory( mode: &crate::config::DomainMode, current: Option<&crate::config::DomainMode>, may_choose: bool, ) -> Result<(), Refusal>
+ditchddos-l7/src/panel/domains.rs:127 struct DomainRights | pub(super) struct DomainRights
+ditchddos-l7/src/panel/domains.rs:135 method DomainRights.of | pub(super) fn of(grant: Option<&TokenGrant>) -> Self
+ditchddos-l7/src/panel/domains.rs:143 method DomainRights.certificate | pub(super) fn certificate(self) -> bool
+ditchddos-l7/src/panel/domains.rs:151 func place_domain | pub(super) fn place_domain( config: &mut DitchConfig, index: Option<usize>, mut domain: DomainConfig, rights: DomainRights, ) -> Result<(), Refusal>
+ditchddos-l7/src/panel/domains.rs:176 func outside_token | fn outside_token(grant: Option<&TokenGrant>, domain: &str) -> Result<(), Refusal>
+ditchddos-l7/src/panel/domains.rs:187 method Panel.domains_route | pub(super) async fn domains_route( &self, method: &Method, parts: &[&str], req: Request<Incoming>, _peer: SocketAddr, grant: Option<&TokenGrant>, ) -> ApiResponse
+ditchddos-l7/src/panel/domains.rs:264 method Panel.domains | fn domains(&self, grant: Option<&TokenGrant>) -> Result<Vec<DomainView>, Refusal>
+ditchddos-l7/src/panel/domains.rs:275 method Panel.domain | fn domain(&self, name: &str) -> Result<DomainView, Refusal>
+ditchddos-l7/src/panel/domains.rs:281 method Panel.create_domain | async fn create_domain( &self, req: Request<Incoming>, grant: Option<&TokenGrant>, ) -> Result<DomainView, Refusal>
+ditchddos-l7/src/panel/domains.rs:333 method Panel.update_domain | async fn update_domain( &self, name: &str, req: Request<Incoming>, grant: Option<&TokenGrant>, ) -> Result<DomainView, Refusal>
+ditchddos-l7/src/panel/domains.rs:414 method Panel.delete_domain | async fn delete_domain(&self, name: &str) -> Result<serde_json::Value, Refusal>
+ditchddos-l7/src/panel/domains.rs:424 method Panel.purge | async fn purge(&self, name: &str, body: Incoming) -> Result<Vec<NodeOutcome>, Refusal>
+ditchddos-l7/src/panel/domains.rs:447 method Panel.cache_entries | async fn cache_entries(&self, name: &str, uri: &Uri) -> Result<serde_json::Value, Refusal>
+ditchddos-l7/src/panel/domains.rs:472 method Panel.connections | async fn connections(&self, name: &str, uri: &Uri) -> Result<serde_json::Value, Refusal>
+ditchddos-l7/src/panel/domains.rs:498 method Panel.error_page_preview | async fn error_page_preview(&self, name: &str, status: &str) -> ApiResponse
+ditchddos-l7/src/panel/domains.rs:548 method Panel.test_cache_rule | fn test_cache_rule( &self, name: &str, test_req: &crate::optimization::CacheTestRequest, ) -> Result<crate::optimization::CacheTestResult, Refusal>
 ditchddos-l7/src/panel/drops.rs:11 const SAMPLE_SECS | pub(super) const SAMPLE_SECS: u64 = 10;
 ditchddos-l7/src/panel/drops.rs:12 const FINE_POINTS | const FINE_POINTS: usize = 360;
 ditchddos-l7/src/panel/drops.rs:13 const COARSE_SECS | pub(super) const COARSE_SECS: u64 = 300;
@@ -7441,14 +7462,14 @@ ditchddos-l7/src/panel/mod.rs:202 method PanelServer.start | pub async fn start(
 ditchddos-l7/src/panel/mod.rs:207 method PanelServer.start_with_discord | pub async fn start_with_discord( context: PanelContext, discord: Discord, ) -> Result<Self, PanelError>
 ditchddos-l7/src/panel/mod.rs:214 method PanelServer.start_with_channels | pub async fn start_with_channels( context: PanelContext, channels: crate::notify::Channels, ) -> Result<Self, PanelError>
 ditchddos-l7/src/panel/mod.rs:228 method PanelServer.start_with_options | pub async fn start_with_options( context: PanelContext, options: PanelOptions, ) -> Result<Self, PanelError>
-ditchddos-l7/src/panel/mod.rs:394 method PanelServer.local_addr | pub const fn local_addr(&self) -> SocketAddr
-ditchddos-l7/src/panel/mod.rs:398 method PanelServer.shutdown | pub async fn shutdown(self)
-ditchddos-l7/src/panel/mod.rs:416 func panel_quic_endpoint | fn panel_quic_endpoint(panel_tls: &tls::PanelTls, addr: SocketAddr) -> Option<quinn::Endpoint>
-ditchddos-l7/src/panel/mod.rs:438 func acceptor_label | const fn acceptor_label(tls: bool) -> &'static str
-ditchddos-l7/src/panel/mod.rs:443 func panel_bind | fn panel_bind(config: &DitchConfig, mode: OperatingMode) -> Result<SocketAddr, PanelError>
-ditchddos-l7/src/panel/mod.rs:473 func check_panel_config | pub(crate) fn check_panel_config( config: &DitchConfig, base_dir: &Path, mode: OperatingMode, ) -> Result<(), PanelError>
-ditchddos-l7/src/panel/mod.rs:489 func single_cert_acceptor | pub(crate) fn single_cert_acceptor( tls: &CertPairConfig, base_dir: &Path, ) -> Result<TlsAcceptor, String>
-ditchddos-l7/src/panel/mod.rs:521 func ensure_password | async fn ensure_password(context: &PanelContext) -> Result<(), PanelError>
+ditchddos-l7/src/panel/mod.rs:395 method PanelServer.local_addr | pub const fn local_addr(&self) -> SocketAddr
+ditchddos-l7/src/panel/mod.rs:399 method PanelServer.shutdown | pub async fn shutdown(self)
+ditchddos-l7/src/panel/mod.rs:417 func panel_quic_endpoint | fn panel_quic_endpoint(panel_tls: &tls::PanelTls, addr: SocketAddr) -> Option<quinn::Endpoint>
+ditchddos-l7/src/panel/mod.rs:439 func acceptor_label | const fn acceptor_label(tls: bool) -> &'static str
+ditchddos-l7/src/panel/mod.rs:444 func panel_bind | fn panel_bind(config: &DitchConfig, mode: OperatingMode) -> Result<SocketAddr, PanelError>
+ditchddos-l7/src/panel/mod.rs:474 func check_panel_config | pub(crate) fn check_panel_config( config: &DitchConfig, base_dir: &Path, mode: OperatingMode, ) -> Result<(), PanelError>
+ditchddos-l7/src/panel/mod.rs:490 func single_cert_acceptor | pub(crate) fn single_cert_acceptor( tls: &CertPairConfig, base_dir: &Path, ) -> Result<TlsAcceptor, String>
+ditchddos-l7/src/panel/mod.rs:522 func ensure_password | async fn ensure_password(context: &PanelContext) -> Result<(), PanelError>
 ditchddos-l7/src/panel/notifications.rs:20 struct WebhookView | pub(super) struct WebhookView
 ditchddos-l7/src/panel/notifications.rs:30 struct NtfyView | pub(super) struct NtfyView
 ditchddos-l7/src/panel/notifications.rs:46 struct EmailView | pub(super) struct EmailView
@@ -8682,30 +8703,30 @@ ditchddos-l7/src/server/handler.rs:621 func dispatch | async fn dispatch( mut re
 ditchddos-l7/src/server/handler.rs:742 struct LiveConfig | struct LiveConfig
 ditchddos-l7/src/server/handler.rs:748 func backends | fn backends(domain: &crate::config::DomainConfig) -> Vec<(String, u32, bool)>
 ditchddos-l7/src/server/handler.rs:758 func same_backends | fn same_backends(domain: &crate::config::DomainConfig, admitted: &[(String, u32, bool)]) -> bool
-ditchddos-l7/src/server/handler.rs:772 method DefaultL7Handler.tunnel_check | fn tunnel_check( &self, live: LiveConfig, ctx: &RequestContext, ) -> crate::proxy::websocket::TunnelCheck
-ditchddos-l7/src/server/handler.rs:812 func try_handle_acme_challenge | fn try_handle_acme_challenge( req: &Request<ReqBody>, acme_challenges: &AcmeChallengeStore, ) -> Option<Response<RespBody>>
-ditchddos-l7/src/server/handler.rs:851 func validate_transport_and_protocol_policy | fn validate_transport_and_protocol_policy( req: &Request<ReqBody>, ctx: &RequestContext, domain_idx: usize, ) -> Option<StatusCode>
-ditchddos-l7/src/server/handler.rs:894 func sni_matches_target_domain | fn sni_matches_target_domain( sni_host: &str, request_host: &str, config: &ConfigRuntime, target_domain_idx: usize, ) -> bool
-ditchddos-l7/src/server/handler.rs:907 func http_version_allowed | const fn http_version_allowed(version: Version, protocols: &ProtocolConfig) -> bool
-ditchddos-l7/src/server/handler.rs:916 const MISSING_HOST | const MISSING_HOST: &str = "Missing Host or :authority\n";
-ditchddos-l7/src/server/handler.rs:917 const CONFLICTING_HOST | const CONFLICTING_HOST: &str = "Host does not match the request target\n";
-ditchddos-l7/src/server/handler.rs:922 func extract_request_host | fn extract_request_host<B>(req: &Request<B>, encrypted: bool) -> Result<&str, &'static str>
-ditchddos-l7/src/server/handler.rs:948 func split_host_port | fn split_host_port(raw: &str) -> Option<(&str, Option<u16>)>
-ditchddos-l7/src/server/handler.rs:956 func alt_svc_value | pub(crate) fn alt_svc_value(quic_port: u16) -> HeaderValue
-ditchddos-l7/src/server/handler.rs:963 func attach_alt_svc_header | fn attach_alt_svc_header(response: &mut Response<RespBody>, alt_svc: &HeaderValue)
-ditchddos-l7/src/server/handler.rs:967 func plain_status_response | pub(crate) fn plain_status_response( status: StatusCode, message: &'static str, ) -> Response<RespBody>
-ditchddos-l7/src/server/handler.rs:981 module tests | mod tests
-ditchddos-l7/src/server/handler.rs:993 func tests.a_flood_of_refusals_is_counted_in_full_and_logged_one_per_stride test | fn a_flood_of_refusals_is_counted_in_full_and_logged_one_per_stride()
-ditchddos-l7/src/server/handler.rs:1034 struct tests.RecordingRefusals test | struct RecordingRefusals
-ditchddos-l7/src/server/handler.rs:1037 method RecordingRefusals.handle test | fn handle<'a>( &'a self, _req: Request<ReqBody>, _ctx: RequestContext, ) -> Pin<Box<dyn Future<Output = Response<RespBody>> + Send + 'a>>
-ditchddos-l7/src/server/handler.rs:1045 method RecordingRefusals.refused_early test | fn refused_early( &self, _req: &Request<ReqBody>, _ctx: &RequestContext, rule_id: &'static str, response: Response<RespBody>, ) -> Response<RespBody>
-ditchddos-l7/src/server/handler.rs:1058 func tests.early_refusals_keep_their_status_body_rule_and_alt_svc test | async fn early_refusals_keep_their_status_body_rule_and_alt_svc()
-ditchddos-l7/src/server/handler.rs:1190 struct tests.SwitchedBan test | struct SwitchedBan
-ditchddos-l7/src/server/handler.rs:1193 method SwitchedBan.live_ban test | fn live_ban(&self, _ip: std::net::IpAddr) -> Option<crate::waf::BanPreset>
-ditchddos-l7/src/server/handler.rs:1199 method SwitchedBan.enforced_at_l3 test | fn enforced_at_l3(&self) -> bool
-ditchddos-l7/src/server/handler.rs:1205 func tests.an_open_tunnel_closes_on_a_ban_a_pause_new_backends_or_under_attack test | fn an_open_tunnel_closes_on_a_ban_a_pause_new_backends_or_under_attack()
-ditchddos-l7/src/server/handler.rs:1291 func tests.alt_svc_names_the_quic_port test | fn alt_svc_names_the_quic_port()
-ditchddos-l7/src/server/handler.rs:1298 func tests.attaches_exact_port_443_alt_svc_header_only_when_http3_enabled test | async fn attaches_exact_port_443_alt_svc_header_only_when_http3_enabled()
+ditchddos-l7/src/server/handler.rs:772 method DefaultL7Handler.tunnel_check | fn tunnel_check( &self, live: LiveConfig, req: &Request<ReqBody>, ctx: &RequestContext, ) -> crate::proxy::websocket::TunnelCheck
+ditchddos-l7/src/server/handler.rs:821 func try_handle_acme_challenge | fn try_handle_acme_challenge( req: &Request<ReqBody>, acme_challenges: &AcmeChallengeStore, ) -> Option<Response<RespBody>>
+ditchddos-l7/src/server/handler.rs:860 func validate_transport_and_protocol_policy | fn validate_transport_and_protocol_policy( req: &Request<ReqBody>, ctx: &RequestContext, domain_idx: usize, ) -> Option<StatusCode>
+ditchddos-l7/src/server/handler.rs:903 func sni_matches_target_domain | fn sni_matches_target_domain( sni_host: &str, request_host: &str, config: &ConfigRuntime, target_domain_idx: usize, ) -> bool
+ditchddos-l7/src/server/handler.rs:916 func http_version_allowed | const fn http_version_allowed(version: Version, protocols: &ProtocolConfig) -> bool
+ditchddos-l7/src/server/handler.rs:925 const MISSING_HOST | const MISSING_HOST: &str = "Missing Host or :authority\n";
+ditchddos-l7/src/server/handler.rs:926 const CONFLICTING_HOST | const CONFLICTING_HOST: &str = "Host does not match the request target\n";
+ditchddos-l7/src/server/handler.rs:931 func extract_request_host | fn extract_request_host<B>(req: &Request<B>, encrypted: bool) -> Result<&str, &'static str>
+ditchddos-l7/src/server/handler.rs:957 func split_host_port | fn split_host_port(raw: &str) -> Option<(&str, Option<u16>)>
+ditchddos-l7/src/server/handler.rs:965 func alt_svc_value | pub(crate) fn alt_svc_value(quic_port: u16) -> HeaderValue
+ditchddos-l7/src/server/handler.rs:972 func attach_alt_svc_header | fn attach_alt_svc_header(response: &mut Response<RespBody>, alt_svc: &HeaderValue)
+ditchddos-l7/src/server/handler.rs:976 func plain_status_response | pub(crate) fn plain_status_response( status: StatusCode, message: &'static str, ) -> Response<RespBody>
+ditchddos-l7/src/server/handler.rs:990 module tests | mod tests
+ditchddos-l7/src/server/handler.rs:1002 func tests.a_flood_of_refusals_is_counted_in_full_and_logged_one_per_stride test | fn a_flood_of_refusals_is_counted_in_full_and_logged_one_per_stride()
+ditchddos-l7/src/server/handler.rs:1043 struct tests.RecordingRefusals test | struct RecordingRefusals
+ditchddos-l7/src/server/handler.rs:1046 method RecordingRefusals.handle test | fn handle<'a>( &'a self, _req: Request<ReqBody>, _ctx: RequestContext, ) -> Pin<Box<dyn Future<Output = Response<RespBody>> + Send + 'a>>
+ditchddos-l7/src/server/handler.rs:1054 method RecordingRefusals.refused_early test | fn refused_early( &self, _req: &Request<ReqBody>, _ctx: &RequestContext, rule_id: &'static str, response: Response<RespBody>, ) -> Response<RespBody>
+ditchddos-l7/src/server/handler.rs:1067 func tests.early_refusals_keep_their_status_body_rule_and_alt_svc test | async fn early_refusals_keep_their_status_body_rule_and_alt_svc()
+ditchddos-l7/src/server/handler.rs:1199 struct tests.SwitchedBan test | struct SwitchedBan
+ditchddos-l7/src/server/handler.rs:1202 method SwitchedBan.live_ban test | fn live_ban(&self, _ip: std::net::IpAddr) -> Option<crate::waf::BanPreset>
+ditchddos-l7/src/server/handler.rs:1208 method SwitchedBan.enforced_at_l3 test | fn enforced_at_l3(&self) -> bool
+ditchddos-l7/src/server/handler.rs:1214 func tests.an_open_tunnel_closes_on_a_ban_a_pause_new_backends_or_under_attack test | fn an_open_tunnel_closes_on_a_ban_a_pause_new_backends_or_under_attack()
+ditchddos-l7/src/server/handler.rs:1310 func tests.alt_svc_names_the_quic_port test | fn alt_svc_names_the_quic_port()
+ditchddos-l7/src/server/handler.rs:1317 func tests.attaches_exact_port_443_alt_svc_header_only_when_http3_enabled test | async fn attaches_exact_port_443_alt_svc_header_only_when_http3_enabled()
 ditchddos-l7/src/server/limits.rs:12 const RESERVED_DESCRIPTORS | const RESERVED_DESCRIPTORS: usize = 256;
 ditchddos-l7/src/server/limits.rs:13 const MIN_DERIVED_CONNECTIONS | const MIN_DERIVED_CONNECTIONS: usize = 64;
 ditchddos-l7/src/server/limits.rs:16 const CONNECTION_BYTES | const CONNECTION_BYTES: u64 = 64 * 1024;
@@ -9299,68 +9320,88 @@ ditchddos-l7/src/simulation/mod.rs:205 func start | fn start( request: StartRequ
 ditchddos-l7/src/simulation/mod.rs:290 module tests | mod tests
 ditchddos-l7/src/simulation/mod.rs:294 func tests.listeners_are_reached_over_loopback test | fn listeners_are_reached_over_loopback()
 ditchddos-l7/src/simulation/mod.rs:305 func tests.the_requested_domain_is_found_by_its_normalized_name test | fn the_requested_domain_is_found_by_its_normalized_name()
+ditchddos-l7/src/static_host/guard.rs:11 const SYSTEM | const SYSTEM: [&str; 3] = ["/proc", "/sys", "/dev"];
+ditchddos-l7/src/static_host/guard.rs:14 var PLACES | static PLACES: LazyLock<RwLock<Vec<Place>>> = LazyLock::new(RwLock::default);
+ditchddos-l7/src/static_host/guard.rs:17 struct Place | struct Place
+ditchddos-l7/src/static_host/guard.rs:26 method Place.of | fn of(layout: &DirectoryLayout) -> Self
+ditchddos-l7/src/static_host/guard.rs:43 method Place.holds | fn holds(&self, path: &Path) -> bool
+ditchddos-l7/src/static_host/guard.rs:51 method Place.is_config | fn is_config(&self, path: &Path) -> bool
+ditchddos-l7/src/static_host/guard.rs:66 method Place.is_below | fn is_below(&self, root: &Path) -> bool
+ditchddos-l7/src/static_host/guard.rs:74 func protect | pub(crate) fn protect(layout: &DirectoryLayout)
+ditchddos-l7/src/static_host/guard.rs:85 func is_protected | pub(super) fn is_protected(path: &Path) -> bool
+ditchddos-l7/src/static_host/guard.rs:96 func reaches_protected | pub(super) fn reaches_protected(root: &Path) -> bool
+ditchddos-l7/src/static_host/guard.rs:108 func holds_what_is_loaded | pub(crate) fn holds_what_is_loaded(path: &Path) -> bool
+ditchddos-l7/src/static_host/guard.rs:124 func check_new_root | pub(crate) fn check_new_root(root: &Path) -> Result<(), String>
+ditchddos-l7/src/static_host/guard.rs:139 func path_of | pub(super) fn path_of(file: &std::fs::File) -> io::Result<PathBuf>
+ditchddos-l7/src/static_host/guard.rs:145 func real | fn real(path: &Path) -> PathBuf
+ditchddos-l7/src/static_host/guard.rs:159 module tests | mod tests
+ditchddos-l7/src/static_host/guard.rs:163 func tests.own_files_are_protected_and_a_directory_beside_them_is_not test | fn own_files_are_protected_and_a_directory_beside_them_is_not()
+ditchddos-l7/src/static_host/guard.rs:217 func tests.a_configuration_elsewhere_is_protected_with_its_copies_only test | fn a_configuration_elsewhere_is_protected_with_its_copies_only()
 ditchddos-l7/src/static_host/mime.rs:5 func detect_mime_str | pub fn detect_mime_str(path: &Path) -> &'static str
 ditchddos-l7/src/static_host/mime.rs:59 func detect_mime_type | pub fn detect_mime_type(path: &Path) -> HeaderValue
 ditchddos-l7/src/static_host/mime.rs:64 module tests | mod tests
 ditchddos-l7/src/static_host/mime.rs:68 func tests.resolves_common_web_mime_types_case_insensitively test | fn resolves_common_web_mime_types_case_insensitively()
-ditchddos-l7/src/static_host/mod.rs:1 module mime | pub mod mime;
-ditchddos-l7/src/static_host/mod.rs:31 const STATIC_READ_CHUNK_BYTES | const STATIC_READ_CHUNK_BYTES: usize = 64 * 1024;
-ditchddos-l7/src/static_host/mod.rs:34 const RECHECK_EVERY | const RECHECK_EVERY: Duration = Duration::from_secs(1);
-ditchddos-l7/src/static_host/mod.rs:35 const SMALL_FILE_CACHE_BYTES | const SMALL_FILE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
-ditchddos-l7/src/static_host/mod.rs:38 enum StaticHostError | pub enum StaticHostError
-ditchddos-l7/src/static_host/mod.rs:59 struct SanitizedPath | pub struct SanitizedPath
-ditchddos-l7/src/static_host/mod.rs:66 func sanitize_static_path | pub fn sanitize_static_path(raw_path: &str) -> Result<SanitizedPath, StaticHostError>
-ditchddos-l7/src/static_host/mod.rs:107 func percent_decode_utf8 | fn percent_decode_utf8(raw: &str) -> Result<std::borrow::Cow<'_, str>, StaticHostError>
-ditchddos-l7/src/static_host/mod.rs:135 func decode_hex | const fn decode_hex(byte: u8) -> Option<u8>
-ditchddos-l7/src/static_host/mod.rs:145 struct StaticFileServer | pub struct StaticFileServer;
-ditchddos-l7/src/static_host/mod.rs:149 method StaticFileServer.new | pub const fn new() -> Self
-ditchddos-l7/src/static_host/mod.rs:153 method StaticFileServer.serve | pub async fn serve( &self, req: &Request<ReqBody>, domain_cfg: &DomainConfig, root_dir: &Path, client: std::net::IpAddr, ) -> Response<RespBody>
-ditchddos-l7/src/static_host/mod.rs:166 method StaticFileServer.serve_encoded | pub(crate) async fn serve_encoded( &self, req: &Request<ReqBody>, domain_cfg: &DomainConfig, root_dir: &Path, client: std::net::IpAddr, gzip: bool, ) -> Response<RespBody>
-ditchddos-l7/src/static_host/mod.rs:285 type SmallFileKey | type SmallFileKey = (PathBuf, SanitizedPath);
-ditchddos-l7/src/static_host/mod.rs:286 type SmallFile | type SmallFile = Option<(Arc<FileMeta>, Arc<WholeFile>)>;
-ditchddos-l7/src/static_host/mod.rs:288 struct WholeFile | struct WholeFile
-ditchddos-l7/src/static_host/mod.rs:294 method WholeFile.new | fn new(bytes: Bytes) -> Arc<Self>
-ditchddos-l7/src/static_host/mod.rs:303 method WholeFile.gzipped | async fn gzipped(&self) -> Option<Bytes>
-ditchddos-l7/src/static_host/mod.rs:319 func small_files | fn small_files() -> &'static moka::sync::Cache<SmallFileKey, SmallFile>
-ditchddos-l7/src/static_host/mod.rs:337 enum Content | enum Content
-ditchddos-l7/src/static_host/mod.rs:342 struct FileMeta | struct FileMeta
-ditchddos-l7/src/static_host/mod.rs:352 struct Found | struct Found
-ditchddos-l7/src/static_host/mod.rs:357 func lookup | fn lookup(root: &Path, sanitized: &SanitizedPath) -> Result<Found, StaticHostError>
-ditchddos-l7/src/static_host/mod.rs:410 func http_date | fn http_date(unix_secs: u64) -> Option<String>
-ditchddos-l7/src/static_host/mod.rs:424 type Opened | type Opened = (std::fs::File, std::fs::Metadata, bool);
-ditchddos-l7/src/static_host/mod.rs:426 func regular_file | fn regular_file( file: std::fs::File, meta: std::fs::Metadata, sanitized: &SanitizedPath, ) -> Result<Opened, StaticHostError>
-ditchddos-l7/src/static_host/mod.rs:445 func open_beneath | fn open_beneath(root: &Path, sanitized: &SanitizedPath) -> Result<Option<Opened>, StaticHostError>
-ditchddos-l7/src/static_host/mod.rs:530 func root_descriptor | fn root_descriptor(root: &Path) -> io::Result<Arc<std::fs::File>>
-ditchddos-l7/src/static_host/mod.rs:545 func open_beneath | fn open_beneath(_: &Path, _: &SanitizedPath) -> Result<Option<Opened>, StaticHostError>
-ditchddos-l7/src/static_host/mod.rs:553 func open_canonical | fn open_canonical(root_dir: &Path, sanitized: &SanitizedPath) -> Result<Opened, StaticHostError>
-ditchddos-l7/src/static_host/mod.rs:572 func open_without_links | fn open_without_links( canonical_root: &Path, canonical: &Path, ) -> Result<(std::fs::File, std::fs::Metadata), StaticHostError>
-ditchddos-l7/src/static_host/mod.rs:622 func canonical_root | fn canonical_root(root: &Path) -> Result<Arc<Path>, StaticHostError>
-ditchddos-l7/src/static_host/mod.rs:637 struct RootCache | struct RootCache<T: ?Sized>
-ditchddos-l7/src/static_host/mod.rs:639 type Roots | type Roots<T> = HashMap<PathBuf, (Arc<T>, Instant)>;
-ditchddos-l7/src/static_host/mod.rs:642 method RootCache.new | const fn new() -> Self
-ditchddos-l7/src/static_host/mod.rs:646 method RootCache.get_or_load | fn get_or_load<E>( &self, root: &Path, load: impl FnOnce() -> Result<Arc<T>, E>, ) -> Result<Arc<T>, E>
-ditchddos-l7/src/static_host/mod.rs:669 func map_io_error | fn map_io_error(err: io::Error) -> StaticHostError
-ditchddos-l7/src/static_host/mod.rs:677 func map_static_error | fn map_static_error(err: &StaticHostError) -> Response<RespBody>
-ditchddos-l7/src/static_host/mod.rs:693 func method_not_allowed_response | fn method_not_allowed_response() -> Response<RespBody>
-ditchddos-l7/src/static_host/mod.rs:702 struct StaticFileBody | struct StaticFileBody
-ditchddos-l7/src/static_host/mod.rs:711 method StaticFileBody.new | fn new( file: std::fs::File, file_len: u64, descriptor: crate::server::ClientDescriptor, ) -> Self
-ditchddos-l7/src/static_host/mod.rs:727 type StaticFileBody.Data | type Data = Bytes;
-ditchddos-l7/src/static_host/mod.rs:728 type StaticFileBody.Error | type Error = BodyError;
-ditchddos-l7/src/static_host/mod.rs:730 method StaticFileBody.poll_frame | fn poll_frame( self: Pin<&mut Self>, cx: &mut Context<'_>, ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>>
-ditchddos-l7/src/static_host/mod.rs:765 method StaticFileBody.is_end_stream | fn is_end_stream(&self) -> bool
-ditchddos-l7/src/static_host/mod.rs:769 method StaticFileBody.size_hint | fn size_hint(&self) -> SizeHint
-ditchddos-l7/src/static_host/mod.rs:777 module tests | mod tests
-ditchddos-l7/src/static_host/mod.rs:782 func tests.sanitizer_blocks_raw_and_encoded_traversal_vectors test | fn sanitizer_blocks_raw_and_encoded_traversal_vectors()
-ditchddos-l7/src/static_host/mod.rs:822 func tests.dot_files_are_never_served_but_well_known_is test | fn dot_files_are_never_served_but_well_known_is()
-ditchddos-l7/src/static_host/mod.rs:846 func tests.find test | fn find( root: &Path, path: &str, _: &[(http::HeaderName, &str)], ) -> Result<Found, StaticHostError>
-ditchddos-l7/src/static_host/mod.rs:854 func tests.not_modified test | fn not_modified(found: &Found, conditions: &[(http::HeaderName, &str)]) -> bool
-ditchddos-l7/src/static_host/mod.rs:869 func tests.validators_answer_conditional_requests_without_reading_the_file test | fn validators_answer_conditional_requests_without_reading_the_file()
-ditchddos-l7/src/static_host/mod.rs:904 func tests.served_files_carry_the_same_headers_from_disk_and_from_ram test | async fn served_files_carry_the_same_headers_from_disk_and_from_ram()
-ditchddos-l7/src/static_host/mod.rs:1006 func tests.a_small_file_is_gzipped_once_for_the_clients_that_take_it test | async fn a_small_file_is_gzipped_once_for_the_clients_that_take_it()
-ditchddos-l7/src/static_host/mod.rs:1093 func tests.http_dates_use_the_fixed_format test | fn http_dates_use_the_fixed_format()
-ditchddos-l7/src/static_host/mod.rs:1101 func tests.large_files_stream_and_directories_serve_their_index test | fn large_files_stream_and_directories_serve_their_index()
-ditchddos-l7/src/static_host/mod.rs:1134 func tests.links_are_followed_only_inside_the_root_and_special_files_are_refused test | fn links_are_followed_only_inside_the_root_and_special_files_are_refused()
-ditchddos-l7/src/static_host/mod.rs:1183 func tests.canonical_reopen_refuses_a_component_swapped_for_a_link test | fn canonical_reopen_refuses_a_component_swapped_for_a_link()
+ditchddos-l7/src/static_host/mod.rs:1 module guard | pub(crate) mod guard;
+ditchddos-l7/src/static_host/mod.rs:2 module mime | pub mod mime;
+ditchddos-l7/src/static_host/mod.rs:32 const STATIC_READ_CHUNK_BYTES | const STATIC_READ_CHUNK_BYTES: usize = 64 * 1024;
+ditchddos-l7/src/static_host/mod.rs:35 const RECHECK_EVERY | const RECHECK_EVERY: Duration = Duration::from_secs(1);
+ditchddos-l7/src/static_host/mod.rs:36 const SMALL_FILE_CACHE_BYTES | const SMALL_FILE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+ditchddos-l7/src/static_host/mod.rs:39 enum StaticHostError | pub enum StaticHostError
+ditchddos-l7/src/static_host/mod.rs:60 struct SanitizedPath | pub struct SanitizedPath
+ditchddos-l7/src/static_host/mod.rs:67 func sanitize_static_path | pub fn sanitize_static_path(raw_path: &str) -> Result<SanitizedPath, StaticHostError>
+ditchddos-l7/src/static_host/mod.rs:108 func percent_decode_utf8 | fn percent_decode_utf8(raw: &str) -> Result<std::borrow::Cow<'_, str>, StaticHostError>
+ditchddos-l7/src/static_host/mod.rs:136 func decode_hex | const fn decode_hex(byte: u8) -> Option<u8>
+ditchddos-l7/src/static_host/mod.rs:146 struct StaticFileServer | pub struct StaticFileServer;
+ditchddos-l7/src/static_host/mod.rs:150 method StaticFileServer.new | pub const fn new() -> Self
+ditchddos-l7/src/static_host/mod.rs:154 method StaticFileServer.serve | pub async fn serve( &self, req: &Request<ReqBody>, domain_cfg: &DomainConfig, root_dir: &Path, client: std::net::IpAddr, ) -> Response<RespBody>
+ditchddos-l7/src/static_host/mod.rs:167 method StaticFileServer.serve_encoded | pub(crate) async fn serve_encoded( &self, req: &Request<ReqBody>, domain_cfg: &DomainConfig, root_dir: &Path, client: std::net::IpAddr, gzip: bool, ) -> Response<RespBody>
+ditchddos-l7/src/static_host/mod.rs:286 type SmallFileKey | type SmallFileKey = (PathBuf, SanitizedPath);
+ditchddos-l7/src/static_host/mod.rs:287 type SmallFile | type SmallFile = Option<(Arc<FileMeta>, Arc<WholeFile>)>;
+ditchddos-l7/src/static_host/mod.rs:289 struct WholeFile | struct WholeFile
+ditchddos-l7/src/static_host/mod.rs:295 method WholeFile.new | fn new(bytes: Bytes) -> Arc<Self>
+ditchddos-l7/src/static_host/mod.rs:304 method WholeFile.gzipped | async fn gzipped(&self) -> Option<Bytes>
+ditchddos-l7/src/static_host/mod.rs:320 func small_files | fn small_files() -> &'static moka::sync::Cache<SmallFileKey, SmallFile>
+ditchddos-l7/src/static_host/mod.rs:338 enum Content | enum Content
+ditchddos-l7/src/static_host/mod.rs:343 struct FileMeta | struct FileMeta
+ditchddos-l7/src/static_host/mod.rs:353 struct Found | struct Found
+ditchddos-l7/src/static_host/mod.rs:358 func lookup | fn lookup(root: &Path, sanitized: &SanitizedPath) -> Result<Found, StaticHostError>
+ditchddos-l7/src/static_host/mod.rs:411 func http_date | fn http_date(unix_secs: u64) -> Option<String>
+ditchddos-l7/src/static_host/mod.rs:425 type Opened | type Opened = (std::fs::File, std::fs::Metadata, bool);
+ditchddos-l7/src/static_host/mod.rs:427 func regular_file | fn regular_file( file: std::fs::File, meta: std::fs::Metadata, sanitized: &SanitizedPath, ) -> Result<Opened, StaticHostError>
+ditchddos-l7/src/static_host/mod.rs:446 func open_beneath | fn open_beneath(root: &Path, sanitized: &SanitizedPath) -> Result<Option<Opened>, StaticHostError>
+ditchddos-l7/src/static_host/mod.rs:536 struct OpenRoot | struct OpenRoot
+ditchddos-l7/src/static_host/mod.rs:545 func root_descriptor | fn root_descriptor(root: &Path) -> io::Result<Arc<OpenRoot>>
+ditchddos-l7/src/static_host/mod.rs:561 func open_beneath | fn open_beneath(_: &Path, _: &SanitizedPath) -> Result<Option<Opened>, StaticHostError>
+ditchddos-l7/src/static_host/mod.rs:569 func open_canonical | fn open_canonical(root_dir: &Path, sanitized: &SanitizedPath) -> Result<Opened, StaticHostError>
+ditchddos-l7/src/static_host/mod.rs:588 func open_without_links | fn open_without_links( canonical_root: &Path, canonical: &Path, ) -> Result<(std::fs::File, std::fs::Metadata), StaticHostError>
+ditchddos-l7/src/static_host/mod.rs:641 func canonical_root | fn canonical_root(root: &Path) -> Result<Arc<Path>, StaticHostError>
+ditchddos-l7/src/static_host/mod.rs:656 struct RootCache | struct RootCache<T: ?Sized>
+ditchddos-l7/src/static_host/mod.rs:658 type Roots | type Roots<T> = HashMap<PathBuf, (Arc<T>, Instant)>;
+ditchddos-l7/src/static_host/mod.rs:661 method RootCache.new | const fn new() -> Self
+ditchddos-l7/src/static_host/mod.rs:665 method RootCache.get_or_load | fn get_or_load<E>( &self, root: &Path, load: impl FnOnce() -> Result<Arc<T>, E>, ) -> Result<Arc<T>, E>
+ditchddos-l7/src/static_host/mod.rs:688 func map_io_error | fn map_io_error(err: io::Error) -> StaticHostError
+ditchddos-l7/src/static_host/mod.rs:696 func map_static_error | fn map_static_error(err: &StaticHostError) -> Response<RespBody>
+ditchddos-l7/src/static_host/mod.rs:712 func method_not_allowed_response | fn method_not_allowed_response() -> Response<RespBody>
+ditchddos-l7/src/static_host/mod.rs:721 struct StaticFileBody | struct StaticFileBody
+ditchddos-l7/src/static_host/mod.rs:730 method StaticFileBody.new | fn new( file: std::fs::File, file_len: u64, descriptor: crate::server::ClientDescriptor, ) -> Self
+ditchddos-l7/src/static_host/mod.rs:746 type StaticFileBody.Data | type Data = Bytes;
+ditchddos-l7/src/static_host/mod.rs:747 type StaticFileBody.Error | type Error = BodyError;
+ditchddos-l7/src/static_host/mod.rs:749 method StaticFileBody.poll_frame | fn poll_frame( self: Pin<&mut Self>, cx: &mut Context<'_>, ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>>
+ditchddos-l7/src/static_host/mod.rs:784 method StaticFileBody.is_end_stream | fn is_end_stream(&self) -> bool
+ditchddos-l7/src/static_host/mod.rs:788 method StaticFileBody.size_hint | fn size_hint(&self) -> SizeHint
+ditchddos-l7/src/static_host/mod.rs:796 module tests | mod tests
+ditchddos-l7/src/static_host/mod.rs:801 func tests.sanitizer_blocks_raw_and_encoded_traversal_vectors test | fn sanitizer_blocks_raw_and_encoded_traversal_vectors()
+ditchddos-l7/src/static_host/mod.rs:841 func tests.dot_files_are_never_served_but_well_known_is test | fn dot_files_are_never_served_but_well_known_is()
+ditchddos-l7/src/static_host/mod.rs:865 func tests.find test | fn find( root: &Path, path: &str, _: &[(http::HeaderName, &str)], ) -> Result<Found, StaticHostError>
+ditchddos-l7/src/static_host/mod.rs:873 func tests.not_modified test | fn not_modified(found: &Found, conditions: &[(http::HeaderName, &str)]) -> bool
+ditchddos-l7/src/static_host/mod.rs:888 func tests.validators_answer_conditional_requests_without_reading_the_file test | fn validators_answer_conditional_requests_without_reading_the_file()
+ditchddos-l7/src/static_host/mod.rs:923 func tests.served_files_carry_the_same_headers_from_disk_and_from_ram test | async fn served_files_carry_the_same_headers_from_disk_and_from_ram()
+ditchddos-l7/src/static_host/mod.rs:1025 func tests.a_small_file_is_gzipped_once_for_the_clients_that_take_it test | async fn a_small_file_is_gzipped_once_for_the_clients_that_take_it()
+ditchddos-l7/src/static_host/mod.rs:1112 func tests.http_dates_use_the_fixed_format test | fn http_dates_use_the_fixed_format()
+ditchddos-l7/src/static_host/mod.rs:1120 func tests.large_files_stream_and_directories_serve_their_index test | fn large_files_stream_and_directories_serve_their_index()
+ditchddos-l7/src/static_host/mod.rs:1153 func tests.links_are_followed_only_inside_the_root_and_special_files_are_refused test | fn links_are_followed_only_inside_the_root_and_special_files_are_refused()
+ditchddos-l7/src/static_host/mod.rs:1201 func tests.own_files_are_never_served_from_a_root_that_holds_them test | fn own_files_are_never_served_from_a_root_that_holds_them()
+ditchddos-l7/src/static_host/mod.rs:1236 func tests.canonical_reopen_refuses_a_component_swapped_for_a_link test | fn canonical_reopen_refuses_a_component_swapped_for_a_link()
 ditchddos-l7/src/streams/header.rs:6 const V2_SIGNATURE | const V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
 ditchddos-l7/src/streams/header.rs:9 func paired | fn paired(client: SocketAddr, local: SocketAddr) -> (IpAddr, IpAddr)
 ditchddos-l7/src/streams/header.rs:22 func v1 | pub(super) fn v1(client: SocketAddr, local: SocketAddr) -> Vec<u8>
@@ -9375,56 +9416,80 @@ ditchddos-l7/src/streams/mod.rs:6 module udp | mod udp;
 ditchddos-l7/src/streams/mod.rs:26 const RETRY | const RETRY: Duration = Duration::from_secs(10);
 ditchddos-l7/src/streams/mod.rs:28 const BACKEND_REST | const BACKEND_REST: Duration = Duration::from_secs(10);
 ditchddos-l7/src/streams/mod.rs:30 const MAX_COUNTED_CLIENTS | const MAX_COUNTED_CLIENTS: usize = 1 << 16;
-ditchddos-l7/src/streams/mod.rs:33 enum Outcome | pub(crate) enum Outcome
-ditchddos-l7/src/streams/mod.rs:43 const Outcome.ALL | pub(crate) const ALL: [Self; 6] = [ Self::Accepted, Self::Banned, Self::Source, Self::Limit, Self::Rate, Self::Backend, ];
-ditchddos-l7/src/streams/mod.rs:52 method Outcome.as_str | pub(crate) const fn as_str(self) -> &'static str
-ditchddos-l7/src/streams/mod.rs:66 struct Counters | pub(crate) struct Counters
-ditchddos-l7/src/streams/mod.rs:75 method Counters.count | pub(crate) fn count(&self, outcome: Outcome)
-ditchddos-l7/src/streams/mod.rs:79 method Counters.outcome | pub(crate) fn outcome(&self, outcome: Outcome) -> u64
-ditchddos-l7/src/streams/mod.rs:83 method Counters.set_error | fn set_error(&self, error: Option<String>)
-ditchddos-l7/src/streams/mod.rs:90 var COUNTERS | static COUNTERS: LazyLock<DashMap<String, Arc<Counters>>> = LazyLock::new(DashMap::new);
-ditchddos-l7/src/streams/mod.rs:92 func counters | fn counters(name: &str) -> Arc<Counters>
-ditchddos-l7/src/streams/mod.rs:97 func running_counters | pub(crate) fn running_counters( config: &crate::config::DitchConfig, ) -> Vec<(String, Arc<Counters>)>
-ditchddos-l7/src/streams/mod.rs:112 struct StreamStatus | pub struct StreamStatus
-ditchddos-l7/src/streams/mod.rs:123 func status | pub fn status(config: &crate::config::DitchConfig) -> BTreeMap<String, StreamStatus>
-ditchddos-l7/src/streams/mod.rs:142 struct Sources | struct Sources
-ditchddos-l7/src/streams/mod.rs:149 method Sources.new | fn new(sources: &TargetSources) -> Self
-ditchddos-l7/src/streams/mod.rs:165 method Sources.is_empty | fn is_empty(&self) -> bool
-ditchddos-l7/src/streams/mod.rs:169 method Sources.hold | fn hold(&self, ip: IpAddr, sets: Option<&IpSetLookup<'_>>) -> bool
-ditchddos-l7/src/streams/mod.rs:186 struct Backend | struct Backend
-ditchddos-l7/src/streams/mod.rs:193 method Backend.rests | fn rests(&self) -> bool
-ditchddos-l7/src/streams/mod.rs:199 method Backend.answered | fn answered(&self, answered: bool)
-ditchddos-l7/src/streams/mod.rs:207 struct Stream | struct Stream
-ditchddos-l7/src/streams/mod.rs:225 struct Place | struct Place
-ditchddos-l7/src/streams/mod.rs:231 method Place.drop | fn drop(&mut self)
-ditchddos-l7/src/streams/mod.rs:244 method Stream.new | fn new(config: StreamConfig, shared: &Shared) -> Self
-ditchddos-l7/src/streams/mod.rs:271 method Stream.admit | fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Place>
-ditchddos-l7/src/streams/mod.rs:281 method Stream.is_banned | fn is_banned(&self, ip: IpAddr) -> bool
-ditchddos-l7/src/streams/mod.rs:292 method Stream.judge | fn judge(self: &Arc<Self>, ip: IpAddr) -> Result<Place, Outcome>
-ditchddos-l7/src/streams/mod.rs:327 method Stream.within_rate | fn within_rate(&self, client: IpAddr) -> bool
-ditchddos-l7/src/streams/mod.rs:346 method Stream.sweep | fn sweep(&self)
-ditchddos-l7/src/streams/mod.rs:352 method Stream.backends_in_turn | fn backends_in_turn(&self) -> Vec<&Backend>
-ditchddos-l7/src/streams/mod.rs:362 method Stream.header | fn header(&self, client: SocketAddr, local: SocketAddr) -> Vec<u8>
-ditchddos-l7/src/streams/mod.rs:372 struct Shared | struct Shared
-ditchddos-l7/src/streams/mod.rs:378 struct Running | struct Running
-ditchddos-l7/src/streams/mod.rs:386 func spawn | pub(crate) fn spawn( engine: ConfigEngine, waf: WafEngine, ip_sets: Option<IpSetManager>, mut shutdown: watch::Receiver<bool>, ) -> JoinHandle<()>
-ditchddos-l7/src/streams/mod.rs:415 func stop | async fn stop(stream: Running)
-ditchddos-l7/src/streams/mod.rs:420 func reconcile | async fn reconcile( shared: &Shared, running: &mut BTreeMap<String, Running>, changed: &Arc<Notify>, )
-ditchddos-l7/src/streams/mod.rs:468 func start | fn start(shared: &Shared, config: &StreamConfig) -> std::io::Result<Running>
-ditchddos-l7/src/streams/tcp.rs:13 const PIECE | const PIECE: usize = 16 * 1024;
-ditchddos-l7/src/streams/tcp.rs:15 const BAN_CHECK | const BAN_CHECK: Duration = Duration::from_secs(10);
-ditchddos-l7/src/streams/tcp.rs:17 func serve | pub(super) async fn serve( stream: Arc<Stream>, listener: TcpListener, mut stop: watch::Receiver<bool>, )
-ditchddos-l7/src/streams/tcp.rs:42 func connect | async fn connect(stream: &Stream) -> Option<TcpStream>
-ditchddos-l7/src/streams/tcp.rs:71 func relay | async fn relay(place: Place, client: TcpStream)
-ditchddos-l7/src/streams/tcp.rs:130 func pass | async fn pass( mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin, bytes: &AtomicU64, touch: impl Fn(), ) -> io::Result<()>
-ditchddos-l7/src/streams/udp.rs:13 const MAX_DATAGRAM | const MAX_DATAGRAM: usize = 65_535;
-ditchddos-l7/src/streams/udp.rs:15 const QUEUE | const QUEUE: usize = 64;
-ditchddos-l7/src/streams/udp.rs:16 const BAN_CHECK | const BAN_CHECK: Duration = Duration::from_secs(10);
-ditchddos-l7/src/streams/udp.rs:18 type Sessions | type Sessions = Arc<DashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>;
-ditchddos-l7/src/streams/udp.rs:20 func serve | pub(super) async fn serve(stream: Arc<Stream>, socket: UdpSocket, mut stop: watch::Receiver<bool>)
-ditchddos-l7/src/streams/udp.rs:73 struct Session | struct Session
-ditchddos-l7/src/streams/udp.rs:80 func connect | async fn connect(stream: &Stream) -> Option<UdpSocket>
-ditchddos-l7/src/streams/udp.rs:112 method Session.run | async fn run(&self, queue: &mut mpsc::Receiver<Vec<u8>>)
+ditchddos-l7/src/streams/mod.rs:32 const MAX_UDP_SOCKETS | const MAX_UDP_SOCKETS: usize = 16;
+ditchddos-l7/src/streams/mod.rs:35 enum Outcome | pub(crate) enum Outcome
+ditchddos-l7/src/streams/mod.rs:45 const Outcome.ALL | pub(crate) const ALL: [Self; 6] = [ Self::Accepted, Self::Banned, Self::Source, Self::Limit, Self::Rate, Self::Backend, ];
+ditchddos-l7/src/streams/mod.rs:54 method Outcome.as_str | pub(crate) const fn as_str(self) -> &'static str
+ditchddos-l7/src/streams/mod.rs:68 struct Counters | pub(crate) struct Counters
+ditchddos-l7/src/streams/mod.rs:77 method Counters.count | pub(crate) fn count(&self, outcome: Outcome)
+ditchddos-l7/src/streams/mod.rs:81 method Counters.outcome | pub(crate) fn outcome(&self, outcome: Outcome) -> u64
+ditchddos-l7/src/streams/mod.rs:85 method Counters.set_error | fn set_error(&self, error: Option<String>)
+ditchddos-l7/src/streams/mod.rs:92 var COUNTERS | static COUNTERS: LazyLock<DashMap<String, Arc<Counters>>> = LazyLock::new(DashMap::new);
+ditchddos-l7/src/streams/mod.rs:94 func counters | fn counters(name: &str) -> Arc<Counters>
+ditchddos-l7/src/streams/mod.rs:99 func running_counters | pub(crate) fn running_counters( config: &crate::config::DitchConfig, ) -> Vec<(String, Arc<Counters>)>
+ditchddos-l7/src/streams/mod.rs:114 struct StreamStatus | pub struct StreamStatus
+ditchddos-l7/src/streams/mod.rs:125 func status | pub fn status(config: &crate::config::DitchConfig) -> BTreeMap<String, StreamStatus>
+ditchddos-l7/src/streams/mod.rs:144 struct Sources | struct Sources
+ditchddos-l7/src/streams/mod.rs:151 method Sources.new | fn new(sources: &TargetSources) -> Self
+ditchddos-l7/src/streams/mod.rs:167 method Sources.is_empty | fn is_empty(&self) -> bool
+ditchddos-l7/src/streams/mod.rs:171 method Sources.hold | fn hold(&self, ip: IpAddr, sets: Option<&IpSetLookup<'_>>) -> bool
+ditchddos-l7/src/streams/mod.rs:188 struct Backend | struct Backend
+ditchddos-l7/src/streams/mod.rs:195 method Backend.rests | fn rests(&self) -> bool
+ditchddos-l7/src/streams/mod.rs:201 method Backend.answered | fn answered(&self, answered: bool)
+ditchddos-l7/src/streams/mod.rs:209 struct Stream | struct Stream
+ditchddos-l7/src/streams/mod.rs:229 struct Place | struct Place
+ditchddos-l7/src/streams/mod.rs:235 method Place.drop | fn drop(&mut self)
+ditchddos-l7/src/streams/mod.rs:248 method Stream.new | fn new(config: StreamConfig, shared: &Shared) -> Self
+ditchddos-l7/src/streams/mod.rs:276 method Stream.admit | fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Place>
+ditchddos-l7/src/streams/mod.rs:282 method Stream.admit_or | fn admit_or(self: &Arc<Self>, ip: IpAddr, make_room: impl FnOnce() -> bool) -> Option<Place>
+ditchddos-l7/src/streams/mod.rs:292 method Stream.is_banned | fn is_banned(&self, ip: IpAddr) -> bool
+ditchddos-l7/src/streams/mod.rs:303 method Stream.judge | fn judge( self: &Arc<Self>, ip: IpAddr, make_room: impl FnOnce() -> bool, ) -> Result<Place, Outcome>
+ditchddos-l7/src/streams/mod.rs:342 method Stream.within_rate | fn within_rate(&self, client: IpAddr) -> bool
+ditchddos-l7/src/streams/mod.rs:369 method Stream.sweep | fn sweep(&self)
+ditchddos-l7/src/streams/mod.rs:380 method Stream.backends_in_turn | fn backends_in_turn(&self) -> Vec<&Backend>
+ditchddos-l7/src/streams/mod.rs:390 method Stream.header | fn header(&self, client: SocketAddr, local: SocketAddr) -> Vec<u8>
+ditchddos-l7/src/streams/mod.rs:400 struct Shared | struct Shared
+ditchddos-l7/src/streams/mod.rs:406 struct Running | struct Running
+ditchddos-l7/src/streams/mod.rs:414 func spawn | pub(crate) fn spawn( engine: ConfigEngine, waf: WafEngine, ip_sets: Option<IpSetManager>, mut shutdown: watch::Receiver<bool>, ) -> JoinHandle<()>
+ditchddos-l7/src/streams/mod.rs:443 func stop | async fn stop(stream: Running)
+ditchddos-l7/src/streams/mod.rs:448 func reconcile | async fn reconcile( shared: &Shared, running: &mut BTreeMap<String, Running>, changed: &Arc<Notify>, )
+ditchddos-l7/src/streams/mod.rs:496 func start | fn start(shared: &Shared, config: &StreamConfig) -> std::io::Result<Running>
+ditchddos-l7/src/streams/tcp.rs:15 const PIECE | const PIECE: usize = 16 * 1024;
+ditchddos-l7/src/streams/tcp.rs:16 const MAX_PIECE | const MAX_PIECE: usize = 128 * 1024;
+ditchddos-l7/src/streams/tcp.rs:18 const BAN_CHECK | const BAN_CHECK: Duration = Duration::from_secs(10);
+ditchddos-l7/src/streams/tcp.rs:20 func serve | pub(super) async fn serve( stream: Arc<Stream>, listener: TcpListener, mut stop: watch::Receiver<bool>, )
+ditchddos-l7/src/streams/tcp.rs:45 func connect | async fn connect(stream: &Stream) -> Option<TcpStream>
+ditchddos-l7/src/streams/tcp.rs:77 func relay | async fn relay(place: Place, client: TcpStream)
+ditchddos-l7/src/streams/tcp.rs:137 func pass | async fn pass( from: OwnedReadHalf, mut to: OwnedWriteHalf, bytes: &AtomicU64, touch: impl Fn(), ) -> io::Result<()>
+ditchddos-l7/src/streams/udp.rs:16 const MAX_DATAGRAM | const MAX_DATAGRAM: usize = 65_535;
+ditchddos-l7/src/streams/udp.rs:18 const QUEUE | const QUEUE: usize = 64;
+ditchddos-l7/src/streams/udp.rs:20 const BATCH | const BATCH: usize = 64;
+ditchddos-l7/src/streams/udp.rs:21 const BAN_CHECK | const BAN_CHECK: Duration = Duration::from_secs(10);
+ditchddos-l7/src/streams/udp.rs:25 const UNPROVEN_FOR | const UNPROVEN_FOR: Duration = Duration::from_millis(250);
+ditchddos-l7/src/streams/udp.rs:27 const MAX_LEAVING | const MAX_LEAVING: usize = 64;
+ditchddos-l7/src/streams/udp.rs:29 type Sessions | type Sessions = HashMap<SocketAddr, Arc<Link>, foldhash::fast::RandomState>;
+ditchddos-l7/src/streams/udp.rs:38 func serve | pub(super) async fn serve( stream: Arc<Stream>, sockets: Vec<UdpSocket>, stop: watch::Receiver<bool>, )
+ditchddos-l7/src/streams/udp.rs:56 func serve_socket | async fn serve_socket( stream: Arc<Stream>, socket: Arc<UdpSocket>, newcomers: Arc<Mutex<Newcomers>>, mut stop: watch::Receiver<bool>, )
+ditchddos-l7/src/streams/udp.rs:105 struct Table | struct Table
+ditchddos-l7/src/streams/udp.rs:116 struct Newcomers | struct Newcomers
+ditchddos-l7/src/streams/udp.rs:123 method Table.take | fn take(&mut self, client: SocketAddr, datagram: &[u8], now: Instant)
+ditchddos-l7/src/streams/udp.rs:150 method Table.newcomers | fn newcomers(&self) -> std::sync::MutexGuard<'_, Newcomers>
+ditchddos-l7/src/streams/udp.rs:156 method Table.ended | fn ended(&mut self, link: &Arc<Link>)
+ditchddos-l7/src/streams/udp.rs:174 method Newcomers.remember | fn remember(&mut self, link: &Arc<Link>, open: usize)
+ditchddos-l7/src/streams/udp.rs:183 method Newcomers.make_room | fn make_room(&mut self, now: Instant) -> bool
+ditchddos-l7/src/streams/udp.rs:207 struct Link | struct Link
+ditchddos-l7/src/streams/udp.rs:225 struct Ended | struct Ended<'a>
+ditchddos-l7/src/streams/udp.rs:228 method Ended.drop | fn drop(&mut self)
+ditchddos-l7/src/streams/udp.rs:234 method Link.new | fn new(client: SocketAddr, header: Vec<u8>, now: Instant) -> Self
+ditchddos-l7/src/streams/udp.rs:250 method Link.is_unproven | fn is_unproven(&self) -> bool
+ditchddos-l7/src/streams/udp.rs:254 method Link.touch | fn touch(&self, now: Instant)
+ditchddos-l7/src/streams/udp.rs:260 method Link.idle_at | fn idle_at(&self, idle: Duration) -> Instant
+ditchddos-l7/src/streams/udp.rs:265 method Link.forward | fn forward(&self, datagram: &[u8], now: Instant, stream: &Stream) -> bool
+ditchddos-l7/src/streams/udp.rs:288 method Link.send | fn send(&self, backend: &UdpSocket, datagram: &[u8], stream: &Stream)
+ditchddos-l7/src/streams/udp.rs:303 method Link.connected | fn connected(&self, backend: UdpSocket, stream: &Stream) -> Option<&UdpSocket>
+ditchddos-l7/src/streams/udp.rs:314 func connect | async fn connect(stream: &Stream) -> Option<UdpSocket>
+ditchddos-l7/src/streams/udp.rs:352 func run | async fn run(place: &Place, link: &Link, socket: &UdpSocket)
+ditchddos-l7/src/streams/udp.rs:411 func answer | fn answer( link: &Link, backend: &UdpSocket, socket: &UdpSocket, stream: &Stream, ) -> Option<Vec<u8>>
 ditchddos-l7/src/striped.rs:6 const MAX_STRIPES | const MAX_STRIPES: usize = 16;
 ditchddos-l7/src/striped.rs:8 func stripe_count | fn stripe_count() -> usize
 ditchddos-l7/src/striped.rs:16 func thread_stripe | fn thread_stripe() -> usize
@@ -10046,22 +10111,22 @@ ditchddos-l7/src/tls/mod.rs:3 module ja4 | pub mod ja4;
 ditchddos-l7/src/tls/mod.rs:4 module policy | pub mod policy;
 ditchddos-l7/src/tls/mod.rs:5 module renewal | mod renewal;
 ditchddos-l7/src/tls/mod.rs:6 module responder | mod responder;
-ditchddos-l7/src/tls/mod.rs:33 var PROVIDER | static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-ditchddos-l7/src/tls/mod.rs:36 const X25519_MLKEM768 | pub const X25519_MLKEM768: u16 = 0x11ec;
-ditchddos-l7/src/tls/mod.rs:42 func init_crypto_provider | pub fn init_crypto_provider(post_quantum: bool) -> bool
-ditchddos-l7/src/tls/mod.rs:46 func build_provider | fn build_provider(post_quantum: bool) -> Arc<CryptoProvider>
-ditchddos-l7/src/tls/mod.rs:60 func offers_post_quantum | fn offers_post_quantum(provider: &CryptoProvider) -> bool
-ditchddos-l7/src/tls/mod.rs:69 func crypto_provider | pub fn crypto_provider() -> Arc<CryptoProvider>
-ditchddos-l7/src/tls/mod.rs:74 func post_quantum_active | pub fn post_quantum_active() -> bool
-ditchddos-l7/src/tls/mod.rs:81 func chosen_key_exchange | pub fn chosen_key_exchange(client_groups: &[u16]) -> Option<u16>
-ditchddos-l7/src/tls/mod.rs:92 func system_root_store | pub(crate) fn system_root_store() -> rustls::RootCertStore
-ditchddos-l7/src/tls/mod.rs:104 struct AcceptAnyServerCert | pub(crate) struct AcceptAnyServerCert;
-ditchddos-l7/src/tls/mod.rs:107 method AcceptAnyServerCert.verify_server_cert | fn verify_server_cert( &self, _end_entity: &rustls::pki_types::CertificateDer<'_>, _intermediates: &[rustls::pki_types::CertificateDer<'_>], _server_name: &rustls::pki_types::Serv…
-ditchddos-l7/src/tls/mod.rs:118 method AcceptAnyServerCert.verify_tls12_signature | fn verify_tls12_signature( &self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct, ) -> Result<rustls::client::danger::HandshakeS…
-ditchddos-l7/src/tls/mod.rs:132 method AcceptAnyServerCert.verify_tls13_signature | fn verify_tls13_signature( &self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct, ) -> Result<rustls::client::danger::HandshakeS…
-ditchddos-l7/src/tls/mod.rs:146 method AcceptAnyServerCert.supported_verify_schemes | fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme>
-ditchddos-l7/src/tls/mod.rs:154 module tests | mod tests
-ditchddos-l7/src/tls/mod.rs:158 func tests.the_hybrid_group_comes_first_and_follows_the_client_order test | fn the_hybrid_group_comes_first_and_follows_the_client_order()
+ditchddos-l7/src/tls/mod.rs:32 var PROVIDER | static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+ditchddos-l7/src/tls/mod.rs:35 const X25519_MLKEM768 | pub const X25519_MLKEM768: u16 = 0x11ec;
+ditchddos-l7/src/tls/mod.rs:41 func init_crypto_provider | pub fn init_crypto_provider(post_quantum: bool) -> bool
+ditchddos-l7/src/tls/mod.rs:45 func build_provider | fn build_provider(post_quantum: bool) -> Arc<CryptoProvider>
+ditchddos-l7/src/tls/mod.rs:59 func offers_post_quantum | fn offers_post_quantum(provider: &CryptoProvider) -> bool
+ditchddos-l7/src/tls/mod.rs:68 func crypto_provider | pub fn crypto_provider() -> Arc<CryptoProvider>
+ditchddos-l7/src/tls/mod.rs:73 func post_quantum_active | pub fn post_quantum_active() -> bool
+ditchddos-l7/src/tls/mod.rs:80 func chosen_key_exchange | pub fn chosen_key_exchange(client_groups: &[u16]) -> Option<u16>
+ditchddos-l7/src/tls/mod.rs:91 func system_root_store | pub(crate) fn system_root_store() -> rustls::RootCertStore
+ditchddos-l7/src/tls/mod.rs:103 struct AcceptAnyServerCert | pub(crate) struct AcceptAnyServerCert;
+ditchddos-l7/src/tls/mod.rs:106 method AcceptAnyServerCert.verify_server_cert | fn verify_server_cert( &self, _end_entity: &rustls::pki_types::CertificateDer<'_>, _intermediates: &[rustls::pki_types::CertificateDer<'_>], _server_name: &rustls::pki_types::Serv…
+ditchddos-l7/src/tls/mod.rs:117 method AcceptAnyServerCert.verify_tls12_signature | fn verify_tls12_signature( &self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct, ) -> Result<rustls::client::danger::HandshakeS…
+ditchddos-l7/src/tls/mod.rs:131 method AcceptAnyServerCert.verify_tls13_signature | fn verify_tls13_signature( &self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct, ) -> Result<rustls::client::danger::HandshakeS…
+ditchddos-l7/src/tls/mod.rs:145 method AcceptAnyServerCert.supported_verify_schemes | fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme>
+ditchddos-l7/src/tls/mod.rs:153 module tests | mod tests
+ditchddos-l7/src/tls/mod.rs:157 func tests.the_hybrid_group_comes_first_and_follows_the_client_order test | fn the_hybrid_group_comes_first_and_follows_the_client_order()
 ditchddos-l7/src/tls/policy.rs:20 enum TlsProtocolVersion | pub enum TlsProtocolVersion
 ditchddos-l7/src/tls/policy.rs:27 method TlsProtocolVersion.from_rustls | pub const fn from_rustls(version: ProtocolVersion) -> Option<Self>
 ditchddos-l7/src/tls/policy.rs:36 method TlsProtocolVersion.is_permitted_by | pub const fn is_permitted_by(self, protocols: &ProtocolConfig) -> bool
@@ -10090,32 +10155,33 @@ ditchddos-l7/src/tls/policy.rs:294 struct RejectAllCertResolver | struct RejectA
 ditchddos-l7/src/tls/policy.rs:297 method RejectAllCertResolver.resolve | fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>>
 ditchddos-l7/src/tls/policy.rs:302 func policies_compatible | const fn policies_compatible(domain: TlsVersionPolicy, scope: TlsVersionPolicy) -> bool
 ditchddos-l7/src/tls/policy.rs:318 func client_offers_tls13_cipher | fn client_offers_tls13_cipher(suites: &[rustls::CipherSuite]) -> bool
-ditchddos-l7/src/tls/policy.rs:325 enum TlsPolicyRejection | pub enum TlsPolicyRejection
-ditchddos-l7/src/tls/policy.rs:334 struct TlsPolicyMatrix | pub struct TlsPolicyMatrix
-ditchddos-l7/src/tls/policy.rs:344 type GatedConfig | type GatedConfig = (String, Arc<rustls::ServerConfig>);
-ditchddos-l7/src/tls/policy.rs:347 func client_authorities | pub(crate) fn client_authorities<'c>( config: &'c crate::config::DitchConfig, domain: &str, ) -> Option<&'c str>
-ditchddos-l7/src/tls/policy.rs:361 method TlsPolicyMatrix.fmt | fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
-ditchddos-l7/src/tls/policy.rs:369 method TlsPolicyMatrix.build | pub fn build( config_engine: ConfigEngine, cert_registry: Arc<CertRegistry>, ) -> Result<Self, TlsError>
-ditchddos-l7/src/tls/policy.rs:457 method TlsPolicyMatrix.select_tcp_server_config | pub fn select_tcp_server_config( &self, sni: Option<&str>, parsed_hello: Option<&ParsedClientHello>, ) -> Result<(Arc<rustls::ServerConfig>, String), TlsPolicyRejection>
-ditchddos-l7/src/tls/policy.rs:524 method TlsPolicyMatrix.asking_for_certificate | fn asking_for_certificate( &self, base: &Arc<rustls::ServerConfig>, ver: EnabledTlsVersions, alpn: EnabledAlpn, domain: &str, ca_pem: &str, ) -> Arc<rustls::ServerConfig>
-ditchddos-l7/src/tls/policy.rs:568 method TlsPolicyMatrix.rejecting_tcp_config | pub fn rejecting_tcp_config(&self) -> Arc<rustls::ServerConfig>
-ditchddos-l7/src/tls/policy.rs:573 method TlsPolicyMatrix.quic_server_config | pub fn quic_server_config(&self) -> quinn::ServerConfig
-ditchddos-l7/src/tls/policy.rs:581 struct GenerationTicketer | struct GenerationTicketer
-ditchddos-l7/src/tls/policy.rs:589 method GenerationTicketer.fmt | fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
-ditchddos-l7/src/tls/policy.rs:595 method GenerationTicketer.new | fn new(cert_registry: Arc<CertRegistry>) -> Self
-ditchddos-l7/src/tls/policy.rs:603 method GenerationTicketer.current | fn current(&self) -> Option<Arc<dyn ProducesTickets>>
-ditchddos-l7/src/tls/policy.rs:620 method GenerationTicketer.enabled | fn enabled(&self) -> bool
-ditchddos-l7/src/tls/policy.rs:624 method GenerationTicketer.lifetime | fn lifetime(&self) -> u32
-ditchddos-l7/src/tls/policy.rs:628 method GenerationTicketer.encrypt | fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>>
-ditchddos-l7/src/tls/policy.rs:632 method GenerationTicketer.decrypt | fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>>
-ditchddos-l7/src/tls/policy.rs:638 struct GenerationSessionCache | struct GenerationSessionCache
-ditchddos-l7/src/tls/policy.rs:646 method GenerationSessionCache.fmt | fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
-ditchddos-l7/src/tls/policy.rs:654 method GenerationSessionCache.new | fn new(cert_registry: Arc<CertRegistry>, capacity: usize) -> Self
-ditchddos-l7/src/tls/policy.rs:665 method GenerationSessionCache.current_cache | fn current_cache(&self) -> Arc<dyn StoresServerSessions>
-ditchddos-l7/src/tls/policy.rs:682 method GenerationSessionCache.put | fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool
-ditchddos-l7/src/tls/policy.rs:686 method GenerationSessionCache.get | fn get(&self, key: &[u8]) -> Option<Vec<u8>>
-ditchddos-l7/src/tls/policy.rs:690 method GenerationSessionCache.take | fn take(&self, key: &[u8]) -> Option<Vec<u8>>
-ditchddos-l7/src/tls/policy.rs:694 method GenerationSessionCache.can_cache | fn can_cache(&self) -> bool
+ditchddos-l7/src/tls/policy.rs:325 type Selected | type Selected = (Arc<rustls::ServerConfig>, String, Option<Arc<str>>);
+ditchddos-l7/src/tls/policy.rs:328 enum TlsPolicyRejection | pub enum TlsPolicyRejection
+ditchddos-l7/src/tls/policy.rs:337 struct TlsPolicyMatrix | pub struct TlsPolicyMatrix
+ditchddos-l7/src/tls/policy.rs:347 type GatedConfig | type GatedConfig = (String, Arc<rustls::ServerConfig>);
+ditchddos-l7/src/tls/policy.rs:350 method TlsPolicyMatrix.fmt | fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+ditchddos-l7/src/tls/policy.rs:358 method TlsPolicyMatrix.build | pub fn build( config_engine: ConfigEngine, cert_registry: Arc<CertRegistry>, ) -> Result<Self, TlsError>
+ditchddos-l7/src/tls/policy.rs:446 method TlsPolicyMatrix.select_tcp_server_config | pub fn select_tcp_server_config( &self, sni: Option<&str>, parsed_hello: Option<&ParsedClientHello>, ) -> Result<(Arc<rustls::ServerConfig>, String), TlsPolicyRejection>
+ditchddos-l7/src/tls/policy.rs:457 method TlsPolicyMatrix.select_with_authorities | pub(crate) fn select_with_authorities( &self, sni: Option<&str>, parsed_hello: Option<&ParsedClientHello>, ) -> Result<Selected, TlsPolicyRejection>
+ditchddos-l7/src/tls/policy.rs:527 method TlsPolicyMatrix.asking_for_certificate | fn asking_for_certificate( &self, base: &Arc<rustls::ServerConfig>, ver: EnabledTlsVersions, alpn: EnabledAlpn, domain: &str, ca_pem: &str, ) -> Arc<rustls::ServerConfig>
+ditchddos-l7/src/tls/policy.rs:571 method TlsPolicyMatrix.rejecting_tcp_config | pub fn rejecting_tcp_config(&self) -> Arc<rustls::ServerConfig>
+ditchddos-l7/src/tls/policy.rs:576 method TlsPolicyMatrix.quic_server_config | pub fn quic_server_config(&self) -> quinn::ServerConfig
+ditchddos-l7/src/tls/policy.rs:584 struct GenerationTicketer | struct GenerationTicketer
+ditchddos-l7/src/tls/policy.rs:592 method GenerationTicketer.fmt | fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+ditchddos-l7/src/tls/policy.rs:598 method GenerationTicketer.new | fn new(cert_registry: Arc<CertRegistry>) -> Self
+ditchddos-l7/src/tls/policy.rs:606 method GenerationTicketer.current | fn current(&self) -> Option<Arc<dyn ProducesTickets>>
+ditchddos-l7/src/tls/policy.rs:623 method GenerationTicketer.enabled | fn enabled(&self) -> bool
+ditchddos-l7/src/tls/policy.rs:627 method GenerationTicketer.lifetime | fn lifetime(&self) -> u32
+ditchddos-l7/src/tls/policy.rs:631 method GenerationTicketer.encrypt | fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>>
+ditchddos-l7/src/tls/policy.rs:635 method GenerationTicketer.decrypt | fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>>
+ditchddos-l7/src/tls/policy.rs:641 struct GenerationSessionCache | struct GenerationSessionCache
+ditchddos-l7/src/tls/policy.rs:649 method GenerationSessionCache.fmt | fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+ditchddos-l7/src/tls/policy.rs:657 method GenerationSessionCache.new | fn new(cert_registry: Arc<CertRegistry>, capacity: usize) -> Self
+ditchddos-l7/src/tls/policy.rs:668 method GenerationSessionCache.current_cache | fn current_cache(&self) -> Arc<dyn StoresServerSessions>
+ditchddos-l7/src/tls/policy.rs:685 method GenerationSessionCache.put | fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool
+ditchddos-l7/src/tls/policy.rs:689 method GenerationSessionCache.get | fn get(&self, key: &[u8]) -> Option<Vec<u8>>
+ditchddos-l7/src/tls/policy.rs:693 method GenerationSessionCache.take | fn take(&self, key: &[u8]) -> Option<Vec<u8>>
+ditchddos-l7/src/tls/policy.rs:697 method GenerationSessionCache.can_cache | fn can_cache(&self) -> bool
 ditchddos-l7/src/tls/renewal.rs:7 const HOUR | const HOUR: Duration = Duration::from_secs(3600);
 ditchddos-l7/src/tls/renewal.rs:8 const DAY | const DAY: Duration = Duration::from_secs(86_400);
 ditchddos-l7/src/tls/renewal.rs:10 const FIRST_RETRY | pub(super) const FIRST_RETRY: Duration = HOUR;
@@ -10457,69 +10523,69 @@ ditchddos-l7/src/waf/decoy.rs:31 enum Bait | pub enum Bait
 ditchddos-l7/src/waf/decoy.rs:48 method Decoy.rule_id | pub const fn rule_id(self) -> &'static str
 ditchddos-l7/src/waf/decoy.rs:61 func choose | pub fn choose( config: DecoyConfig, path: &str, decision: Option<&WafDecision>, ai_crawler: impl FnOnce() -> bool, ) -> Option<Decoy>
 ditchddos-l7/src/waf/decoy.rs:90 func bait_for | pub fn bait_for(path: &str) -> Option<Bait>
-ditchddos-l7/src/waf/decoy.rs:135 func respond | pub fn respond( decoy: Decoy, req: &Request<ReqBody>, host: &str, tarpit_secs: u32, ) -> (Response<RespBody>, WafDecision)
-ditchddos-l7/src/waf/decoy.rs:176 module tarpit | mod tarpit
-ditchddos-l7/src/waf/decoy.rs:191 const tarpit.MAX_HELD | const MAX_HELD: usize = 512;
-ditchddos-l7/src/waf/decoy.rs:192 const tarpit.PIECES_PER_SEC | const PIECES_PER_SEC: u32 = 2;
-ditchddos-l7/src/waf/decoy.rs:193 const tarpit.MIN_PIECE | const MIN_PIECE: usize = 8;
-ditchddos-l7/src/waf/decoy.rs:195 var tarpit.HELD | static HELD: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(MAX_HELD)));
-ditchddos-l7/src/waf/decoy.rs:197 func tarpit.body | pub(super) fn body(bytes: Vec<u8>, secs: u32) -> RespBody
-ditchddos-l7/src/waf/decoy.rs:218 func tarpit.held | pub(super) fn held() -> usize
-ditchddos-l7/src/waf/decoy.rs:222 struct tarpit.Drip | struct Drip
-ditchddos-l7/src/waf/decoy.rs:231 type Drip.Data | type Data = Bytes;
-ditchddos-l7/src/waf/decoy.rs:232 type Drip.Error | type Error = BodyError;
-ditchddos-l7/src/waf/decoy.rs:234 method Drip.poll_frame | fn poll_frame( mut self: Pin<&mut Self>, cx: &mut Context<'_>, ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>>
-ditchddos-l7/src/waf/decoy.rs:253 method Drip.is_end_stream | fn is_end_stream(&self) -> bool
-ditchddos-l7/src/waf/decoy.rs:257 method Drip.size_hint | fn size_hint(&self) -> SizeHint
-ditchddos-l7/src/waf/decoy.rs:264 struct Rng | struct Rng
-ditchddos-l7/src/waf/decoy.rs:267 method Rng.for_request | fn for_request(host: &str, path: &str) -> Self
-ditchddos-l7/src/waf/decoy.rs:275 method Rng.next | fn next(&mut self) -> u64
-ditchddos-l7/src/waf/decoy.rs:283 method Rng.below | fn below(&mut self, n: usize) -> usize
-ditchddos-l7/src/waf/decoy.rs:287 method Rng.range | fn range(&mut self, low: usize, high: usize) -> usize
-ditchddos-l7/src/waf/decoy.rs:291 method Rng.pick | fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str
-ditchddos-l7/src/waf/decoy.rs:295 method Rng.chars | fn chars(&mut self, alphabet: &[u8], len: usize) -> String
-ditchddos-l7/src/waf/decoy.rs:302 const ALNUM | const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-ditchddos-l7/src/waf/decoy.rs:303 const UPPER32 | const UPPER32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-ditchddos-l7/src/waf/decoy.rs:304 const BASE64 | const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-ditchddos-l7/src/waf/decoy.rs:305 const HEX | const HEX: &[u8] = b"0123456789abcdef";
-ditchddos-l7/src/waf/decoy.rs:306 const PASSWORD | const PASSWORD: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!#%*+=?@^_";
-ditchddos-l7/src/waf/decoy.rs:307 const BCRYPT | const BCRYPT: &[u8] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-ditchddos-l7/src/waf/decoy.rs:310 func site_name | fn site_name(host: &str) -> String
-ditchddos-l7/src/waf/decoy.rs:325 func private_ip | fn private_ip(rng: &mut Rng) -> String
-ditchddos-l7/src/waf/decoy.rs:334 func bait_file | fn bait_file(bait: Bait, host: &str, rng: &mut Rng) -> (&'static str, Vec<u8>)
-ditchddos-l7/src/waf/decoy.rs:420 func dotenv | fn dotenv(site: &str, host: &str, db_user: &str, db_password: &str, rng: &mut Rng) -> String
-ditchddos-l7/src/waf/decoy.rs:460 func wp_config | fn wp_config(site: &str, db_user: &str, db_password: &str, rng: &mut Rng) -> String
-ditchddos-l7/src/waf/decoy.rs:489 func sql_dump | fn sql_dump(site: &str, host: &str, rng: &mut Rng) -> String
-ditchddos-l7/src/waf/decoy.rs:521 const FIRST_NAMES | const FIRST_NAMES: &[&str] = &[ "anna", "jan", "maria", "piotr", "kasia", "tomasz", "ewa", "michal", "john", "emma", "lucas", "olivia", "noah", "sofia", "liam", "mia", "adam", "ju…
-ditchddos-l7/src/waf/decoy.rs:525 const LAST_NAMES | const LAST_NAMES: &[&str] = &[ "nowak", "kowalski", "wisniewska", "smith", "jones", "miller", "garcia", "muller", "schmidt", "novak", "dvorak", "rossi", "martin", "bernard", "lewa…
-ditchddos-l7/src/waf/decoy.rs:544 const ADJECTIVES | const ADJECTIVES: &[&str] = &[ "adaptive", "ancient", "asynchronous", "boundless", "calibrated", "coastal", "cognitive", "crystalline", "decentralized", "dormant", "emergent", "et…
-ditchddos-l7/src/waf/decoy.rs:586 const NOUNS | const NOUNS: &[&str] = &[ "archive", "algorithm", "basalt", "bureaucracy", "canal", "cathedral", "cipher", "compost", "constellation", "corridor", "dialect", "ecosystem", "estuary…
-ditchddos-l7/src/waf/decoy.rs:635 const VERBS | const VERBS: &[&str] = &[ "absorbs", "amplifies", "anticipates", "calibrates", "challenges", "complements", "constrains", "decodes", "destabilizes", "documents", "echoes", "enrich…
-ditchddos-l7/src/waf/decoy.rs:667 const OPENERS | const OPENERS: &[&str] = &[ "Historically,", "In practice,", "Moreover,", "As a result,", "Paradoxically,", "According to several accounts,", "In the long run,", "By contrast,", "…
-ditchddos-l7/src/waf/decoy.rs:681 const INSTITUTIONS | const INSTITUTIONS: &[&str] = &[ "Institute", "Foundation", "Observatory", "Consortium", "Society", "Laboratory", "Academy", ];
-ditchddos-l7/src/waf/decoy.rs:691 func noun_phrase | fn noun_phrase(rng: &mut Rng) -> String
-ditchddos-l7/src/waf/decoy.rs:695 func sentence | fn sentence(rng: &mut Rng) -> String
-ditchddos-l7/src/waf/decoy.rs:743 func base_verb | fn base_verb(verb: &str) -> &str
-ditchddos-l7/src/waf/decoy.rs:753 func capitalize | fn capitalize(word: &str) -> String
-ditchddos-l7/src/waf/decoy.rs:760 func plural | fn plural(noun: &str) -> String
-ditchddos-l7/src/waf/decoy.rs:772 func slug | fn slug(rng: &mut Rng) -> String
-ditchddos-l7/src/waf/decoy.rs:782 func labyrinth_page | fn labyrinth_page(path: &str, rng: &mut Rng) -> String
-ditchddos-l7/src/waf/decoy.rs:830 module tests | mod tests
-ditchddos-l7/src/waf/decoy.rs:834 func tests.request test | fn request(path: &str) -> Request<ReqBody>
-ditchddos-l7/src/waf/decoy.rs:841 func tests.on test | fn on() -> DecoyConfig
-ditchddos-l7/src/waf/decoy.rs:849 func tests.decision test | fn decision(rule_id: &'static str, verdict: WafVerdict) -> WafDecision
-ditchddos-l7/src/waf/decoy.rs:853 const tests.DROP test | const DROP: WafVerdict = WafVerdict::Drop { status: StatusCode::FORBIDDEN, };
-ditchddos-l7/src/waf/decoy.rs:858 func tests.verbs_agree_with_a_plural_subject test | fn verbs_agree_with_a_plural_subject()
-ditchddos-l7/src/waf/decoy.rs:865 func tests.probes_are_told_apart_by_what_they_look_for test | fn probes_are_told_apart_by_what_they_look_for()
-ditchddos-l7/src/waf/decoy.rs:900 func tests.bait_replaces_what_a_request_is_but_never_a_ban_list_or_limit test | fn bait_replaces_what_a_request_is_but_never_a_ban_list_or_limit()
-ditchddos-l7/src/waf/decoy.rs:942 func tests.only_a_stopped_ai_crawler_enters_the_labyrinth test | fn only_a_stopped_ai_crawler_enters_the_labyrinth()
-ditchddos-l7/src/waf/decoy.rs:976 func tests.an_expression_rule_leads_only_ai_crawlers_into_the_labyrinth test | fn an_expression_rule_leads_only_ai_crawlers_into_the_labyrinth()
-ditchddos-l7/src/waf/decoy.rs:991 func tests.body_of test | async fn body_of(resp: Response<RespBody>) -> String
-ditchddos-l7/src/waf/decoy.rs:998 func tests.a_bait_file_is_the_same_on_every_ask_and_differs_by_site test | async fn a_bait_file_is_the_same_on_every_ask_and_differs_by_site()
-ditchddos-l7/src/waf/decoy.rs:1019 func tests.every_bait_answers_with_something test | async fn every_bait_answers_with_something()
-ditchddos-l7/src/waf/decoy.rs:1040 func tests.the_labyrinth_links_only_to_more_of_itself test | async fn the_labyrinth_links_only_to_more_of_itself()
-ditchddos-l7/src/waf/decoy.rs:1063 func tests.a_tarpit_spreads_the_answer_over_time_and_keeps_it_whole test | async fn a_tarpit_spreads_the_answer_over_time_and_keeps_it_whole()
-ditchddos-l7/src/waf/decoy.rs:1079 func tests.head_requests_get_no_body test | async fn head_requests_get_no_body()
+ditchddos-l7/src/waf/decoy.rs:146 func respond | pub fn respond( decoy: Decoy, req: &Request<ReqBody>, host: &str, tarpit_secs: u32, ) -> (Response<RespBody>, WafDecision)
+ditchddos-l7/src/waf/decoy.rs:187 module tarpit | mod tarpit
+ditchddos-l7/src/waf/decoy.rs:202 const tarpit.MAX_HELD | const MAX_HELD: usize = 512;
+ditchddos-l7/src/waf/decoy.rs:203 const tarpit.PIECES_PER_SEC | const PIECES_PER_SEC: u32 = 2;
+ditchddos-l7/src/waf/decoy.rs:204 const tarpit.MIN_PIECE | const MIN_PIECE: usize = 8;
+ditchddos-l7/src/waf/decoy.rs:206 var tarpit.HELD | static HELD: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(MAX_HELD)));
+ditchddos-l7/src/waf/decoy.rs:208 func tarpit.body | pub(super) fn body(bytes: Vec<u8>, secs: u32) -> RespBody
+ditchddos-l7/src/waf/decoy.rs:229 func tarpit.held | pub(super) fn held() -> usize
+ditchddos-l7/src/waf/decoy.rs:233 struct tarpit.Drip | struct Drip
+ditchddos-l7/src/waf/decoy.rs:242 type Drip.Data | type Data = Bytes;
+ditchddos-l7/src/waf/decoy.rs:243 type Drip.Error | type Error = BodyError;
+ditchddos-l7/src/waf/decoy.rs:245 method Drip.poll_frame | fn poll_frame( mut self: Pin<&mut Self>, cx: &mut Context<'_>, ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>>
+ditchddos-l7/src/waf/decoy.rs:264 method Drip.is_end_stream | fn is_end_stream(&self) -> bool
+ditchddos-l7/src/waf/decoy.rs:268 method Drip.size_hint | fn size_hint(&self) -> SizeHint
+ditchddos-l7/src/waf/decoy.rs:275 struct Rng | struct Rng
+ditchddos-l7/src/waf/decoy.rs:278 method Rng.for_request | fn for_request(host: &str, path: &str) -> Self
+ditchddos-l7/src/waf/decoy.rs:286 method Rng.next | fn next(&mut self) -> u64
+ditchddos-l7/src/waf/decoy.rs:294 method Rng.below | fn below(&mut self, n: usize) -> usize
+ditchddos-l7/src/waf/decoy.rs:298 method Rng.range | fn range(&mut self, low: usize, high: usize) -> usize
+ditchddos-l7/src/waf/decoy.rs:302 method Rng.pick | fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str
+ditchddos-l7/src/waf/decoy.rs:306 method Rng.chars | fn chars(&mut self, alphabet: &[u8], len: usize) -> String
+ditchddos-l7/src/waf/decoy.rs:313 const ALNUM | const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+ditchddos-l7/src/waf/decoy.rs:314 const UPPER32 | const UPPER32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+ditchddos-l7/src/waf/decoy.rs:315 const BASE64 | const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+ditchddos-l7/src/waf/decoy.rs:316 const HEX | const HEX: &[u8] = b"0123456789abcdef";
+ditchddos-l7/src/waf/decoy.rs:317 const PASSWORD | const PASSWORD: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!#%*+=?@^_";
+ditchddos-l7/src/waf/decoy.rs:318 const BCRYPT | const BCRYPT: &[u8] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+ditchddos-l7/src/waf/decoy.rs:321 func site_name | fn site_name(host: &str) -> String
+ditchddos-l7/src/waf/decoy.rs:336 func private_ip | fn private_ip(rng: &mut Rng) -> String
+ditchddos-l7/src/waf/decoy.rs:345 func bait_file | fn bait_file(bait: Bait, host: &str, rng: &mut Rng) -> (&'static str, Vec<u8>)
+ditchddos-l7/src/waf/decoy.rs:431 func dotenv | fn dotenv(site: &str, host: &str, db_user: &str, db_password: &str, rng: &mut Rng) -> String
+ditchddos-l7/src/waf/decoy.rs:471 func wp_config | fn wp_config(site: &str, db_user: &str, db_password: &str, rng: &mut Rng) -> String
+ditchddos-l7/src/waf/decoy.rs:500 func sql_dump | fn sql_dump(site: &str, host: &str, rng: &mut Rng) -> String
+ditchddos-l7/src/waf/decoy.rs:532 const FIRST_NAMES | const FIRST_NAMES: &[&str] = &[ "anna", "jan", "maria", "piotr", "kasia", "tomasz", "ewa", "michal", "john", "emma", "lucas", "olivia", "noah", "sofia", "liam", "mia", "adam", "ju…
+ditchddos-l7/src/waf/decoy.rs:536 const LAST_NAMES | const LAST_NAMES: &[&str] = &[ "nowak", "kowalski", "wisniewska", "smith", "jones", "miller", "garcia", "muller", "schmidt", "novak", "dvorak", "rossi", "martin", "bernard", "lewa…
+ditchddos-l7/src/waf/decoy.rs:555 const ADJECTIVES | const ADJECTIVES: &[&str] = &[ "adaptive", "ancient", "asynchronous", "boundless", "calibrated", "coastal", "cognitive", "crystalline", "decentralized", "dormant", "emergent", "et…
+ditchddos-l7/src/waf/decoy.rs:597 const NOUNS | const NOUNS: &[&str] = &[ "archive", "algorithm", "basalt", "bureaucracy", "canal", "cathedral", "cipher", "compost", "constellation", "corridor", "dialect", "ecosystem", "estuary…
+ditchddos-l7/src/waf/decoy.rs:646 const VERBS | const VERBS: &[&str] = &[ "absorbs", "amplifies", "anticipates", "calibrates", "challenges", "complements", "constrains", "decodes", "destabilizes", "documents", "echoes", "enrich…
+ditchddos-l7/src/waf/decoy.rs:678 const OPENERS | const OPENERS: &[&str] = &[ "Historically,", "In practice,", "Moreover,", "As a result,", "Paradoxically,", "According to several accounts,", "In the long run,", "By contrast,", "…
+ditchddos-l7/src/waf/decoy.rs:692 const INSTITUTIONS | const INSTITUTIONS: &[&str] = &[ "Institute", "Foundation", "Observatory", "Consortium", "Society", "Laboratory", "Academy", ];
+ditchddos-l7/src/waf/decoy.rs:702 func noun_phrase | fn noun_phrase(rng: &mut Rng) -> String
+ditchddos-l7/src/waf/decoy.rs:706 func sentence | fn sentence(rng: &mut Rng) -> String
+ditchddos-l7/src/waf/decoy.rs:754 func base_verb | fn base_verb(verb: &str) -> &str
+ditchddos-l7/src/waf/decoy.rs:764 func capitalize | fn capitalize(word: &str) -> String
+ditchddos-l7/src/waf/decoy.rs:771 func plural | fn plural(noun: &str) -> String
+ditchddos-l7/src/waf/decoy.rs:783 func slug | fn slug(rng: &mut Rng) -> String
+ditchddos-l7/src/waf/decoy.rs:793 func labyrinth_page | fn labyrinth_page(path: &str, rng: &mut Rng) -> String
+ditchddos-l7/src/waf/decoy.rs:841 module tests | mod tests
+ditchddos-l7/src/waf/decoy.rs:845 func tests.request test | fn request(path: &str) -> Request<ReqBody>
+ditchddos-l7/src/waf/decoy.rs:852 func tests.on test | fn on() -> DecoyConfig
+ditchddos-l7/src/waf/decoy.rs:860 func tests.decision test | fn decision(rule_id: &'static str, verdict: WafVerdict) -> WafDecision
+ditchddos-l7/src/waf/decoy.rs:864 const tests.DROP test | const DROP: WafVerdict = WafVerdict::Drop { status: StatusCode::FORBIDDEN, };
+ditchddos-l7/src/waf/decoy.rs:869 func tests.verbs_agree_with_a_plural_subject test | fn verbs_agree_with_a_plural_subject()
+ditchddos-l7/src/waf/decoy.rs:876 func tests.probes_are_told_apart_by_what_they_look_for test | fn probes_are_told_apart_by_what_they_look_for()
+ditchddos-l7/src/waf/decoy.rs:911 func tests.bait_replaces_what_a_request_is_but_never_a_ban_list_or_limit test | fn bait_replaces_what_a_request_is_but_never_a_ban_list_or_limit()
+ditchddos-l7/src/waf/decoy.rs:953 func tests.only_a_stopped_ai_crawler_enters_the_labyrinth test | fn only_a_stopped_ai_crawler_enters_the_labyrinth()
+ditchddos-l7/src/waf/decoy.rs:987 func tests.an_expression_rule_leads_only_ai_crawlers_into_the_labyrinth test | fn an_expression_rule_leads_only_ai_crawlers_into_the_labyrinth()
+ditchddos-l7/src/waf/decoy.rs:1002 func tests.body_of test | async fn body_of(resp: Response<RespBody>) -> String
+ditchddos-l7/src/waf/decoy.rs:1009 func tests.a_bait_file_is_the_same_on_every_ask_and_differs_by_site test | async fn a_bait_file_is_the_same_on_every_ask_and_differs_by_site()
+ditchddos-l7/src/waf/decoy.rs:1030 func tests.every_bait_answers_with_something test | async fn every_bait_answers_with_something()
+ditchddos-l7/src/waf/decoy.rs:1051 func tests.the_labyrinth_links_only_to_more_of_itself test | async fn the_labyrinth_links_only_to_more_of_itself()
+ditchddos-l7/src/waf/decoy.rs:1074 func tests.a_tarpit_spreads_the_answer_over_time_and_keeps_it_whole test | async fn a_tarpit_spreads_the_answer_over_time_and_keeps_it_whole()
+ditchddos-l7/src/waf/decoy.rs:1090 func tests.head_requests_get_no_body test | async fn head_requests_get_no_body()
 ditchddos-l7/src/waf/expression.rs:17 enum Suspect | enum Suspect
 ditchddos-l7/src/waf/expression.rs:24 enum Text | enum Text
 ditchddos-l7/src/waf/expression.rs:39 enum Check | enum Check
@@ -10603,81 +10669,84 @@ ditchddos-l7/src/waf/inject.rs:276 func tests.ordinary_input_passes_the_sql_filt
 ditchddos-l7/src/waf/inject.rs:296 func tests.common_xss_payloads_are_caught test | fn common_xss_payloads_are_caught()
 ditchddos-l7/src/waf/inject.rs:319 func tests.ordinary_input_passes_the_xss_filter test | fn ordinary_input_passes_the_xss_filter()
 ditchddos-l7/src/waf/inject.rs:337 func tests.comments_and_whitespace_collapse test | fn comments_and_whitespace_collapse()
-ditchddos-l7/src/waf/lfi.rs:11 var BUILTIN_TARGETS | static BUILTIN_TARGETS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| { include_str!("lfi_targets.txt") .lines() .filter(|line| !line.is_empty() && !line.starts_with('#')) .c…
-ditchddos-l7/src/waf/lfi.rs:18 var BUILTIN_MAX_LEN | static BUILTIN_MAX_LEN: LazyLock<usize> = LazyLock::new(|| { BUILTIN_TARGETS .iter() .map(|target| target.len()) .max() .unwrap_or(0) });
-ditchddos-l7/src/waf/lfi.rs:28 const BARE_TARGETS | const BARE_TARGETS: &[&str] = &["boot.ini", "win.ini", "system.ini"];
-ditchddos-l7/src/waf/lfi.rs:30 const WRAPPERS | const WRAPPERS: &[&str] = &[ "php://", "file:/", "phar://", "zip://", "expect://", "glob://", "compress.zlib://", "compress.bzip2://", ];
-ditchddos-l7/src/waf/lfi.rs:42 enum LfiRule | pub enum LfiRule
-ditchddos-l7/src/waf/lfi.rs:51 method LfiRule.rule_id | pub const fn rule_id(self) -> &'static str
-ditchddos-l7/src/waf/lfi.rs:64 enum Placement | pub enum Placement
-ditchddos-l7/src/waf/lfi.rs:70 struct LfiTargets | pub struct LfiTargets
-ditchddos-l7/src/waf/lfi.rs:78 method LfiTargets.with_extra | pub fn with_extra<'a>(extra: impl IntoIterator<Item = &'a str>) -> Self
-ditchddos-l7/src/waf/lfi.rs:87 method LfiTargets.max_len | fn max_len(&self) -> usize
-ditchddos-l7/src/waf/lfi.rs:91 method LfiTargets.contains | fn contains(&self, target: &str) -> bool
-ditchddos-l7/src/waf/lfi.rs:99 const SYSTEM_ROOTS | const SYSTEM_ROOTS: &[&str] = &[ "etc", "var", "usr", "proc", "opt", "root", "boot", "bin", "sbin", "dev", "sys", "srv", "home", "private", "volumes", "library", "windows", "winnt…
-ditchddos-l7/src/waf/lfi.rs:137 const MAX_NAME_BYTES | const MAX_NAME_BYTES: usize = 100;
-ditchddos-l7/src/waf/lfi.rs:140 const MAX_FS_NAME_BYTES | const MAX_FS_NAME_BYTES: usize = 255;
-ditchddos-l7/src/waf/lfi.rs:142 const PAGE_EXTENSIONS | const PAGE_EXTENSIONS: &[&str] = &[ ".php", ".asp", ".aspx", ".jsp", ".html", ".htm", ".cgi", ".pl", ".py", ".js", ];
-ditchddos-l7/src/waf/lfi.rs:151 func normalize_target | pub fn normalize_target(line: &str) -> Option<String>
-ditchddos-l7/src/waf/lfi.rs:221 func is_structural_target | fn is_structural_target(canon: &str) -> bool
-ditchddos-l7/src/waf/lfi.rs:225 func is_session_file | fn is_session_file(canon: &str) -> bool
-ditchddos-l7/src/waf/lfi.rs:238 func is_proc_target | fn is_proc_target(canon: &str) -> bool
-ditchddos-l7/src/waf/lfi.rs:250 func scan | pub fn scan(raw: &[u8], placement: Placement, targets: &LfiTargets) -> Option<LfiRule>
-ditchddos-l7/src/waf/lfi.rs:263 func scan_decoded | fn scan_decoded(raw: &[u8], placement: Placement, targets: &LfiTargets) -> Option<LfiRule>
-ditchddos-l7/src/waf/lfi.rs:292 func query_fields | pub(crate) fn query_fields(query: &[u8]) -> impl Iterator<Item = &[u8]>
-ditchddos-l7/src/waf/lfi.rs:301 func cookie_fields | pub(crate) fn cookie_fields(headers: &HeaderMap) -> impl Iterator<Item = &[u8]>
-ditchddos-l7/src/waf/lfi.rs:317 func multipart_fields | pub(crate) fn multipart_fields<'a>( body: &'a [u8], boundary: &str, ) -> impl Iterator<Item = &'a [u8]> + 'a
-ditchddos-l7/src/waf/lfi.rs:343 func header_block_end | fn header_block_end(part: &[u8]) -> Option<(usize, usize)>
-ditchddos-l7/src/waf/lfi.rs:356 func is_file_part | fn is_file_part(head: &[u8]) -> bool
-ditchddos-l7/src/waf/lfi.rs:376 func header_parameters | fn header_parameters(value: &str) -> impl Iterator<Item = &str>
-ditchddos-l7/src/waf/lfi.rs:399 func scan_query | pub fn scan_query(query: &[u8], targets: &LfiTargets) -> Option<LfiRule>
-ditchddos-l7/src/waf/lfi.rs:404 func scan_cookies | pub fn scan_cookies(headers: &HeaderMap, targets: &LfiTargets) -> Option<LfiRule>
-ditchddos-l7/src/waf/lfi.rs:410 func scan_multipart | pub fn scan_multipart(body: &[u8], boundary: &str, targets: &LfiTargets) -> Option<LfiRule>
-ditchddos-l7/src/waf/lfi.rs:416 const MAX_MULTIPART_BOUNDARIES | pub const MAX_MULTIPART_BOUNDARIES: usize = 4;
-ditchddos-l7/src/waf/lfi.rs:423 func multipart_boundaries | pub fn multipart_boundaries(content_type: &str) -> Vec<&str>
-ditchddos-l7/src/waf/lfi.rs:466 func split_on | fn split_on<'a>(haystack: &'a [u8], needle: &[u8]) -> impl Iterator<Item = &'a [u8]>
-ditchddos-l7/src/waf/lfi.rs:483 func find | pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize>
-ditchddos-l7/src/waf/lfi.rs:491 func simple_path | fn simple_path(raw: &[u8]) -> Option<&str>
-ditchddos-l7/src/waf/lfi.rs:506 func has_hex_prefix | fn has_hex_prefix(raw: &[u8]) -> bool
-ditchddos-l7/src/waf/lfi.rs:511 func is_plain | fn is_plain(raw: &[u8]) -> bool
-ditchddos-l7/src/waf/lfi.rs:519 func base64_payload | fn base64_payload(raw: &[u8]) -> Option<Vec<u8>>
-ditchddos-l7/src/waf/lfi.rs:536 enum Class | enum Class
-ditchddos-l7/src/waf/lfi.rs:548 method Class.of | fn of(character: char) -> Self
-ditchddos-l7/src/waf/lfi.rs:562 method Class.separates | const fn separates(self) -> bool
-ditchddos-l7/src/waf/lfi.rs:576 const KEPT_CHARS | const KEPT_CHARS: usize = 1 << 14;
-ditchddos-l7/src/waf/lfi.rs:578 struct Analysis | struct Analysis
-ditchddos-l7/src/waf/lfi.rs:595 method Analysis.new | fn new(raw: &[u8]) -> Self
-ditchddos-l7/src/waf/lfi.rs:615 method Analysis.of_chars | fn of_chars( raw: &[u8], decoded: &Decoded, evasive_encoding: bool, text: &str, chars: &[(char, Class)], ) -> Self
-ditchddos-l7/src/waf/lfi.rs:668 method Analysis.build_canon | fn build_canon(&mut self, chars: &[(char, Class)])
-ditchddos-l7/src/waf/lfi.rs:708 method Analysis.flush | fn flush(&mut self, segment: &mut String)
-ditchddos-l7/src/waf/lfi.rs:726 method Analysis.reaches_target | fn reaches_target(&self, placement: Placement, targets: &LfiTargets) -> bool
-ditchddos-l7/src/waf/lfi.rs:766 func ends_in_target | fn ends_in_target(canon: &str, targets: &LfiTargets) -> bool
-ditchddos-l7/src/waf/lfi.rs:781 func segment_starts | fn segment_starts(canon: &str) -> impl Iterator<Item = usize> + '_
-ditchddos-l7/src/waf/lfi.rs:786 func proc_target_end | fn proc_target_end(canon: &str, start: usize) -> Option<usize>
-ditchddos-l7/src/waf/lfi.rs:794 func has_nibble_escapes | fn has_nibble_escapes(raw: &[u8]) -> bool
-ditchddos-l7/src/waf/lfi.rs:804 func has_traversal | fn has_traversal(chars: &[(char, Class)]) -> bool
-ditchddos-l7/src/waf/lfi.rs:855 func expand_hex_literals | fn expand_hex_literals(bytes: &[u8]) -> Cow<'_, [u8]>
-ditchddos-l7/src/waf/lfi.rs:887 func is_unc | fn is_unc(text: &str) -> bool
-ditchddos-l7/src/waf/lfi.rs:910 func is_wrapper | fn is_wrapper(text: &str) -> bool
-ditchddos-l7/src/waf/lfi.rs:935 module tests | mod tests
-ditchddos-l7/src/waf/lfi.rs:938 func tests.value test | fn value(raw: &str) -> Option<LfiRule>
-ditchddos-l7/src/waf/lfi.rs:942 func tests.path test | fn path(raw: &str) -> Option<LfiRule>
-ditchddos-l7/src/waf/lfi.rs:947 func tests.absolute_targets_need_no_traversal test | fn absolute_targets_need_no_traversal()
-ditchddos-l7/src/waf/lfi.rs:963 func tests.relative_and_ordinary_values_pass test | fn relative_and_ordinary_values_pass()
-ditchddos-l7/src/waf/lfi.rs:987 func tests.wrappers_are_recognized test | fn wrappers_are_recognized()
-ditchddos-l7/src/waf/lfi.rs:1005 func tests.shares_are_remote_includes test | fn shares_are_remote_includes()
-ditchddos-l7/src/waf/lfi.rs:1032 func tests.nul_counts_only_in_path_like_values test | fn nul_counts_only_in_path_like_values()
-ditchddos-l7/src/waf/lfi.rs:1039 func tests.disguised_traversal_is_found test | fn disguised_traversal_is_found()
-ditchddos-l7/src/waf/lfi.rs:1061 func tests.a_path_counts_as_a_target_only_whole test | fn a_path_counts_as_a_target_only_whole()
-ditchddos-l7/src/waf/lfi.rs:1070 func tests.a_simple_path_matches_targets_in_any_case test | fn a_simple_path_matches_targets_in_any_case()
-ditchddos-l7/src/waf/lfi.rs:1087 func tests.targets_normalize_like_the_values_they_match test | fn targets_normalize_like_the_values_they_match()
-ditchddos-l7/src/waf/lfi.rs:1115 func tests.extra_targets_extend_the_dictionary test | fn extra_targets_extend_the_dictionary()
-ditchddos-l7/src/waf/lfi.rs:1123 func tests.query_values_and_cookies_are_split test | fn query_values_and_cookies_are_split()
-ditchddos-l7/src/waf/lfi.rs:1141 func tests.multipart_text_fields_are_scanned_and_files_skipped test | fn multipart_text_fields_are_scanned_and_files_skipped()
-ditchddos-l7/src/waf/lfi.rs:1173 func tests.a_part_with_bare_lf_headers_or_no_header_end_is_still_scanned test | fn a_part_with_bare_lf_headers_or_no_header_end_is_still_scanned()
-ditchddos-l7/src/waf/lfi.rs:1188 func tests.only_a_content_disposition_filename_makes_a_part_a_file test | fn only_a_content_disposition_filename_makes_a_part_a_file()
-ditchddos-l7/src/waf/lfi.rs:1208 func tests.hostile_values_cost_linear_work test | fn hostile_values_cost_linear_work()
-ditchddos-l7/src/waf/lfi.rs:1230 func tests.a_target_after_many_nul_cuts_is_still_found test | fn a_target_after_many_nul_cuts_is_still_found()
+ditchddos-l7/src/waf/lfi.rs:11 var BUILTIN_TARGETS | static BUILTIN_TARGETS: LazyLock<HashSet<&'static str, foldhash::fast::RandomState>> = LazyLock::new(|| { include_str!("lfi_targets.txt") .lines() .filter(|line| !line.is_empty() …
+ditchddos-l7/src/waf/lfi.rs:19 var BUILTIN_MAX_LEN | static BUILTIN_MAX_LEN: LazyLock<usize> = LazyLock::new(|| { BUILTIN_TARGETS .iter() .map(|target| target.len()) .max() .unwrap_or(0) });
+ditchddos-l7/src/waf/lfi.rs:29 const BARE_TARGETS | const BARE_TARGETS: &[&str] = &["boot.ini", "win.ini", "system.ini"];
+ditchddos-l7/src/waf/lfi.rs:31 const WRAPPERS | const WRAPPERS: &[&str] = &[ "php://", "file:/", "phar://", "zip://", "expect://", "glob://", "compress.zlib://", "compress.bzip2://", ];
+ditchddos-l7/src/waf/lfi.rs:43 enum LfiRule | pub enum LfiRule
+ditchddos-l7/src/waf/lfi.rs:52 method LfiRule.rule_id | pub const fn rule_id(self) -> &'static str
+ditchddos-l7/src/waf/lfi.rs:65 enum Placement | pub enum Placement
+ditchddos-l7/src/waf/lfi.rs:71 struct LfiTargets | pub struct LfiTargets
+ditchddos-l7/src/waf/lfi.rs:79 method LfiTargets.with_extra | pub fn with_extra<'a>(extra: impl IntoIterator<Item = &'a str>) -> Self
+ditchddos-l7/src/waf/lfi.rs:88 method LfiTargets.max_len | fn max_len(&self) -> usize
+ditchddos-l7/src/waf/lfi.rs:92 method LfiTargets.contains | fn contains(&self, target: &str) -> bool
+ditchddos-l7/src/waf/lfi.rs:100 const SYSTEM_ROOTS | const SYSTEM_ROOTS: &[&str] = &[ "etc", "var", "usr", "proc", "opt", "root", "boot", "bin", "sbin", "dev", "sys", "srv", "home", "private", "volumes", "library", "windows", "winnt…
+ditchddos-l7/src/waf/lfi.rs:138 const MAX_NAME_BYTES | const MAX_NAME_BYTES: usize = 100;
+ditchddos-l7/src/waf/lfi.rs:141 const MAX_FS_NAME_BYTES | const MAX_FS_NAME_BYTES: usize = 255;
+ditchddos-l7/src/waf/lfi.rs:143 const PAGE_EXTENSIONS | const PAGE_EXTENSIONS: &[&str] = &[ ".php", ".asp", ".aspx", ".jsp", ".html", ".htm", ".cgi", ".pl", ".py", ".js", ];
+ditchddos-l7/src/waf/lfi.rs:152 func normalize_target | pub fn normalize_target(line: &str) -> Option<String>
+ditchddos-l7/src/waf/lfi.rs:222 func is_structural_target | fn is_structural_target(canon: &str) -> bool
+ditchddos-l7/src/waf/lfi.rs:226 func is_session_file | fn is_session_file(canon: &str) -> bool
+ditchddos-l7/src/waf/lfi.rs:239 func is_proc_target | fn is_proc_target(canon: &str) -> bool
+ditchddos-l7/src/waf/lfi.rs:251 func scan | pub fn scan(raw: &[u8], placement: Placement, targets: &LfiTargets) -> Option<LfiRule>
+ditchddos-l7/src/waf/lfi.rs:264 func scan_decoded | fn scan_decoded(raw: &[u8], placement: Placement, targets: &LfiTargets) -> Option<LfiRule>
+ditchddos-l7/src/waf/lfi.rs:283 func analyse | fn analyse(raw: &[u8], placement: Placement, targets: &LfiTargets) -> Option<LfiRule>
+ditchddos-l7/src/waf/lfi.rs:303 func query_fields | pub(crate) fn query_fields(query: &[u8]) -> impl Iterator<Item = &[u8]>
+ditchddos-l7/src/waf/lfi.rs:312 func cookie_fields | pub(crate) fn cookie_fields(headers: &HeaderMap) -> impl Iterator<Item = &[u8]>
+ditchddos-l7/src/waf/lfi.rs:328 func multipart_fields | pub(crate) fn multipart_fields<'a>( body: &'a [u8], boundary: &str, ) -> impl Iterator<Item = &'a [u8]> + 'a
+ditchddos-l7/src/waf/lfi.rs:354 func header_block_end | fn header_block_end(part: &[u8]) -> Option<(usize, usize)>
+ditchddos-l7/src/waf/lfi.rs:367 func is_file_part | fn is_file_part(head: &[u8]) -> bool
+ditchddos-l7/src/waf/lfi.rs:387 func header_parameters | fn header_parameters(value: &str) -> impl Iterator<Item = &str>
+ditchddos-l7/src/waf/lfi.rs:410 func scan_query | pub fn scan_query(query: &[u8], targets: &LfiTargets) -> Option<LfiRule>
+ditchddos-l7/src/waf/lfi.rs:415 func scan_cookies | pub fn scan_cookies(headers: &HeaderMap, targets: &LfiTargets) -> Option<LfiRule>
+ditchddos-l7/src/waf/lfi.rs:421 func scan_multipart | pub fn scan_multipart(body: &[u8], boundary: &str, targets: &LfiTargets) -> Option<LfiRule>
+ditchddos-l7/src/waf/lfi.rs:427 const MAX_MULTIPART_BOUNDARIES | pub const MAX_MULTIPART_BOUNDARIES: usize = 4;
+ditchddos-l7/src/waf/lfi.rs:434 func multipart_boundaries | pub fn multipart_boundaries(content_type: &str) -> Vec<&str>
+ditchddos-l7/src/waf/lfi.rs:477 func split_on | fn split_on<'a>(haystack: &'a [u8], needle: &[u8]) -> impl Iterator<Item = &'a [u8]>
+ditchddos-l7/src/waf/lfi.rs:494 func find | pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize>
+ditchddos-l7/src/waf/lfi.rs:502 func simple_path | fn simple_path(raw: &[u8]) -> Option<&str>
+ditchddos-l7/src/waf/lfi.rs:517 func has_hex_prefix | fn has_hex_prefix(raw: &[u8]) -> bool
+ditchddos-l7/src/waf/lfi.rs:523 func is_plain | fn is_plain(raw: &[u8]) -> bool
+ditchddos-l7/src/waf/lfi.rs:538 func simple_name | fn simple_name(raw: &[u8]) -> Option<&str>
+ditchddos-l7/src/waf/lfi.rs:551 func base64_payload | fn base64_payload(raw: &[u8]) -> Option<Vec<u8>>
+ditchddos-l7/src/waf/lfi.rs:568 enum Class | enum Class
+ditchddos-l7/src/waf/lfi.rs:580 method Class.of | fn of(character: char) -> Self
+ditchddos-l7/src/waf/lfi.rs:594 method Class.separates | const fn separates(self) -> bool
+ditchddos-l7/src/waf/lfi.rs:608 const KEPT_CHARS | const KEPT_CHARS: usize = 1 << 14;
+ditchddos-l7/src/waf/lfi.rs:610 struct Analysis | struct Analysis
+ditchddos-l7/src/waf/lfi.rs:627 method Analysis.new | fn new(raw: &[u8]) -> Self
+ditchddos-l7/src/waf/lfi.rs:647 method Analysis.of_chars | fn of_chars( raw: &[u8], decoded: &Decoded, evasive_encoding: bool, text: &str, chars: &[(char, Class)], ) -> Self
+ditchddos-l7/src/waf/lfi.rs:700 method Analysis.build_canon | fn build_canon(&mut self, chars: &[(char, Class)])
+ditchddos-l7/src/waf/lfi.rs:740 method Analysis.flush | fn flush(&mut self, segment: &mut String)
+ditchddos-l7/src/waf/lfi.rs:758 method Analysis.reaches_target | fn reaches_target(&self, placement: Placement, targets: &LfiTargets) -> bool
+ditchddos-l7/src/waf/lfi.rs:798 func ends_in_target | fn ends_in_target(canon: &str, targets: &LfiTargets) -> bool
+ditchddos-l7/src/waf/lfi.rs:813 func segment_starts | fn segment_starts(canon: &str) -> impl Iterator<Item = usize> + '_
+ditchddos-l7/src/waf/lfi.rs:818 func proc_target_end | fn proc_target_end(canon: &str, start: usize) -> Option<usize>
+ditchddos-l7/src/waf/lfi.rs:826 func has_nibble_escapes | fn has_nibble_escapes(raw: &[u8]) -> bool
+ditchddos-l7/src/waf/lfi.rs:836 func has_traversal | fn has_traversal(chars: &[(char, Class)]) -> bool
+ditchddos-l7/src/waf/lfi.rs:887 func expand_hex_literals | fn expand_hex_literals(bytes: &[u8]) -> Cow<'_, [u8]>
+ditchddos-l7/src/waf/lfi.rs:919 func is_unc | fn is_unc(text: &str) -> bool
+ditchddos-l7/src/waf/lfi.rs:942 func is_wrapper | fn is_wrapper(text: &str) -> bool
+ditchddos-l7/src/waf/lfi.rs:967 module tests | mod tests
+ditchddos-l7/src/waf/lfi.rs:970 func tests.value test | fn value(raw: &str) -> Option<LfiRule>
+ditchddos-l7/src/waf/lfi.rs:974 func tests.path test | fn path(raw: &str) -> Option<LfiRule>
+ditchddos-l7/src/waf/lfi.rs:980 func tests.short_cuts_agree_with_the_analysis test | fn short_cuts_agree_with_the_analysis()
+ditchddos-l7/src/waf/lfi.rs:1039 func tests.absolute_targets_need_no_traversal test | fn absolute_targets_need_no_traversal()
+ditchddos-l7/src/waf/lfi.rs:1055 func tests.relative_and_ordinary_values_pass test | fn relative_and_ordinary_values_pass()
+ditchddos-l7/src/waf/lfi.rs:1079 func tests.wrappers_are_recognized test | fn wrappers_are_recognized()
+ditchddos-l7/src/waf/lfi.rs:1097 func tests.shares_are_remote_includes test | fn shares_are_remote_includes()
+ditchddos-l7/src/waf/lfi.rs:1124 func tests.nul_counts_only_in_path_like_values test | fn nul_counts_only_in_path_like_values()
+ditchddos-l7/src/waf/lfi.rs:1131 func tests.disguised_traversal_is_found test | fn disguised_traversal_is_found()
+ditchddos-l7/src/waf/lfi.rs:1153 func tests.a_path_counts_as_a_target_only_whole test | fn a_path_counts_as_a_target_only_whole()
+ditchddos-l7/src/waf/lfi.rs:1162 func tests.a_simple_path_matches_targets_in_any_case test | fn a_simple_path_matches_targets_in_any_case()
+ditchddos-l7/src/waf/lfi.rs:1179 func tests.targets_normalize_like_the_values_they_match test | fn targets_normalize_like_the_values_they_match()
+ditchddos-l7/src/waf/lfi.rs:1207 func tests.extra_targets_extend_the_dictionary test | fn extra_targets_extend_the_dictionary()
+ditchddos-l7/src/waf/lfi.rs:1215 func tests.query_values_and_cookies_are_split test | fn query_values_and_cookies_are_split()
+ditchddos-l7/src/waf/lfi.rs:1233 func tests.multipart_text_fields_are_scanned_and_files_skipped test | fn multipart_text_fields_are_scanned_and_files_skipped()
+ditchddos-l7/src/waf/lfi.rs:1265 func tests.a_part_with_bare_lf_headers_or_no_header_end_is_still_scanned test | fn a_part_with_bare_lf_headers_or_no_header_end_is_still_scanned()
+ditchddos-l7/src/waf/lfi.rs:1280 func tests.only_a_content_disposition_filename_makes_a_part_a_file test | fn only_a_content_disposition_filename_makes_a_part_a_file()
+ditchddos-l7/src/waf/lfi.rs:1300 func tests.hostile_values_cost_linear_work test | fn hostile_values_cost_linear_work()
+ditchddos-l7/src/waf/lfi.rs:1322 func tests.a_target_after_many_nul_cuts_is_still_found test | fn a_target_after_many_nul_cuts_is_still_found()
 ditchddos-l7/src/waf/login.rs:18 const MAX_TRACKED | const MAX_TRACKED: usize = 1 << 17;
 ditchddos-l7/src/waf/login.rs:20 const MAX_BODY_BYTES | const MAX_BODY_BYTES: usize = 64 * 1024;
 ditchddos-l7/src/waf/login.rs:21 const MAX_ACCOUNTS | const MAX_ACCOUNTS: usize = 4;
@@ -11203,36 +11272,36 @@ ditchddos-l7/src/waiting_room.rs:96 method Room.roll | fn roll(&self, now_ms: u6
 ditchddos-l7/src/waiting_room.rs:109 method Room.get | fn get(domain: &str) -> Arc<Self>
 ditchddos-l7/src/waiting_room.rs:120 method Room.inside | fn inside(&self, now_ms: u64, settings: &WaitingRoomConfig) -> usize
 ditchddos-l7/src/waiting_room.rs:137 method Room.admit | fn admit(&self, id: u64, now_ms: u64)
-ditchddos-l7/src/waiting_room.rs:147 method Room.skip_abandoned | fn skip_abandoned(&self, now_ms: u64, free: u64, quiet_ms: u64)
-ditchddos-l7/src/waiting_room.rs:178 method Room.consume | fn consume(&self, ticket: u64, expires: u64) -> bool
-ditchddos-l7/src/waiting_room.rs:185 method Room.decide | fn decide( &self, pass: Option<Pass>, now_ms: u64, settings: &WaitingRoomConfig, new_id: impl FnOnce() -> u64, ) -> Decision
-ditchddos-l7/src/waiting_room.rs:270 struct Signer | struct Signer
-ditchddos-l7/src/waiting_room.rs:277 method Signer.new | fn new(secret: &str, domain: &str, network: &[u8]) -> Self
-ditchddos-l7/src/waiting_room.rs:290 method Signer.fields | fn fields(pass: Pass) -> (char, u64, u64)
-ditchddos-l7/src/waiting_room.rs:297 method Signer.write | fn write(&self, pass: Pass) -> String
-ditchddos-l7/src/waiting_room.rs:304 method Signer.read | fn read(&self, value: &str) -> Option<Pass>
-ditchddos-l7/src/waiting_room.rs:334 func cookie_value | fn cookie_value<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str>
-ditchddos-l7/src/waiting_room.rs:343 func set_cookie | fn set_cookie(signer: &Signer, pass: Pass, secure: bool) -> Option<HeaderValue>
-ditchddos-l7/src/waiting_room.rs:354 func unix_now_ms | fn unix_now_ms() -> u64
-ditchddos-l7/src/waiting_room.rs:364 func client_network | fn client_network(ip: std::net::IpAddr) -> Vec<u8>
-ditchddos-l7/src/waiting_room.rs:375 func random_id | fn random_id() -> u64
-ditchddos-l7/src/waiting_room.rs:385 func applies | pub fn applies(domain: &DomainConfig, uri: &http::Uri) -> bool
-ditchddos-l7/src/waiting_room.rs:401 func validate_waiting_room | pub fn validate_waiting_room(room: &WaitingRoomConfig, domain: &str) -> Result<(), String>
-ditchddos-l7/src/waiting_room.rs:428 func check | pub(crate) fn check( req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig, ) -> Outcome
-ditchddos-l7/src/waiting_room.rs:461 func escape | fn escape(text: &str) -> String
-ditchddos-l7/src/waiting_room.rs:467 func waiting_response | fn waiting_response( req: &Request<ReqBody>, ctx: &RequestContext, settings: &WaitingRoomConfig, ahead: u64, ) -> Response<RespBody>
-ditchddos-l7/src/waiting_room.rs:507 func page | fn page(l: &Locale, refresh: u32, ahead: u64) -> String
-ditchddos-l7/src/waiting_room.rs:535 module tests | mod tests
-ditchddos-l7/src/waiting_room.rs:538 func tests.settings test | fn settings(max_active: u32) -> WaitingRoomConfig
-ditchddos-l7/src/waiting_room.rs:548 func tests.fresh test | fn fresh() -> Room
-ditchddos-l7/src/waiting_room.rs:552 func tests.cookie test | fn cookie(decision: &Decision) -> Option<Pass>
-ditchddos-l7/src/waiting_room.rs:559 func tests.visitors_enter_until_the_room_is_full_then_wait_in_order test | fn visitors_enter_until_the_room_is_full_then_wait_in_order()
-ditchddos-l7/src/waiting_room.rs:621 func tests.a_newcomer_does_not_jump_the_line test | fn a_newcomer_does_not_jump_the_line()
-ditchddos-l7/src/waiting_room.rs:643 func tests.abandoned_tickets_stop_holding_the_line test | fn abandoned_tickets_stop_holding_the_line()
-ditchddos-l7/src/waiting_room.rs:665 func tests.a_ticket_admits_once test | fn a_ticket_admits_once()
-ditchddos-l7/src/waiting_room.rs:695 func tests.passes_are_signed_per_domain test | fn passes_are_signed_per_domain()
-ditchddos-l7/src/waiting_room.rs:727 func tests.exempt_paths_skip_the_room test | fn exempt_paths_skip_the_room()
-ditchddos-l7/src/waiting_room.rs:750 func tests.settings_out_of_range_are_refused test | fn settings_out_of_range_are_refused()
+ditchddos-l7/src/waiting_room.rs:150 method Room.skip_abandoned | fn skip_abandoned(&self, now_ms: u64, free: u64, quiet_ms: u64)
+ditchddos-l7/src/waiting_room.rs:181 method Room.consume | fn consume(&self, ticket: u64, expires: u64) -> bool
+ditchddos-l7/src/waiting_room.rs:188 method Room.decide | fn decide( &self, pass: Option<Pass>, now_ms: u64, settings: &WaitingRoomConfig, new_id: impl FnOnce() -> u64, ) -> Decision
+ditchddos-l7/src/waiting_room.rs:273 struct Signer | struct Signer
+ditchddos-l7/src/waiting_room.rs:280 method Signer.new | fn new(secret: &str, domain: &str, network: &[u8]) -> Self
+ditchddos-l7/src/waiting_room.rs:293 method Signer.fields | fn fields(pass: Pass) -> (char, u64, u64)
+ditchddos-l7/src/waiting_room.rs:300 method Signer.write | fn write(&self, pass: Pass) -> String
+ditchddos-l7/src/waiting_room.rs:307 method Signer.read | fn read(&self, value: &str) -> Option<Pass>
+ditchddos-l7/src/waiting_room.rs:337 func cookie_value | fn cookie_value<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str>
+ditchddos-l7/src/waiting_room.rs:346 func set_cookie | fn set_cookie(signer: &Signer, pass: Pass, secure: bool) -> Option<HeaderValue>
+ditchddos-l7/src/waiting_room.rs:357 func unix_now_ms | fn unix_now_ms() -> u64
+ditchddos-l7/src/waiting_room.rs:367 func client_network | fn client_network(ip: std::net::IpAddr) -> Vec<u8>
+ditchddos-l7/src/waiting_room.rs:378 func random_id | fn random_id() -> u64
+ditchddos-l7/src/waiting_room.rs:388 func applies | pub fn applies(domain: &DomainConfig, uri: &http::Uri) -> bool
+ditchddos-l7/src/waiting_room.rs:404 func validate_waiting_room | pub fn validate_waiting_room(room: &WaitingRoomConfig, domain: &str) -> Result<(), String>
+ditchddos-l7/src/waiting_room.rs:431 func check | pub(crate) fn check( req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig, ) -> Outcome
+ditchddos-l7/src/waiting_room.rs:464 func escape | fn escape(text: &str) -> String
+ditchddos-l7/src/waiting_room.rs:470 func waiting_response | fn waiting_response( req: &Request<ReqBody>, ctx: &RequestContext, settings: &WaitingRoomConfig, ahead: u64, ) -> Response<RespBody>
+ditchddos-l7/src/waiting_room.rs:510 func page | fn page(l: &Locale, refresh: u32, ahead: u64) -> String
+ditchddos-l7/src/waiting_room.rs:538 module tests | mod tests
+ditchddos-l7/src/waiting_room.rs:541 func tests.settings test | fn settings(max_active: u32) -> WaitingRoomConfig
+ditchddos-l7/src/waiting_room.rs:551 func tests.fresh test | fn fresh() -> Room
+ditchddos-l7/src/waiting_room.rs:555 func tests.cookie test | fn cookie(decision: &Decision) -> Option<Pass>
+ditchddos-l7/src/waiting_room.rs:562 func tests.visitors_enter_until_the_room_is_full_then_wait_in_order test | fn visitors_enter_until_the_room_is_full_then_wait_in_order()
+ditchddos-l7/src/waiting_room.rs:624 func tests.a_newcomer_does_not_jump_the_line test | fn a_newcomer_does_not_jump_the_line()
+ditchddos-l7/src/waiting_room.rs:646 func tests.abandoned_tickets_stop_holding_the_line test | fn abandoned_tickets_stop_holding_the_line()
+ditchddos-l7/src/waiting_room.rs:668 func tests.a_ticket_admits_once test | fn a_ticket_admits_once()
+ditchddos-l7/src/waiting_room.rs:698 func tests.passes_are_signed_per_domain test | fn passes_are_signed_per_domain()
+ditchddos-l7/src/waiting_room.rs:730 func tests.exempt_paths_skip_the_room test | fn exempt_paths_skip_the_room()
+ditchddos-l7/src/waiting_room.rs:753 func tests.settings_out_of_range_are_refused test | fn settings_out_of_range_are_refused()
 ditchddos-l7/src/xdp/capture.rs:15 const CONFIG_SIZE | const CONFIG_SIZE: usize = 64;
 ditchddos-l7/src/xdp/capture.rs:16 const RECORD_SIZE | const RECORD_SIZE: usize = 152;
 ditchddos-l7/src/xdp/capture.rs:17 const RECORD_HEADER | const RECORD_HEADER: usize = 24;
@@ -12626,15 +12695,16 @@ ditchddos-l7/tests/cluster_sync.rs:2376 func proxied test | fn proxied(name: &st
 ditchddos-l7/tests/cluster_sync.rs:2383 func backend_of test | fn backend_of(config: &DitchConfig, name: &str) -> String
 ditchddos-l7/tests/cluster_sync.rs:2390 func edge_pair test | async fn edge_pair( accept: &[ditchddos_l7::config::SyncScope], offered: &[ditchddos_l7::config::SyncScope], ) -> (Worker, Panel)
 ditchddos-l7/tests/cluster_sync.rs:2425 func an_edge_takes_domains_and_waf_but_keeps_its_backends_and_own_domains test | async fn an_edge_takes_domains_and_waf_but_keeps_its_backends_and_own_domains()
-ditchddos-l7/tests/cluster_sync.rs:2470 func a_scope_changed_on_the_receiving_edge_is_held_for_its_operator test | async fn a_scope_changed_on_the_receiving_edge_is_held_for_its_operator()
-ditchddos-l7/tests/cluster_sync.rs:2508 func a_promoted_edge_holds_every_push test | async fn a_promoted_edge_holds_every_push()
-ditchddos-l7/tests/cluster_sync.rs:2543 func a_domain_added_on_the_receiving_edge_stays_and_holds_nothing_back test | async fn a_domain_added_on_the_receiving_edge_stays_and_holds_nothing_back()
-ditchddos-l7/tests/cluster_sync.rs:2577 func a_node_gets_only_its_domains_and_a_domain_only_its_own_scopes test | async fn a_node_gets_only_its_domains_and_a_domain_only_its_own_scopes()
-ditchddos-l7/tests/cluster_sync.rs:2645 func checking_a_node_names_the_step_that_fails test | async fn checking_a_node_names_the_step_that_fails()
-ditchddos-l7/tests/cluster_sync.rs:2681 func a_ready_node_gets_the_missing_domains_takes_the_shared_ones_and_keeps_its_own test | async fn a_ready_node_gets_the_missing_domains_takes_the_shared_ones_and_keeps_its_own()
-ditchddos-l7/tests/cluster_sync.rs:2717 func a_removed_node_is_disconnected_and_keeps_or_drops_what_it_got test | async fn a_removed_node_is_disconnected_and_keeps_or_drops_what_it_got()
-ditchddos-l7/tests/cluster_sync.rs:2752 func the_cluster_moves_to_a_new_ca_without_a_restart test | async fn the_cluster_moves_to_a_new_ca_without_a_restart()
-ditchddos-l7/tests/cluster_sync.rs:2806 func a_node_that_fetches_syncs_over_its_own_connection_and_never_gets_a_kept_domain test | async fn a_node_that_fetches_syncs_over_its_own_connection_and_never_gets_a_kept_domain()
+ditchddos-l7/tests/cluster_sync.rs:2471 func an_edge_keeps_the_files_of_scopes_it_does_not_take test | async fn an_edge_keeps_the_files_of_scopes_it_does_not_take()
+ditchddos-l7/tests/cluster_sync.rs:2501 func a_scope_changed_on_the_receiving_edge_is_held_for_its_operator test | async fn a_scope_changed_on_the_receiving_edge_is_held_for_its_operator()
+ditchddos-l7/tests/cluster_sync.rs:2539 func a_promoted_edge_holds_every_push test | async fn a_promoted_edge_holds_every_push()
+ditchddos-l7/tests/cluster_sync.rs:2574 func a_domain_added_on_the_receiving_edge_stays_and_holds_nothing_back test | async fn a_domain_added_on_the_receiving_edge_stays_and_holds_nothing_back()
+ditchddos-l7/tests/cluster_sync.rs:2608 func a_node_gets_only_its_domains_and_a_domain_only_its_own_scopes test | async fn a_node_gets_only_its_domains_and_a_domain_only_its_own_scopes()
+ditchddos-l7/tests/cluster_sync.rs:2676 func checking_a_node_names_the_step_that_fails test | async fn checking_a_node_names_the_step_that_fails()
+ditchddos-l7/tests/cluster_sync.rs:2712 func a_ready_node_gets_the_missing_domains_takes_the_shared_ones_and_keeps_its_own test | async fn a_ready_node_gets_the_missing_domains_takes_the_shared_ones_and_keeps_its_own()
+ditchddos-l7/tests/cluster_sync.rs:2748 func a_removed_node_is_disconnected_and_keeps_or_drops_what_it_got test | async fn a_removed_node_is_disconnected_and_keeps_or_drops_what_it_got()
+ditchddos-l7/tests/cluster_sync.rs:2783 func the_cluster_moves_to_a_new_ca_without_a_restart test | async fn the_cluster_moves_to_a_new_ca_without_a_restart()
+ditchddos-l7/tests/cluster_sync.rs:2837 func a_node_that_fetches_syncs_over_its_own_connection_and_never_gets_a_kept_domain test | async fn a_node_that_fetches_syncs_over_its_own_connection_and_never_gets_a_kept_domain()
 ditchddos-l7/tests/common/mod.rs:26 func connect_from test | pub async fn connect_from(source_ip: &str, addr: SocketAddr) -> TcpStream
 ditchddos-l7/tests/common/mod.rs:35 func client_tls_config test | pub fn client_tls_config(root: &CertificateDer<'static>, alpn: &[u8]) -> Arc<rustls::ClientConfig>
 ditchddos-l7/tests/common/mod.rs:48 func tls_config test | pub fn tls_config( root: &CertificateDer<'static>, provider: CryptoProvider, alpn: &[u8], ) -> Arc<rustls::ClientConfig>
@@ -13310,6 +13380,7 @@ ditchddos-l7/tests/panel_users.rs:105 func a_user_reaches_only_the_areas_and_dom
 ditchddos-l7/tests/panel_users.rs:220 func a_user_changes_their_own_password_and_signs_in_again test | async fn a_user_changes_their_own_password_and_signs_in_again()
 ditchddos-l7/tests/panel_users.rs:267 func a_restore_checks_what_an_edit_of_the_domain_checks test | async fn a_restore_checks_what_an_edit_of_the_domain_checks()
 ditchddos-l7/tests/panel_users.rs:354 func names_stay_apart_and_networks_do_not_reveal_a_password test | async fn names_stay_apart_and_networks_do_not_reveal_a_password()
+ditchddos-l7/tests/panel_users.rs:392 func a_files_directory_never_opens_the_nodes_own_files test | async fn a_files_directory_never_opens_the_nodes_own_files()
 ditchddos-l7/tests/postgres_tls.rs:9 func server test | fn server() -> (String, PathBuf)
 ditchddos-l7/tests/postgres_tls.rs:18 func encrypted test | async fn encrypted(url: &str) -> Result<bool, String>
 ditchddos-l7/tests/postgres_tls.rs:36 func verify_full_checks_the_name_and_verify_ca_only_the_chain test | async fn verify_full_checks_the_name_and_verify_ca_only_the_chain()
@@ -13484,6 +13555,9 @@ ditchddos-l7/tests/streams.rs:140 func a_tcp_stream_passes_both_directions_and_n
 ditchddos-l7/tests/streams.rs:177 func a_tcp_stream_refuses_banned_unlisted_and_too_many_clients test | async fn a_tcp_stream_refuses_banned_unlisted_and_too_many_clients()
 ditchddos-l7/tests/streams.rs:232 func an_idle_connection_ends test | async fn an_idle_connection_ends()
 ditchddos-l7/tests/streams.rs:248 func a_udp_stream_keeps_clients_apart_and_marks_every_datagram test | async fn a_udp_stream_keeps_clients_apart_and_marks_every_datagram()
+ditchddos-l7/tests/streams.rs:296 func a_flood_of_silent_udp_sources_does_not_close_the_stream test | async fn a_flood_of_silent_udp_sources_does_not_close_the_stream()
+ditchddos-l7/tests/streams.rs:332 func a_udp_burst_from_a_new_client_arrives_in_order test | async fn a_udp_burst_from_a_new_client_arrives_in_order()
+ditchddos-l7/tests/streams.rs:362 func a_tcp_stream_carries_a_large_transfer_unchanged test | async fn a_tcp_stream_carries_a_large_transfer_unchanged()
 ditchddos-l7/tests/telemetry.rs:37 module common test | mod common;
 ditchddos-l7/tests/telemetry.rs:40 const PAGE test | const PAGE: &str = "<html>backend page</html>";
 ditchddos-l7/tests/telemetry.rs:41 const HOST_NAME test | const HOST_NAME: &str = "protected.example.com";

@@ -2466,6 +2466,37 @@ async fn an_edge_takes_domains_and_waf_but_keeps_its_backends_and_own_domains() 
     assert!(status_of(&again, &de).in_sync);
 }
 
+/// What an edge does not take, its source can neither replace nor delete.
+#[tokio::test]
+async fn an_edge_keeps_the_files_of_scopes_it_does_not_take() {
+    use ditchddos_l7::config::SyncScope::{Domains, Waf};
+    let (de, _pl) = edge_pair(&[Domains, Waf], &[Domains, Waf]).await;
+    let key = de.layout.certs_custom_dir().join("shop.example.key");
+    fs::write(&key, b"-----BEGIN PRIVATE KEY-----").expect("write");
+    let template = de.layout.templates_errors_dir().join("own.html");
+    fs::write(&template, b"page").expect("write");
+
+    for (method, body) in [
+        (Method::PUT, b"-----BEGIN EVIL-----".to_vec()),
+        (Method::DELETE, Vec::new()),
+    ] {
+        let path = "/cluster/v1/files/certificate/shop.example.key";
+        let (status, _) = de.call(method, path, Some(API_KEY), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(
+        fs::read(&key).expect("read"),
+        b"-----BEGIN PRIVATE KEY-----"
+    );
+
+    let path = "/cluster/v1/files/template/own.html";
+    let (status, _) = de
+        .call(Method::DELETE, path, Some(API_KEY), Vec::new())
+        .await;
+    assert_eq!(status, StatusCode::OK, "templates come with the domains");
+    assert!(!template.exists());
+}
+
 #[tokio::test]
 async fn a_scope_changed_on_the_receiving_edge_is_held_for_its_operator() {
     use ditchddos_l7::config::SyncScope::{Domains, Waf};

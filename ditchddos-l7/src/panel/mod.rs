@@ -229,6 +229,7 @@ impl PanelServer {
         context: PanelContext,
         options: PanelOptions,
     ) -> Result<Self, PanelError> {
+        crate::static_host::guard::protect(&context.layout);
         let channels = options.channels;
         let report_store = crate::notify::ReportStore::load(context.layout.reports_dir());
         let ipinfo = ipinfo::IpInfo::new(

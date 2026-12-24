@@ -4,13 +4,16 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+/// What one read takes at first, and at most once a transfer keeps filling it.
 const PIECE: usize = 16 * 1024;
+const MAX_PIECE: usize = 128 * 1024;
 /// How often a connection looks whether its client was banned meanwhile.
 const BAN_CHECK: Duration = Duration::from_secs(10);
 
@@ -42,8 +45,11 @@ pub(super) async fn serve(
 async fn connect(stream: &Stream) -> Option<TcpStream> {
     let limit = Duration::from_secs(stream.config.connect_timeout_secs);
     for backend in stream.backends_in_turn() {
-        let connected =
-            tokio::time::timeout(limit, crate::net::connect_tcp(&backend.host, backend.port)).await;
+        let connected = tokio::time::timeout(
+            limit,
+            crate::net::connect_tcp_cached(&backend.host, backend.port),
+        )
+        .await;
         let err = match connected {
             Ok(Ok(tcp)) => {
                 if tcp.peer_addr().is_ok_and(crate::net::is_admin_listener) {
@@ -126,22 +132,41 @@ async fn relay(place: Place, client: TcpStream) {
     }
 }
 
-/// Passes the end of one direction on and leaves the other open, as SMTP and `ssh -N` need.
+/// Passes the end of one direction on and leaves the other open, as SMTP and `ssh -N` need. An
+/// idle connection holds no buffer.
 async fn pass(
-    mut from: impl AsyncRead + Unpin,
-    mut to: impl AsyncWrite + Unpin,
+    from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
     bytes: &AtomicU64,
     touch: impl Fn(),
 ) -> io::Result<()> {
-    let mut piece = vec![0u8; PIECE];
+    let mut size = PIECE;
+    let mut piece = Vec::new();
     loop {
-        let read = from.read(&mut piece).await?;
+        piece.clear();
+        if piece.capacity() < size {
+            piece = Vec::with_capacity(size);
+        }
+        let read = match from.try_read_buf(&mut piece) {
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                piece = Vec::new();
+                from.readable().await?;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         if read == 0 {
             return to.shutdown().await;
         }
         touch();
-        to.write_all(&piece[..read]).await?;
+        to.write_all(&piece).await?;
         touch();
         bytes.fetch_add(read as u64, Ordering::Relaxed);
+        if read >= size {
+            size = (size * 2).min(MAX_PIECE);
+        } else if read < size / 4 {
+            size = (size / 2).max(PIECE);
+        }
     }
 }

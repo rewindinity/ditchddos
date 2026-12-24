@@ -88,22 +88,31 @@ remove_tc_filters() {
 	done
 }
 
+# The units a marker names. The account L7 runs as owns the marker's directory, so what it holds
+# must not pick which other units root starts.
+marker_units() {
+	[ -f "$MARKER" ] || return 0
+	sed -n 's/^unit=//p' "$MARKER" | grep -E '^ditchddos-xdp@[A-Za-z0-9:_.\\-]+\.service$'
+}
+
 cmd_off() {
 	need_root off
 	# Written first, so that a reboot in the middle still comes back unfiltered.
 	units="$(xdp_units_active)"
-	previous=""
-	[ -f "$MARKER" ] && previous="$(sed -n 's/^unit=//p' "$MARKER")"
+	previous="$(marker_units)"
 	mkdir -p "$CONFDIR" 2>/dev/null
+	# Written where only root can, then moved: a link planted under either name in $CONFDIR would
+	# otherwise have root write to its target.
+	new="$(mktemp 2>/dev/null)" || new="/run/ditchddos-emergency.$$"
 	if {
 		say "# Written by ditchddos-emergency off; ditchddos-emergency on removes it."
 		say "since=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 		say "by=${SUDO_USER:-$(id -un)}"
 		printf '%s\n%s\n' "$previous" "$units" | sed '/^$/d' | sort -u | sed 's/^/unit=/'
-	} >"$MARKER.tmp" && mv -f "$MARKER.tmp" "$MARKER"; then
-		chmod 0644 "$MARKER" 2>/dev/null
+	} >"$new" && chmod 0644 "$new" && mv -fT "$new" "$MARKER"; then
 		say "L7: filtering bypassed within a second (marker $MARKER)"
 	else
+		rm -f "$new"
 		warn "could not write $MARKER: L7 keeps filtering, and XDP comes back after a reboot"
 	fi
 
@@ -146,9 +155,7 @@ cmd_off() {
 
 cmd_on() {
 	need_root on
-	units=""
-	[ -f "$MARKER" ] && units="$(sed -n 's/^unit=//p' "$MARKER")"
-	units="$(printf '%s\n%s\n' "$units" "$(xdp_units_enabled)" | sed '/^$/d' | sort -u)"
+	units="$(printf '%s\n%s\n' "$(marker_units)" "$(xdp_units_enabled)" | sed '/^$/d' | sort -u)"
 	if [ -f "$MARKER" ]; then
 		rm -f "$MARKER" || die "could not remove $MARKER"
 		say "L7: filtering again within a second"

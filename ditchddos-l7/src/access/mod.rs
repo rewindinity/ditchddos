@@ -58,6 +58,53 @@ pub(crate) async fn check(
     }
 }
 
+/// What let a visitor open a tunnel, which would otherwise outlive their sign-in.
+pub(crate) struct TunnelAccess {
+    /// `None` while the gate was off.
+    config: Option<Box<AccessConfig>>,
+    secret: String,
+    expires: Option<u64>,
+}
+
+impl TunnelAccess {
+    pub(crate) fn of(req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig) -> Self {
+        let config = &domain.access;
+        Self {
+            config: (config.mode != AccessMode::Off).then(|| Box::new(config.clone())),
+            secret: match config.mode {
+                AccessMode::Oidc => ctx.config().server_secret_key.clone(),
+                _ => String::new(),
+            },
+            expires: match config.mode {
+                AccessMode::Oidc => oidc::session_expiry(req, ctx, domain),
+                _ => None,
+            },
+        }
+    }
+
+    pub(crate) fn has_expired(&self) -> bool {
+        self.expires
+            .is_some_and(|at| at <= crate::challenge::unix_now())
+    }
+
+    /// Whether the gate still asks for what it asked for then. After any change of it the client
+    /// reconnects through the new one.
+    pub(crate) fn still_stands(
+        &self,
+        config: &crate::config::DitchConfig,
+        domain: &DomainConfig,
+    ) -> bool {
+        match &self.config {
+            None => domain.access.mode == AccessMode::Off,
+            Some(admitted) => {
+                **admitted == domain.access
+                    && (admitted.mode != AccessMode::Oidc
+                        || self.secret == config.server_secret_key)
+            }
+        }
+    }
+}
+
 fn set_user_header(headers: &mut HeaderMap, config: &AccessConfig, user: &str) {
     if let Ok(name) = HeaderName::from_bytes(config.user_header.as_bytes())
         && let Ok(value) = HeaderValue::from_bytes(user.as_bytes())

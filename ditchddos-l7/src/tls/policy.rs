@@ -321,6 +321,9 @@ fn client_offers_tls13_cipher(suites: &[rustls::CipherSuite]) -> bool {
         .any(|suite| matches!(u16::from(*suite), 0x1301..=0x1305))
 }
 
+/// The settings of a handshake, the domain it is for, and its client authorities.
+type Selected = (Arc<rustls::ServerConfig>, String, Option<Arc<str>>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TlsPolicyRejection {
     MissingSni,
@@ -342,20 +345,6 @@ pub struct TlsPolicyMatrix {
 
 /// A configuration that asks for client certificates, and the authorities it was built for.
 type GatedConfig = (String, Arc<rustls::ServerConfig>);
-
-/// The authorities that sign the client certificates of `domain`, where it asks for them.
-pub(crate) fn client_authorities<'c>(
-    config: &'c crate::config::DitchConfig,
-    domain: &str,
-) -> Option<&'c str> {
-    let access = &config
-        .domains
-        .iter()
-        .find(|found| found.domain == domain)?
-        .access;
-    (access.mode == crate::config::AccessMode::ClientCertificate)
-        .then_some(access.client_certificate.ca_pem.as_str())
-}
 
 impl fmt::Debug for TlsPolicyMatrix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -459,6 +448,17 @@ impl TlsPolicyMatrix {
         sni: Option<&str>,
         parsed_hello: Option<&ParsedClientHello>,
     ) -> Result<(Arc<rustls::ServerConfig>, String), TlsPolicyRejection> {
+        self.select_with_authorities(sni, parsed_hello)
+            .map(|(selected, domain, _)| (selected, domain))
+    }
+
+    /// Also names the client authorities the handshake checks against. A certificate must be
+    /// recorded under those, not under the ones in force once the handshake is over.
+    pub(crate) fn select_with_authorities(
+        &self,
+        sni: Option<&str>,
+        parsed_hello: Option<&ParsedClientHello>,
+    ) -> Result<Selected, TlsPolicyRejection> {
         let raw_sni = sni.ok_or(TlsPolicyRejection::MissingSni)?;
         let canonical_sni = normalize_domain(raw_sni).into_owned();
         if canonical_sni.is_empty() {
@@ -505,18 +505,21 @@ impl TlsPolicyMatrix {
         }
 
         let selected = &self.tcp_configs[enabled_ver.index()][enabled_alpn.index()];
-        let selected = if domain_cfg.access.mode == crate::config::AccessMode::ClientCertificate {
-            self.asking_for_certificate(
-                selected,
-                enabled_ver,
-                enabled_alpn,
-                &domain_cfg.domain,
-                &domain_cfg.access.client_certificate.ca_pem,
-            )
-        } else {
-            Arc::clone(selected)
-        };
-        Ok((selected, domain_cfg.domain.clone()))
+        let (selected, authorities) =
+            if domain_cfg.access.mode == crate::config::AccessMode::ClientCertificate {
+                let ca_pem = &domain_cfg.access.client_certificate.ca_pem;
+                let asking = self.asking_for_certificate(
+                    selected,
+                    enabled_ver,
+                    enabled_alpn,
+                    &domain_cfg.domain,
+                    ca_pem,
+                );
+                (asking, Some(Arc::from(ca_pem.as_str())))
+            } else {
+                (Arc::clone(selected), None)
+            };
+        Ok((selected, domain_cfg.domain.clone(), authorities))
     }
 
     /// `base` with the domain's client authorities. Without usable ones it stays as it is, and the

@@ -8,12 +8,13 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-static BUILTIN_TARGETS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    include_str!("lfi_targets.txt")
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect()
-});
+static BUILTIN_TARGETS: LazyLock<HashSet<&'static str, foldhash::fast::RandomState>> =
+    LazyLock::new(|| {
+        include_str!("lfi_targets.txt")
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect()
+    });
 
 static BUILTIN_MAX_LEN: LazyLock<usize> = LazyLock::new(|| {
     BUILTIN_TARGETS
@@ -270,6 +271,16 @@ fn scan_decoded(raw: &[u8], placement: Placement, targets: &LfiTargets) -> Optio
         let path = path.to_ascii_lowercase();
         return (targets.contains(&path) || is_structural_target(&path)).then_some(LfiRule::Target);
     }
+    if placement == Placement::Value
+        && let Some(name) = simple_name(raw)
+    {
+        return super::path::is_sensitive_segment(name.trim_end_matches('.'))
+            .then_some(LfiRule::Target);
+    }
+    analyse(raw, placement, targets)
+}
+
+fn analyse(raw: &[u8], placement: Placement, targets: &LfiTargets) -> Option<LfiRule> {
     let analysis = Analysis::new(raw);
     if analysis.wrapper {
         return Some(LfiRule::Wrapper);
@@ -504,14 +515,35 @@ fn simple_path(raw: &[u8]) -> Option<&str> {
 }
 
 fn has_hex_prefix(raw: &[u8]) -> bool {
-    raw.windows(2).any(|pair| pair.eq_ignore_ascii_case(b"0x"))
+    raw.windows(2)
+        .any(|pair| pair[0] == b'0' && pair[1] | 0x20 == b'x')
 }
 
 /// Nothing to decode and nothing that could separate, climb or name a scheme: most parameters.
 fn is_plain(raw: &[u8]) -> bool {
-    raw.iter()
-        .all(|&byte| byte.is_ascii() && !matches!(byte, b'%' | b'/' | b'\\' | b'.' | b':' | b'\0'))
-        && !has_hex_prefix(raw)
+    const PLAIN: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut byte = 1;
+        while byte < 128 {
+            table[byte] = !matches!(byte as u8, b'%' | b'/' | b'\\' | b'.' | b':');
+            byte += 1;
+        }
+        table
+    };
+    raw.iter().all(|&byte| PLAIN[usize::from(byte)]) && !has_hex_prefix(raw)
+}
+
+/// A value of names and single dots, such as a version, a JWT or a file name. With no separator,
+/// escape, scheme or `..` in it, all it can name is one file.
+fn simple_name(raw: &[u8]) -> Option<&str> {
+    let simple = raw.len() <= MAX_FS_NAME_BYTES
+        && raw.iter().enumerate().all(|(index, &byte)| match byte {
+            b'.' => raw.get(index + 1) != Some(&b'.'),
+            b'_' | b'-' => true,
+            _ => byte.is_ascii_alphanumeric(),
+        })
+        && !has_hex_prefix(raw);
+    simple.then(|| std::str::from_utf8(raw).ok())?
 }
 
 /// For includes that decode their argument first: `Li4vLi4v` is `../../`, `L2V0Yy9wYXNzd2Q=` is
@@ -941,6 +973,66 @@ mod tests {
 
     fn path(raw: &str) -> Option<LfiRule> {
         scan(raw.as_bytes(), Placement::Path, &LfiTargets::default())
+    }
+
+    /// The short cuts must decide exactly as the full analysis would.
+    #[test]
+    fn short_cuts_agree_with_the_analysis() {
+        const PIECES: &[&str] = &[
+            ".",
+            ".",
+            "..",
+            "-",
+            "_",
+            "a",
+            "Z9",
+            "0x2e",
+            "0X",
+            "0",
+            "x",
+            "env",
+            ".env",
+            ".git",
+            "wp-config",
+            ".php",
+            ".bak",
+            "sess_ab",
+            "tmp",
+            "etc",
+            "passwd",
+            "/",
+            "\\",
+            "%2e",
+            ":",
+            "~",
+            " ",
+            "boot.ini",
+            "proc",
+            "data:",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ];
+        let targets = LfiTargets::with_extra(["secret/one.txt"]);
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % bound as u64).expect("small")
+        };
+        let mut found = 0;
+        for _ in 0..200_000 {
+            // Mostly from the harmless pieces, so that the short cuts are what is tested.
+            let pool = if next(4) == 0 { PIECES.len() } else { 21 };
+            let raw: String = (0..=next(7)).map(|_| PIECES[next(pool)]).collect();
+            let short = scan_decoded(raw.as_bytes(), Placement::Value, &targets);
+            assert_eq!(
+                short,
+                analyse(raw.as_bytes(), Placement::Value, &targets),
+                "{raw}"
+            );
+            found += usize::from(short.is_some());
+        }
+        assert!(found > 1000, "the pieces must also make attacks: {found}");
     }
 
     #[test]
