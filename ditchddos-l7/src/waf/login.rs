@@ -1,6 +1,7 @@
 //! Failed sign-ins by account and by client. The backend's answer tells a failure from a success,
 //! so people who sign in are never counted, however many share an address.
 
+use super::json::{self, Token};
 use super::path::PathMatcher;
 use super::policy::WafConfigError;
 use super::rate_limit::{Limiter, hashed, rate_bucket, scope_id};
@@ -10,7 +11,7 @@ use crate::metrics::ClientTable;
 use crate::server::handler::ReqBody;
 use base64::Engine as _;
 use http::header::{AUTHORIZATION, LOCATION};
-use http::{Request, Response, StatusCode};
+use http::{HeaderMap, Request, Response, StatusCode};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,11 +22,24 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_ACCOUNTS: usize = 4;
 const DEFAULT_BAN_SECS: u64 = 3600;
 
-pub(crate) struct LoginTracker(Arc<Limiter>);
+/// Accounts have a table of their own, since a client can make up any number of them.
+pub(crate) struct LoginTracker {
+    clients: Arc<Limiter>,
+    accounts: Arc<Limiter>,
+}
 
 impl Default for LoginTracker {
     fn default() -> Self {
-        Self(Limiter::new(MAX_TRACKED, ClientTable::Logins))
+        Self::with_capacity(MAX_TRACKED)
+    }
+}
+
+impl LoginTracker {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            clients: Limiter::new(capacity, ClientTable::Logins),
+            accounts: Limiter::new(capacity, ClientTable::Logins),
+        }
     }
 }
 
@@ -103,53 +117,58 @@ impl LoginPolicy {
     }
 
     pub(super) fn endpoint(&self, req: &Request<ReqBody>) -> Option<&Endpoint> {
-        let path = super::RequestPath::parse(req.uri());
+        let path = super::normalized_path(req.uri());
         self.endpoints.iter().find(|endpoint| {
             req.method()
                 .as_str()
                 .eq_ignore_ascii_case(&endpoint.config.method)
-                && endpoint.matcher.matches(&path.normalized)
+                && endpoint.matcher.matches(&path)
         })
     }
 }
 
 /// The accounts a sign-in names, usually one. Sent twice, a field counts for each value, since
-/// which one the backend reads is unknown. An unreadable sign-in counts under the empty account,
-/// apart from everyone whose sign-in can be read.
+/// which one the backend reads is unknown. A sign-in that cannot be read, or names more accounts
+/// than are counted, counts under the empty account as well, apart from everyone else's.
 pub(super) async fn accounts(
     req: Request<ReqBody>,
     endpoint: &Endpoint,
     timeout: Duration,
 ) -> (Request<ReqBody>, Vec<String>) {
     let config = &endpoint.config;
-    let (req, found) = match config.account_from {
+    let (req, found, readable) = match config.account_from {
         AccountSource::Basic => {
             let user = basic_user(&req);
-            (req, user.into_iter().collect())
+            (req, user.into_iter().collect(), true)
         }
         AccountSource::Body if config.account_field.trim().is_empty() => {
             return (req, Vec::new());
         }
         AccountSource::Body => {
             let (parts, body) = req.into_parts();
-            let (prefix, body) = body::buffer_prefix(body, MAX_BODY_BYTES, timeout).await;
-            let found = if prefix.len() < MAX_BODY_BYTES {
-                body_values(&prefix, config.account_field.trim())
+            let held = body::buffer_prefix(body, MAX_BODY_BYTES, timeout).await;
+            let (found, readable) = if held.stalled || held.prefix.len() >= MAX_BODY_BYTES {
+                (Vec::new(), false)
             } else {
-                Vec::new()
+                body_values(&parts.headers, &held.prefix, config.account_field.trim())
             };
-            (Request::from_parts(parts, body), found)
+            (Request::from_parts(parts, held.body), found, readable)
         }
     };
-    let mut accounts: Vec<String> = found
-        .iter()
-        .map(|account| account.trim().to_lowercase())
-        .filter(|account| !account.is_empty())
-        .take(MAX_ACCOUNTS)
-        .collect();
-    accounts.sort_unstable();
-    accounts.dedup();
-    if accounts.is_empty() {
+    let mut accounts: Vec<String> = Vec::new();
+    let mut complete = readable;
+    for account in found {
+        let account = account.trim().to_lowercase();
+        if account.is_empty() || accounts.contains(&account) {
+            continue;
+        }
+        if accounts.len() == MAX_ACCOUNTS {
+            complete = false;
+            break;
+        }
+        accounts.push(account);
+    }
+    if accounts.is_empty() || !complete {
         accounts.push(String::new());
     }
     (req, accounts)
@@ -171,21 +190,67 @@ fn basic_user(req: &Request<ReqBody>) -> Option<String> {
     )
 }
 
-/// The format is read from the body itself, as backends often parse JSON whatever the declared
-/// content type.
-fn body_values(body: &[u8], field: &str) -> Vec<String> {
+/// Every value `field` has in any format the body could be read as, because backends differ in
+/// whether they go by the declared type or by the body itself. `false` when it looks like JSON but
+/// is not, so that a lenient parser may see what was not found.
+fn body_values(headers: &HeaderMap, body: &[u8], field: &str) -> (Vec<String>, bool) {
+    let mut values = Vec::new();
+    let mut readable = true;
+    let wanted = folded(field);
     let trimmed = body.trim_ascii_start();
-    if trimmed.starts_with(b"{") {
-        return json_value(trimmed, field).into_iter().collect();
+    if matches!(trimmed.first(), Some(b'{' | b'[' | b'"' | 0xef)) {
+        let mut at_field = |path: &str, value: &[u8]| {
+            if folded(path) == wanted {
+                values.push(String::from_utf8_lossy(value).into_owned());
+            }
+        };
+        readable = json::scan(body, true, &mut |path, token| match token {
+            Token::Name(_) => {}
+            Token::Text(text) => at_field(path, &text),
+            Token::Bare(b"null" | b"true" | b"false") => {}
+            Token::Bare(number) => at_field(path, number),
+        });
     }
-    if trimmed.starts_with(b"--") {
-        return multipart_values(trimmed, field);
+    let declared = body::media_types(headers)
+        .filter(|(essence, _)| essence.eq_ignore_ascii_case(b"multipart/form-data"))
+        .flat_map(|(_, value)| super::boundaries(value))
+        .map(|boundary| format!("--{boundary}").into_bytes());
+    let first_line = trimmed.starts_with(b"--").then(|| {
+        let end = trimmed.iter().position(|&byte| byte == b'\n');
+        trimmed[..end.unwrap_or(trimmed.len())]
+            .trim_ascii_end()
+            .to_vec()
+    });
+    let mut delimiters: Vec<Vec<u8>> = Vec::new();
+    for delimiter in declared.chain(first_line) {
+        if !delimiters.contains(&delimiter) {
+            delimiters.push(delimiter);
+        }
     }
-    String::from_utf8_lossy(body)
-        .split('&')
-        .filter_map(|pair| {
-            let (name, value) = pair.split_once('=')?;
-            (form_decoded(name) == field).then(|| form_decoded(value))
+    for delimiter in &delimiters {
+        for part in lfi::multipart_parts(body, delimiter) {
+            if part.names().iter().any(|name| folded(name) == wanted) {
+                values.push(String::from_utf8_lossy(part.value).into_owned());
+                let decoded = part.decoded();
+                values.extend(decoded.map(|text| String::from_utf8_lossy(&text).into_owned()));
+            }
+        }
+    }
+    values.extend(String::from_utf8_lossy(body).split('&').filter_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (folded(&form_decoded(name)) == wanted).then(|| form_decoded(value))
+    }));
+    (values, readable)
+}
+
+/// A field name as the loosest backends compare it: some decoders ignore case, and PHP drops
+/// leading spaces and writes `.` and a space as `_`.
+fn folded(name: &str) -> String {
+    name.trim_start_matches(' ')
+        .chars()
+        .map(|c| match c {
+            '.' | ' ' => '_',
+            c => c.to_ascii_lowercase(),
         })
         .collect()
 }
@@ -195,48 +260,6 @@ pub(crate) fn form_decoded(raw: &str) -> String {
     percent_encoding::percent_decode_str(&spaced)
         .decode_utf8_lossy()
         .into_owned()
-}
-
-fn json_value(body: &[u8], field: &str) -> Option<String> {
-    let root: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let found = root.get(field).or_else(|| {
-        field
-            .split('.')
-            .try_fold(&root, |value, part| value.get(part))
-    })?;
-    match found {
-        serde_json::Value::String(text) => Some(text.clone()),
-        serde_json::Value::Number(number) => Some(number.to_string()),
-        _ => None,
-    }
-}
-
-fn multipart_values(body: &[u8], field: &str) -> Vec<String> {
-    let Some(end) = lfi::find(body, b"\r\n") else {
-        return Vec::new();
-    };
-    let boundary = &body[..end];
-    let mut values = Vec::new();
-    let mut rest = &body[end..];
-    while let Some(head_end) = lfi::find(rest, b"\r\n\r\n") {
-        let head = String::from_utf8_lossy(&rest[..head_end]).into_owned();
-        let content = &rest[head_end + 4..];
-        let length = lfi::find(content, boundary).unwrap_or(content.len());
-        let named = head.split(';').any(|part| {
-            part.trim()
-                .strip_prefix("name=")
-                .and_then(|name| name.split("\r\n").next())
-                .is_some_and(|name| name.trim().trim_matches('"') == field)
-        });
-        if named {
-            let value = content[..length]
-                .strip_suffix(b"\r\n")
-                .unwrap_or(&content[..length]);
-            values.push(String::from_utf8_lossy(value).into_owned());
-        }
-        rest = content.get(length + boundary.len()..).unwrap_or_default();
-    }
-    values
 }
 
 /// One counted sign-in, waiting for the backend's answer.
@@ -258,24 +281,39 @@ impl LoginAttempt {
         accounts: &[String],
     ) -> Self {
         let now = Instant::now();
-        let limiter = &tracker.0;
-        limiter.sweep_if_due(now);
+        tracker.clients.sweep_if_due(now);
+        tracker.accounts.sweep_if_due(now);
         let clients = client
             .filter(|_| policy.client_limit > 0)
             .map(|ip| (policy.clients, rate_bucket(ip)));
-        let accounts: Vec<(u32, IpAddr)> = accounts
-            .iter()
-            .filter(|_| policy.account_limit > 0)
-            .map(|account| (policy.accounts, hashed(account.as_bytes())))
-            .collect();
-        let count = |(scope, key): (u32, IpAddr)| {
+        let count = |limiter: &Limiter, (scope, key): (u32, IpAddr)| {
             limiter
                 .record_in(scope, policy.window, key, now)
                 .unwrap_or(0)
         };
+        let client_count = clients.map_or(0, |key| count(&tracker.clients, key));
+        // What the client's own limit refuses for certain never reaches the accounts it names. A
+        // challenge may still be passed.
+        let refused = !policy.observe
+            && client_count > policy.client_limit
+            && clients.is_some()
+            && matches!(
+                policy.client_verdict,
+                WafVerdict::Drop { .. } | WafVerdict::FullDrop { .. }
+            );
+        let accounts: Vec<(u32, IpAddr)> = accounts
+            .iter()
+            .filter(|_| policy.account_limit > 0 && !refused)
+            .map(|account| (policy.accounts, hashed(account.as_bytes())))
+            .collect();
+        let account_count = accounts
+            .iter()
+            .map(|key| count(&tracker.accounts, *key))
+            .max()
+            .unwrap_or(0);
         Self {
-            client_count: clients.map_or(0, count),
-            account_count: accounts.iter().copied().map(count).max().unwrap_or(0),
+            client_count,
+            account_count,
             clients,
             accounts,
             endpoint: Arc::clone(&endpoint.config),
@@ -309,8 +347,11 @@ impl LoginAttempt {
 
     /// A refused attempt told the guesser nothing, so it is not another failure.
     pub(super) fn refund(self) {
-        for (scope, key) in self.clients.into_iter().chain(self.accounts) {
-            self.tracker.0.refund(scope, key);
+        if let Some((scope, key)) = self.clients {
+            self.tracker.clients.refund(scope, key);
+        }
+        for (scope, key) in self.accounts {
+            self.tracker.accounts.refund(scope, key);
         }
     }
 
@@ -339,21 +380,123 @@ impl LoginAttempt {
 mod tests {
     use super::*;
 
+    fn values(body: &[u8], field: &str) -> Vec<String> {
+        body_values(&HeaderMap::new(), body, field).0
+    }
+
     #[test]
     fn accounts_are_read_from_every_body_format() {
+        assert_eq!(values(b"a=1&log=Bob%40x.pl&pwd=2", "log"), ["Bob@x.pl"]);
+        assert_eq!(values(b"u=a&u=b", "u"), ["a", "b"]);
         assert_eq!(
-            body_values(b"a=1&log=Bob%40x.pl&pwd=2", "log"),
-            ["Bob@x.pl"]
-        );
-        assert_eq!(body_values(b"u=a&u=b", "u"), ["a", "b"]);
-        assert_eq!(
-            body_values(br#" {"user":{"email":"a@b"}}"#, "user.email"),
+            values(br#" {"user":{"email":"a@b"}}"#, "user.email"),
             ["a@b"]
         );
-        assert_eq!(body_values(br#"{"user.email":7}"#, "user.email"), ["7"]);
-        assert!(body_values(b"{broken", "user").is_empty());
+        assert_eq!(values(br#"{"user.email":7}"#, "user.email"), ["7"]);
+        assert!(values(b"{broken", "user").is_empty());
         let multipart = b"--X\r\nContent-Disposition: form-data; name=\"pw\"\r\n\r\ns\r\n--X\r\nContent-Disposition: form-data; name=\"user\"\r\nContent-Type: text/plain\r\n\r\nbob\r\n--X--\r\n";
-        assert_eq!(body_values(multipart, "user"), ["bob"]);
-        assert!(body_values(b"--", "user").is_empty());
+        assert_eq!(values(multipart, "user"), ["bob"]);
+        assert!(values(b"--", "user").is_empty());
+    }
+
+    #[test]
+    fn junk_beside_the_account_does_not_hide_it() {
+        for body in [
+            &b"log=junk&log=admin"[..],
+            b"+log=admin&log=junk",
+            b"LOG=admin&log=junk",
+            br#"{"log":"junk","LOG":"admin"}"#,
+            br#"{"log":"admin","log":"junk"}"#,
+            br#"{"log":"junk","a":"&log=admin&pwd=x&z="}"#,
+            b"--B\nContent-Disposition: form-data; name=log\n\nadmin\n--B--",
+        ] {
+            let found = values(body, "log");
+            assert!(
+                found.iter().any(|value| value == "admin"),
+                "{}: {found:?}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "multipart/form-data; boundary=X".parse().unwrap(),
+        );
+        let preamble = b"log=junk&\r\n--X\r\nContent-Disposition: form-data; name=\"log\"\r\n\r\nadmin\r\n--X--\r\n";
+        let (found, _) = body_values(&headers, preamble, "log");
+        assert!(found.iter().any(|value| value == "admin"));
+        let (_, readable) = body_values(&headers, b"{'log':'admin','x':\"&log=junk\"}", "log");
+        assert!(!readable);
+    }
+
+    fn policy() -> LoginPolicy {
+        let domain: DomainConfig = serde_json::from_value(serde_json::json!({
+            "domain": "login.example",
+            "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" },
+            "waf": { "login": {
+                "mode": "on", "account_failures": 10, "client_failures": 3,
+                "client_action": "drop", "account_action": "drop",
+                "endpoints": [{ "path": "/login", "account_from": "body", "account_field": "log" }],
+            } },
+        }))
+        .expect("domain");
+        let mut errors = Vec::new();
+        let policy = LoginPolicy::compile(&domain, &mut errors).expect("policy");
+        assert!(errors.is_empty());
+        policy
+    }
+
+    #[tokio::test]
+    async fn more_accounts_than_are_counted_count_together() {
+        let policy = policy();
+        let tracker = Arc::new(LoginTracker::default());
+        let mut last = None;
+        for n in 0..11 {
+            let body = format!("log=a{n}&log=b{n}&log=c{n}&log=d{n}&log=admin");
+            let req = Request::builder()
+                .method("POST")
+                .uri("/login")
+                .body(crate::server::handler::full_response_body(body))
+                .expect("request");
+            let endpoint = policy.endpoint(&req).expect("endpoint");
+            let (_, accounts) = accounts(req, endpoint, Duration::from_secs(1)).await;
+            let ip = format!("198.51.100.{n}").parse().unwrap();
+            let attempt =
+                LoginAttempt::new(Arc::clone(&tracker), &policy, endpoint, Some(ip), &accounts);
+            last = attempt.judge(&policy);
+        }
+        assert_eq!(last.expect("refused").rule_id, "login:account");
+    }
+
+    #[test]
+    fn invented_accounts_of_a_refused_client_take_no_place() {
+        let policy = policy();
+        let tracker = Arc::new(LoginTracker::with_capacity(8));
+        let attempt = |ip: &str, account: String| {
+            LoginAttempt::new(
+                Arc::clone(&tracker),
+                &policy,
+                &policy.endpoints[0],
+                Some(ip.parse().unwrap()),
+                &[account],
+            )
+        };
+        for n in 0..100 {
+            let attempt = attempt("198.51.100.1", format!("a{n}"));
+            if attempt.judge(&policy).is_some() {
+                attempt.refund();
+            }
+        }
+        assert_eq!(tracker.accounts.tracked(), 3);
+        for n in 0..100 {
+            let _ = attempt(&format!("198.51.100.{}", 2 + n / 50), format!("b{n}"));
+        }
+        assert_eq!(tracker.accounts.tracked(), 8, "full");
+        let refused = (0..4).any(|_| {
+            attempt("203.0.113.9", "bob".into())
+                .judge(&policy)
+                .is_some_and(|decision| decision.rule_id == "login:client")
+        });
+        assert!(refused, "a new client is still counted");
     }
 }

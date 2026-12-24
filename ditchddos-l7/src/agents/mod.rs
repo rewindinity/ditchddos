@@ -176,9 +176,6 @@ pub enum AgentSetError {
 
     #[error("`{path}` is no valid category: {reason}")]
     Category { path: PathBuf, reason: String },
-
-    #[error("more than {MAX_CATEGORIES} User-Agent categories")]
-    TooManyCategories,
 }
 
 /// Lowercase letters, digits, `_` and `-`, starting with a letter or digit.
@@ -504,7 +501,7 @@ thread_local! {
 }
 
 static BUILTIN_SNAPSHOT: LazyLock<Arc<AgentSnapshot>> =
-    LazyLock::new(|| Arc::new(AgentSnapshot::build(Vec::new()).expect("built-in sets compile")));
+    LazyLock::new(|| Arc::new(AgentSnapshot::build(Vec::new())));
 
 impl AgentSnapshot {
     /// The built-in categories alone, for nodes and tests without a base directory.
@@ -519,8 +516,10 @@ impl AgentSnapshot {
     }
 
     /// Built-in sets first, then `files`. Patterns that do not compile or that match a browser are
-    /// left out and counted on their set.
-    pub fn build(files: Vec<LoadedAgentSet>) -> Result<Self, AgentSetError> {
+    /// left out and counted on their set. So are the sets of categories past [`MAX_CATEGORIES`],
+    /// because an error here would stop every reload of the IP sets and the next start of the node.
+    #[must_use]
+    pub fn build(files: Vec<LoadedAgentSet>) -> Self {
         let (builtin_sets, builtin) = &*BUILTIN_PART;
         let mut categories: Vec<String> = BUILTIN.iter().map(|name| (*name).to_owned()).collect();
         let mut sets = builtin_sets.clone();
@@ -533,7 +532,13 @@ impl AgentSnapshot {
                 Some(index) => index,
                 None => {
                     if categories.len() == MAX_CATEGORIES {
-                        return Err(AgentSetError::TooManyCategories);
+                        tracing::warn!(
+                            category = %set.info.category,
+                            set = %set.info.name,
+                            limit = MAX_CATEGORIES,
+                            "Leaving out a User-Agent set: too many categories"
+                        );
+                        continue;
                     }
                     categories.push(set.info.category.clone());
                     categories.len() - 1
@@ -549,13 +554,13 @@ impl AgentSnapshot {
             sets.push(set.info);
         }
         let files = Compiled::new(entries, &mut sets);
-        Ok(Self {
+        Self {
             id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
             categories,
             sets,
             builtin: Arc::clone(builtin),
             files,
-        })
+        }
     }
 
     fn each_match(&self, agent: &[u8], mut each: impl FnMut(&Entry)) {
@@ -827,8 +832,7 @@ mod tests {
         let snapshot = AgentSnapshot::build(vec![
             set("tool", &["mytool/*"]),
             set("partners", &["*PartnerBot*", "re:^acme-[0-9]+$"]),
-        ])
-        .expect("snapshot");
+        ]);
         assert_eq!(names(&snapshot, "MyTool/2"), vec!["tool"]);
         assert_eq!(names(&snapshot, "x PartnerBot y"), vec!["partners"]);
         assert_eq!(names(&snapshot, "ACME-42"), vec!["partners"]);
@@ -841,8 +845,7 @@ mod tests {
     #[test]
     fn a_pattern_that_matches_a_browser_is_left_out_of_its_set() {
         let snapshot =
-            AgentSnapshot::build(vec![set("mine", &["*Chrome*", "*EvilBot*", "*Safari/*"])])
-                .expect("snapshot");
+            AgentSnapshot::build(vec![set("mine", &["*Chrome*", "*EvilBot*", "*Safari/*"])]);
         let mine = snapshot
             .sets()
             .iter()
@@ -856,8 +859,7 @@ mod tests {
     #[test]
     fn cached_results_match_uncached_ones_across_slot_reuse_and_snapshots() {
         let plain = AgentSnapshot::builtin();
-        let custom =
-            AgentSnapshot::build(vec![set("mine", &["*evilbot*", "exactbot"])]).expect("snapshot");
+        let custom = AgentSnapshot::build(vec![set("mine", &["*evilbot*", "exactbot"])]);
         let agents: Vec<String> = (0..4 * CACHE_SLOTS)
             .flat_map(|n| {
                 [
@@ -897,8 +899,7 @@ mod tests {
 
     #[test]
     fn exact_prefix_and_suffix_patterns_hold_only_where_they_are_anchored() {
-        let snapshot = AgentSnapshot::build(vec![set("x", &["exactbot", "lib/*", "*-probe"])])
-            .expect("snapshot");
+        let snapshot = AgentSnapshot::build(vec![set("x", &["exactbot", "lib/*", "*-probe"])]);
         assert_eq!(names(&snapshot, "ExactBot"), vec!["x"]);
         assert!(names(&snapshot, "ExactBot/2").is_empty());
         assert_eq!(names(&snapshot, "lib/1.0"), vec!["x"]);
@@ -952,6 +953,19 @@ mod tests {
         assert_eq!(single.len(), 8);
         assert_eq!(browser_matching_patterns(&patterns), single);
         assert!(browser_matching_patterns(&[]).is_empty());
+    }
+
+    #[test]
+    fn categories_past_the_limit_are_left_out_and_the_rest_still_load() {
+        let snapshot = AgentSnapshot::build(
+            (0..MAX_CATEGORIES)
+                .map(|index| set(&format!("own{index:02}"), &[&format!("agent-{index:02}")]))
+                .collect(),
+        );
+
+        assert_eq!(snapshot.categories().len(), MAX_CATEGORIES);
+        assert_eq!(names(&snapshot, "agent-00"), ["own00"]);
+        assert!(names(&snapshot, "agent-63").is_empty());
     }
 
     #[test]

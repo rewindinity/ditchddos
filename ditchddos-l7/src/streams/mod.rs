@@ -24,6 +24,8 @@ use tokio::task::JoinHandle;
 
 /// A port that is taken, or an address that is not there yet, is tried again this often.
 const RETRY: Duration = Duration::from_secs(10);
+/// Pause before a stream whose task panicked opens again, so that it cannot spin.
+const REOPEN: Duration = Duration::from_secs(1);
 /// A backend that did not answer is passed over for this long while another one can serve.
 const BACKEND_REST: Duration = Duration::from_secs(10);
 /// Clients whose new connections are counted; past it only the stream's own limit holds.
@@ -377,7 +379,15 @@ impl Stream {
     }
 
     /// In turn, the ones that failed lately last.
-    fn backends_in_turn(&self) -> Vec<&Backend> {
+    fn backends_in_turn(&self) -> impl Iterator<Item = &Backend> {
+        let (only, several) = match self.backends.as_slice() {
+            [only] => (Some(only), Vec::new()),
+            _ => (None, self.several_in_turn()),
+        };
+        only.into_iter().chain(several)
+    }
+
+    fn several_in_turn(&self) -> Vec<&Backend> {
         let first = self.next.fetch_add(1, Ordering::Relaxed);
         let count = self.backends.len();
         let mut order: Vec<&Backend> = (0..count)
@@ -474,7 +484,7 @@ async fn reconcile(
         if running.contains_key(name) {
             continue;
         }
-        match start(shared, wanted) {
+        match start(shared, wanted, changed) {
             Ok(stream) => {
                 counters(name).set_error(None);
                 tracing::info!(stream = name, bind = %wanted.bind, protocol = wanted.protocol.as_str(), "Stream open");
@@ -493,7 +503,36 @@ async fn reconcile(
     }
 }
 
-fn start(shared: &Shared, config: &StreamConfig) -> std::io::Result<Running> {
+/// Has the stream opened again when its task ends without being told to, as a panic ends it.
+struct Reopen {
+    name: String,
+    stopped: watch::Receiver<bool>,
+    changed: Arc<Notify>,
+}
+
+impl Drop for Reopen {
+    fn drop(&mut self) {
+        if *self.stopped.borrow() {
+            return;
+        }
+        // Without a runtime the process is on its way out.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        tracing::error!(stream = %self.name, "A stream ended by itself; opening it again");
+        let changed = Arc::clone(&self.changed);
+        runtime.spawn(async move {
+            tokio::time::sleep(REOPEN).await;
+            changed.notify_one();
+        });
+    }
+}
+
+fn start(
+    shared: &Shared,
+    config: &StreamConfig,
+    changed: &Arc<Notify>,
+) -> std::io::Result<Running> {
     let address = config
         .address()
         .ok_or_else(|| std::io::Error::other("not an address"))?;
@@ -514,7 +553,13 @@ fn start(shared: &Shared, config: &StreamConfig) -> std::io::Result<Running> {
             Box::pin(udp::serve(stream, sockets, stopped))
         }
     };
+    let reopen = Reopen {
+        name: config.name.clone(),
+        stopped: stop.subscribe(),
+        changed: Arc::clone(changed),
+    };
     let task = tokio::spawn(async move {
+        let _reopen = reopen;
         tokio::select! {
             () = serve => {}
             () = async {
@@ -532,4 +577,31 @@ fn start(shared: &Shared, config: &StreamConfig) -> std::io::Result<Running> {
         stop,
         task,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_panics_opens_again_and_one_that_was_stopped_does_not() {
+        for told_to_stop in [false, true] {
+            let changed = Arc::new(Notify::new());
+            let (stop, stopped) = watch::channel(false);
+            let reopen = Reopen {
+                name: "game".to_string(),
+                stopped,
+                changed: Arc::clone(&changed),
+            };
+            let _ = stop.send(told_to_stop);
+            let ended = tokio::spawn(async move {
+                let _reopen = reopen;
+                assert!(told_to_stop, "the panic of a serving task");
+            })
+            .await;
+            assert_eq!(ended.is_err(), !told_to_stop);
+            let woken = tokio::time::timeout(2 * REOPEN, changed.notified()).await;
+            assert_eq!(woken.is_ok(), !told_to_stop);
+        }
+    }
 }

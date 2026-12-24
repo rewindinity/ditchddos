@@ -11,8 +11,12 @@ export function domainsChanged() {
 }
 
 export async function loadDomain(name) {
-  const domains = await api.domains();
-  return domains.find(({ domain }) => domain.domain === name) ?? null;
+  try {
+    return await api.domain(name);
+  } catch (err) {
+    if (err.status === 404) return null;
+    throw err;
+  }
 }
 
 export function missing(root, name) {

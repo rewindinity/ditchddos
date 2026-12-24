@@ -37,7 +37,13 @@ sudo systemctl restart ditchddos
 Run both on the other node, which must be installed and set up already, and let the main node
 through to the port there. The token holds the node's own API key, the cluster CA and a server
 certificate for that address with its private key, so it works for 24 hours and should not be
-shared; **New join command** issues another at any time, with the same key. The panel keeps the CA in `certs/cluster/` (`ca.pem`, `ca.key`,
+shared. Once the node has joined, the first sync round gives it a new key, and the one in the
+command opens nothing any more; the round after the 24 hours does the same for a command that was
+never run. **New join command** issues another at any time: with a new key for a node that never
+joined, and with the current one for a node already here, which keeps syncing until it joins again.
+The certificate in a command stays valid for its year, but without a key it opens nothing. A node
+that cannot be given a new key shows a warning; use **New key for this node** then, and also after
+an upgrade from v0.0.5 or older for nodes that joined before it. The panel keeps the CA in `certs/cluster/` (`ca.pem`, `ca.key`,
 `panel-client.pem`, `panel-client.key`, the same files the setup's "generate the cluster CA" writes);
 the joined node writes `certs/cluster/join-ca.pem`, `join-node.pem` and `join-node.key`, and sets
 `cluster.api_key`, `api_bind`, `tls` and, when it had none, `accept` with every scope. Nothing else
@@ -140,7 +146,8 @@ On the node, the join command sets `cluster.source` and leaves `cluster.api_bind
 Its log says why it cannot connect, once per change: a wrong address, a closed port, a certificate
 for another address, or a key the source no longer knows. Both ends check each other's certificate
 against the cluster CA, and the node also sends its key; a connection waits at most 90 seconds before
-the source closes it and the node opens a fresh one, so NAT tables never forget it. Release 0.0.4 and
+the source closes it and the node opens a fresh one, so NAT tables never forget it. A node that first
+connects after its join command ended is refused and needs a new command. Release 0.0.4 and
 older cannot join this way.
 
 ## Domains kept on this node
@@ -161,8 +168,10 @@ sudo ditchddos cluster leave --remove-domains
 sudo systemctl restart ditchddos
 ```
 
-The node stops taking pushes: its cluster API settings and the join certificate go, ACME runs for
-every domain again, and nothing else changes. Remove it in the source's panel as well.
+The node stops taking pushes: its cluster API settings, the key its source had and the join
+certificate go, ACME runs for every domain again, and nothing else changes. A node that sends to
+nodes of its own keeps the certificate for them, and each gets the old key as its own in
+`cluster.peers`; if those nodes shared that key with the source, use **New keys for every node**. Remove it in the source's panel as well.
 
 **Remove** on the node's card does both at once when the node runs v0.0.5 or later: it asks the node
 to leave (keeping the domains it got, or removing them) and then forgets it here. When the node
@@ -218,7 +227,15 @@ scopes it takes), and accepts any change to its own domains, which the source ne
 removes. The Clusters page of the receiver lists them.
 
 `cluster.accept` holds for files as well: the source neither writes nor deletes certificates, sets or
-templates of a scope the receiver does not take.
+templates of a scope the receiver does not take. It also cannot run or approve feed updates without
+`sets_feeds`, country and ASN updates without `sets_geo_asn`, or certificate renewals without
+`certificates`. Whatever a node accepts, the source's key still lets it read the node's state, purge
+its cache, lift bans, set its XDP limits, replace the cluster key and the certificate of a join
+command, and make it leave the cluster.
+
+A source may have a node run a protection check against another machine, but never against the node
+itself, over loopback or on a link-local address. With an `accept` list short of every scope the only
+targets are the source's own address and the nodes this one names by IP address in `cluster`.
 
 ## Edges that sync each other
 
@@ -245,6 +262,11 @@ any path with `cluster.local_paths`:
 | `sets_custom`, `sets_feeds`, `sets_geo_asn` | own lists, feed definitions, country and ASN selections and files |
 | `bans`, `alerts`, `xdp`, `telemetry` | manual bans and threat reporting; notification channels and reports; XDP settings; the statistics database |
 
+A push to a node with scopes holds only what that node takes; the rest, such as the cookie secret, the
+database URL or notification channels, does not leave the source. Two things go further than the
+scope names: with `domains` each domain is sent whole, since one the node lacks arrives whole, and
+`waf` brings the domain's Under Attack settings, which only a node on v0.0.5 or older applies.
+
 The node's own settings (`node_id`, listeners, panel, cluster, metrics) are never synced. Domains are
 merged by name: one that exists only on the receiver stays, and one the source deletes, or stops
 sending, is deleted on the receiver only if it came from that source (`state/cluster-sync.json`
@@ -252,6 +274,9 @@ records the origin). A scope edited on the receiver since its last push is held,
 its Clusters page shows the held push with a diff per scope to take or discard. When the source is
 gone, promote the receiver in the panel or with `ditchddos cluster promote`: everything becomes
 editable, ACME runs there again, and pushes from the old source wait for review when it comes back.
+Its files (lists, bans, templates, certificates) are refused meanwhile, not held: they arrive once the
+node is given back to the source. A scope that only single domains take is held like any other, and
+taking one held scope leaves the others as they are, also for those domains.
 A worker that predates scopes still receives the whole configuration, as before. With `cluster.tls`
 used both ways, the certificate needs both the server and the client usage.
 

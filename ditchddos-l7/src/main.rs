@@ -19,6 +19,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+/// Every request allocates a few dozen times; measured against glibc this takes a tenth off its CPU.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
+/// Runs as a runtime worker goes idle, so that what a flood left behind goes back to the system.
+fn collect_when_due() {
+    if ditchddos_l7::supervise::collect_is_due() {
+        // SAFETY: it only releases unused pages of this thread's heap.
+        unsafe { mi_collect(true) };
+    }
+}
+
 /// Set once the L7 listeners exist; reloads before that have nothing of theirs to refresh.
 type LateRefresh = Arc<OnceLock<NodeRefresh>>;
 
@@ -26,6 +42,7 @@ type LateRefresh = Arc<OnceLock<NodeRefresh>>;
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn main() -> Result<ExitCode> {
+    ditchddos_l7::supervise::avoid_huge_pages();
     ditchddos_l7::supervise::limit_malloc_arenas();
     let args = CliArgs::parse();
     init_logging(&args);
@@ -95,10 +112,17 @@ fn main() -> Result<ExitCode> {
             })
         }
         #[cfg(unix)]
-        None if ditchddos_l7::operate::already_running(&args) => Ok(ExitCode::FAILURE),
+        None if ditchddos_l7::operate::already_running(&args)
+            || ditchddos_l7::operate::refuses_root(&args) =>
+        {
+            Ok(ExitCode::FAILURE)
+        }
         None => {
-            let runtime =
-                tokio::runtime::Runtime::new().context("failed to start the async runtime")?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .on_thread_park(collect_when_due)
+                .build()
+                .context("failed to start the async runtime")?;
             let outcome = runtime.block_on(run(args));
             // Dropping the runtime would wait for every blocking task, however long it runs, while
             // the ports stay unbound for the node systemd starts next.
@@ -186,6 +210,7 @@ fn run_check_config(args: &CliArgs, allow_unknown: bool) -> ExitCode {
                 .into_iter()
                 .collect();
             warnings.extend(ditchddos_l7::xdp::firewall_warnings(&config));
+            warnings.extend(ditchddos_l7::config::access_warnings(&config));
             if layout.emergency_marker().exists() {
                 warnings.push(format!(
                     "the emergency bypass is on ({}), so nothing is filtered; `ditchddos-emergency on` ends it",
@@ -360,9 +385,10 @@ fn run_cluster_leave(layout: &DirectoryLayout, remove_domains: bool) -> ExitCode
         let mut config = ConfigEngine::read_file(path).map_err(|err| err.to_string())?;
         let state_file = layout.cluster_sync_file();
         let state = SyncState::load(&state_file);
-        let left = join::leave(&mut config, layout.base_dir(), &state, remove_domains)?;
+        let left = join::leave(&mut config, layout.base_dir(), &state, remove_domains);
         ditchddos_l7::config_check::validate_config(&config)?;
         ConfigEngine::write_file(path, &config).map_err(|err| err.to_string())?;
+        let deleted_files = left.delete_files()?;
         match std::fs::remove_file(&state_file) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -372,10 +398,15 @@ fn run_cluster_leave(layout: &DirectoryLayout, remove_domains: bool) -> ExitCode
             .role
             .as_ref()
             .is_some_and(|role| role.mode == ditchddos_l7::config::RoleMode::WafOnly);
-        Ok((left, waf_only, config.database_config_url.is_some()))
+        Ok((
+            left,
+            deleted_files,
+            waf_only,
+            config.database_config_url.is_some(),
+        ))
     })();
     match outcome {
-        Ok((left, waf_only, in_database)) => {
+        Ok((left, deleted_files, waf_only, in_database)) => {
             match &left.source {
                 Some(source) => println!("This node no longer takes pushes from {source}."),
                 None => println!("This node no longer takes pushes."),
@@ -388,7 +419,7 @@ fn run_cluster_leave(layout: &DirectoryLayout, remove_domains: bool) -> ExitCode
                 };
                 println!("{verb}: {}", left.domains.join(", "));
             }
-            if left.deleted_files {
+            if deleted_files {
                 println!("Deleted the join certificate.");
             }
             println!("ACME renews this node's certificates itself again.");
@@ -741,6 +772,8 @@ async fn run(mut args: CliArgs) -> Result<()> {
     let _watchdog = ditchddos_l7::supervise::spawn_watchdog();
     ditchddos_l7::supervise::spawn_memory_trim();
     let config_path = args.config_path();
+    #[cfg(unix)]
+    let hangups = listen_for_hangups();
     // Nothing binds or touches XDP before the setup has finished.
     if ditchddos_l7::setup::needs_setup(&config_path).map_err(anyhow::Error::msg)? {
         // The setup waits on a person, which no start timeout should cut short.
@@ -787,7 +820,9 @@ async fn run(mut args: CliArgs) -> Result<()> {
     #[cfg(unix)]
     let reload = reloader(&runtime, manager.clone(), Arc::clone(&late_refresh));
     #[cfg(unix)]
-    spawn_reload_on_sighup(Arc::clone(&reload));
+    if let Some(hangups) = hangups {
+        spawn_reload_on_sighup(hangups, Arc::clone(&reload));
+    }
     spawn_database_follower(&runtime, manager.clone(), Arc::clone(&late_refresh));
 
     if runtime.mode.runs_waf() {
@@ -1142,19 +1177,24 @@ fn reloader(
     })
 }
 
-/// The handler is installed before this returns, because `SIGHUP` would otherwise terminate the
-/// process.
+/// Called before systemd learns that the node is up, because a `systemctl reload` would otherwise
+/// terminate it. A reload asked for during the start waits until the node can do it.
 #[cfg(unix)]
-fn spawn_reload_on_sighup(reload: ditchddos_l7::control::Reload) {
+fn listen_for_hangups() -> Option<tokio::signal::unix::Signal> {
     use tokio::signal::unix::{SignalKind, signal};
 
-    let mut sighup = match signal(SignalKind::hangup()) {
-        Ok(sighup) => sighup,
-        Err(err) => {
+    signal(SignalKind::hangup())
+        .inspect_err(|err| {
             error!(%err, "Failed to install SIGHUP handler; reloading by signal is unavailable");
-            return;
-        }
-    };
+        })
+        .ok()
+}
+
+#[cfg(unix)]
+fn spawn_reload_on_sighup(
+    mut sighup: tokio::signal::unix::Signal,
+    reload: ditchddos_l7::control::Reload,
+) {
     tokio::spawn(async move {
         while sighup.recv().await.is_some() {
             reload().await;

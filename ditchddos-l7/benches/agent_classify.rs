@@ -22,7 +22,6 @@ fn with_file() -> AgentSnapshot {
             .filter_map(|line| Pattern::parse(line).expect("valid"))
             .collect(),
     }])
-    .expect("snapshot")
 }
 
 fn classify(c: &mut Criterion) {

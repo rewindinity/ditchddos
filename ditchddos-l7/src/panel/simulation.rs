@@ -2,6 +2,7 @@
 
 use super::Panel;
 use super::activity::ActivityKind;
+use crate::config::ClusterConfig;
 use crate::server::admin::Refusal;
 use crate::simulation::{self, RemoteRequest, StartRequest, Status, l7::Check};
 use http::{StatusCode, Uri};
@@ -44,6 +45,13 @@ pub(super) struct PanelAbort {
     from: Option<String>,
 }
 
+fn may_target(cluster: &ClusterConfig, target: IpAddr) -> bool {
+    let target = target.to_canonical();
+    crate::net::is_public(target)
+        || crate::cluster::names_address(cluster, target)
+        || (!target.is_loopback() && crate::bans::local_addresses().contains(&target))
+}
+
 impl Panel {
     pub(super) async fn simulation_view(&self, uri: &Uri) -> Result<Status, Refusal> {
         match super::api::query_param(uri, "node") {
@@ -57,7 +65,13 @@ impl Panel {
         }
     }
 
-    pub(super) async fn start_simulation(&self, start: PanelStart) -> Result<Status, Refusal> {
+    /// `restricted` for a token or panel user, who must not aim a worker at whatever else it
+    /// reaches on its network.
+    pub(super) async fn start_simulation(
+        &self,
+        start: PanelStart,
+        restricted: bool,
+    ) -> Result<Status, Refusal> {
         let config = self.context.engine.snapshot();
         let what = format!(
             "{}{}",
@@ -95,6 +109,14 @@ impl Panel {
                     .domain
                     .or_else(|| config.domains.first().map(|domain| domain.domain.clone()))
                     .ok_or_else(|| Refusal::unprocessable("no domain to send as the host name"))?;
+                if config.find_domain(&host).is_none() {
+                    return Err(Refusal::unprocessable("no such domain"));
+                }
+                if restricted && !may_target(&config.cluster, target) {
+                    return Err(Refusal::unprocessable(
+                        "only the administrator can aim a check at a private address that is not a node's",
+                    ));
+                }
                 if start.l3 {
                     return Err(Refusal::unprocessable(
                         "the L3 self-test runs on a node itself",
@@ -134,6 +156,25 @@ impl Panel {
                 .abort_simulation(&url)
                 .await
                 .map_err(|err| Refusal::new(StatusCode::BAD_GATEWAY, err)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_token_aims_only_at_public_addresses_and_nodes() {
+        let cluster = ClusterConfig {
+            worker_nodes: vec!["https://10.8.0.9:9443".into()],
+            ..ClusterConfig::default()
+        };
+        let allowed = |ip: &str| may_target(&cluster, ip.parse().expect("ip"));
+        assert!(allowed("8.8.8.8"));
+        assert!(allowed("10.8.0.9"));
+        for inward in ["10.8.0.10", "127.0.0.1", "::1", "169.254.169.254"] {
+            assert!(!allowed(inward), "{inward}");
         }
     }
 }

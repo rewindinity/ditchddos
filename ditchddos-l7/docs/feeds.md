@@ -88,7 +88,8 @@ longest prefix decides: its own rule first, else the rules of the groups it belo
 can name `AS<n>` or `group:<name>` in `allowed_sources`. In XDP, `xdp.xdp_asn_sets` drops under the
 `asn` preset (`preset_asn`), and `xdp.xdp_asn_pass_sets` whitelists, which also subtracts those
 networks from every other drop list a feed writes. Like every pass set, it is a `trust` entry in XDP:
-it exempts the networks from lists and bans, not from the SYN proxy or the per-source limits. Request logs and incidents name the AS. On a log
+it exempts the networks from lists and bans, not from the SYN proxy, the per-source limits or the
+host firewall. Request logs and incidents name the AS. On a log
 row, "Which AS is this address?" asks RIPEstat `network-info` from the panel, cached for a day, and
 offers to add the AS. The routes are `GET /api/asns`, `POST /api/asns` (`{ "number", "group" }`),
 `POST /api/asns/update`, `GET /api/asns/lookup?ip=`, `POST /api/asns/{AS<n>|group-<name>}/apply-held`

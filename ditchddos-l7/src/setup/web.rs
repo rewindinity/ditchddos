@@ -10,7 +10,8 @@ use crate::panel::auth::{LoginThrottle, random_hex};
 use crate::panel::tls::{PanelCertificates, PanelTls};
 use crate::panel::{CONTENT_POLICY, totp};
 use crate::server::admin::{
-    AdminLimits, ApiResponse, Refusal, json_response, read_body, reply, run_admin_listener,
+    AdminLimits, Admission, ApiResponse, Refusal, json_response, read_body, reply,
+    run_admin_listener,
 };
 use bytes::Bytes;
 use http::header::{
@@ -23,7 +24,7 @@ use hyper::body::Incoming;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,7 +37,12 @@ pub const TOKEN_FILE: &str = "setup-token";
 const TOKEN_TTL: Duration = Duration::from_secs(3600);
 const SESSION_COOKIE: &str = "ditch_setup";
 const REQUEST_HEADER: &str = "x-ditch-setup";
-const MAX_CONNECTIONS: usize = 16;
+const MAX_CONNECTIONS: usize = 64;
+/// Far below the total, so that one address cannot take every slot of a wizard open to the
+/// Internet. A browser needs a few.
+const MAX_CONNECTIONS_PER_ADDRESS: usize = 6;
+/// Kept for loopback, such as an SSH tunnel, and for the address that holds the session.
+const RESERVED_CONNECTIONS: usize = 16;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Lets the answer to the final request reach the browser before the listener closes.
 const CLOSE_DELAY: Duration = Duration::from_millis(500);
@@ -75,13 +81,18 @@ struct Token {
     used: bool,
 }
 
+struct Session {
+    value: String,
+    client: IpAddr,
+}
+
 struct SetupState {
     layout: DirectoryLayout,
     base: DitchConfig,
     mode_hint: Option<OperatingMode>,
     detected: Detected,
     token: Mutex<Token>,
-    session: Mutex<Option<String>>,
+    session: Mutex<Option<Session>>,
     throttle: LoginThrottle,
     probes: Semaphore,
     discord: Discord,
@@ -157,9 +168,12 @@ impl SetupServer {
 
         let (shutdown, shutdown_rx) = watch::channel(false);
         let limits = AdminLimits {
-            per_address: crate::panel::MAX_CONNECTIONS_PER_ADDRESS,
-            ..AdminLimits::shared(MAX_CONNECTIONS, true)
+            max_connections: MAX_CONNECTIONS,
+            keep_alive: true,
+            per_address: MAX_CONNECTIONS_PER_ADDRESS,
+            reserved: RESERVED_CONNECTIONS,
         };
+        let admission: Arc<dyn Admission> = Arc::clone(&state) as Arc<dyn Admission>;
         let handler_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
             let rotate = {
@@ -175,7 +189,7 @@ impl SetupServer {
                 }
             };
             tokio::select! {
-                () = run_admin_listener(listener, Some(acceptor), limits, None, shutdown_rx, move |req, peer| {
+                () = run_admin_listener(listener, Some(acceptor), limits, Some(admission), shutdown_rx, move |req, peer| {
                     let state = Arc::clone(&handler_state);
                     async move { state.handle(req, peer).await }
                 }) => {}
@@ -270,6 +284,20 @@ fn is_same_origin<B>(req: &Request<B>) -> bool {
     origin_host.is_some() && origin_host == host
 }
 
+impl Admission for SetupState {
+    fn allows(&self, _peer: IpAddr) -> bool {
+        true
+    }
+
+    fn is_known(&self, peer: IpAddr) -> bool {
+        self.session.lock().is_ok_and(|session| {
+            session
+                .as_ref()
+                .is_some_and(|session| session.client == peer)
+        })
+    }
+}
+
 impl SetupState {
     fn issue_token(&self, file: &std::path::Path) -> Result<(), SetupServerError> {
         let value =
@@ -325,7 +353,7 @@ impl SetupState {
         self.session
             .lock()
             .ok()
-            .and_then(|session| session.clone())
+            .and_then(|session| session.as_ref().map(|session| session.value.clone()))
             .is_some_and(|expected| crate::cluster::key_matches(&expected, presented.as_bytes()))
     }
 
@@ -399,12 +427,6 @@ impl SetupState {
     async fn exchange(&self, req: Request<Incoming>, peer: SocketAddr) -> ApiResponse {
         let client = peer.ip().to_canonical();
         let now = Instant::now();
-        if self.throttle.is_blocked(client, now) {
-            return reply(Err::<(), _>(Refusal::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many wrong tokens; wait a minute",
-            )));
-        }
         let presented = match json_body::<TokenExchange>(req).await {
             Ok(exchange) => exchange.token,
             Err(refused) => return reply(Err::<(), _>(refused)),
@@ -418,7 +440,15 @@ impl SetupState {
             }
             valid
         });
+        // Checked after the token, which is too long to guess: strangers who send wrong ones must
+        // not keep out the operator who has the right one.
         if !accepted {
+            if self.throttle.is_blocked(client, now) {
+                return reply(Err::<(), _>(Refusal::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many wrong tokens; wait a minute",
+                )));
+            }
             self.throttle.record_failure(client, now);
             return reply(Err::<(), _>(Refusal::new(
                 StatusCode::UNAUTHORIZED,
@@ -429,7 +459,10 @@ impl SetupState {
             return reply(Err::<(), _>(Refusal::internal("no randomness available")));
         };
         if let Ok(mut current) = self.session.lock() {
-            *current = Some(session.clone());
+            *current = Some(Session {
+                value: session.clone(),
+                client,
+            });
         }
         let cookie =
             format!("{SESSION_COOKIE}={session}; HttpOnly; Secure; SameSite=Strict; Path=/");

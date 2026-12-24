@@ -2,7 +2,7 @@ use crate::config::{DitchConfig, DomainConfig, OfferedChallenges};
 use crate::metrics::DomainMetrics;
 use crate::optimization::CacheRules;
 use crate::server::h2_fingerprint::Http2Fingerprint;
-use crate::server::runtime::{ConfigRuntime, DomainRuntime};
+use crate::server::runtime::{ConfigRuntime, DomainRuntime, RuntimeHandle};
 use crate::tls::{Ja4Fingerprint, NegotiatedAlpn, TlsProtocolVersion};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -242,7 +242,7 @@ impl ClientAddress {
 #[derive(Debug, Clone)]
 pub struct RequestContext {
     connection: Arc<ConnectionMetadata>,
-    runtime: Arc<ConfigRuntime>,
+    runtime: RuntimeHandle,
     host: String,
     domain_index: Option<usize>,
     client: ClientAddress,
@@ -256,15 +256,15 @@ impl RequestContext {
         host: String,
         domain_index: Option<usize>,
     ) -> Self {
-        let runtime = Arc::new(ConfigRuntime::new(&config));
+        let runtime = RuntimeHandle::detached(ConfigRuntime::new(&config));
         Self::with_runtime(connection, runtime, host, domain_index)
     }
 
-    /// The request path's constructor: `runtime` is shared by every request of a configuration.
+    /// The request path's constructor: `runtime` is shared by a worker's requests.
     #[must_use]
     pub(crate) fn with_runtime(
         connection: Arc<ConnectionMetadata>,
-        runtime: Arc<ConfigRuntime>,
+        runtime: RuntimeHandle,
         host: String,
         domain_index: Option<usize>,
     ) -> Self {
@@ -315,7 +315,7 @@ impl RequestContext {
         self.runtime.config()
     }
 
-    pub(crate) const fn runtime(&self) -> &Arc<ConfigRuntime> {
+    pub(crate) const fn runtime(&self) -> &RuntimeHandle {
         &self.runtime
     }
 

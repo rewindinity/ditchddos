@@ -69,6 +69,7 @@ struct Inner {
         )>,
     >,
     tunnels: Arc<crate::cluster::tunnel::Tunnels>,
+    joins: Arc<crate::cluster::pending::PendingJoins>,
     /// The port nodes that fetch connect to, while `cluster.pull_listener` is set.
     pull: tokio::sync::Mutex<Option<crate::cluster::tunnel::PullServer>>,
     /// Held for a whole round, so that a round for one node never pushes beside a full one.
@@ -92,6 +93,9 @@ impl ClusterManager {
             inner: Arc::new(Inner {
                 engine,
                 files: SyncedFiles::new(layout.clone()),
+                joins: Arc::new(crate::cluster::pending::PendingJoins::load(
+                    layout.cluster_joins_file(),
+                )),
                 layout,
                 statuses: Mutex::default(),
                 wake: Notify::new(),
@@ -191,6 +195,7 @@ impl ClusterManager {
             tls,
             self.inner.engine.clone(),
             Arc::clone(&self.inner.tunnels),
+            Arc::clone(&self.inner.joins),
             returned,
         )
         .await
@@ -208,6 +213,38 @@ impl ClusterManager {
             .connected(name)
             .then(|| self.inner.tunnels.last_seen(name))
             .flatten()
+    }
+
+    /// Whether no node has answered yet with the key of the last join command for `url`, so the
+    /// next command may bring another.
+    #[must_use]
+    pub fn never_joined(&self, url: &str) -> bool {
+        self.inner.joins.never_joined(url)
+    }
+
+    /// Follows the join command issued for `url` until its key is replaced; `first` when the node
+    /// had no key before it.
+    ///
+    /// # Errors
+    /// The state file could not be written.
+    pub async fn join_issued(
+        &self,
+        config: &DitchConfig,
+        url: &str,
+        cert_expires_unix: Option<u64>,
+        expires_unix: u64,
+        first: bool,
+    ) -> std::io::Result<()> {
+        let (joins, cluster, url) = (
+            Arc::clone(&self.inner.joins),
+            config.cluster.clone(),
+            url.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || {
+            joins.issued(&cluster, &url, cert_expires_unix, expires_unix, first)
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 
     pub fn request_sync(&self) {

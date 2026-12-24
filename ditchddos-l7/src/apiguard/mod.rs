@@ -7,7 +7,7 @@ pub mod schema;
 use crate::config::{ApiAuth, ApiConfig, ApiEndpoint, ApiMode, DomainConfig, SubjectLimit};
 use crate::server::handler::{ReqBody, RespBody, full_response_body};
 use crate::server::metadata::RequestContext;
-use crate::waf::{WafDecision, WafRequest, WafRule, WafVerdict};
+use crate::waf::{ResolvedPath, WafDecision, WafRequest, WafRule, WafVerdict};
 use dashmap::DashMap;
 use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -18,6 +18,9 @@ use std::time::Duration;
 
 pub const RULE_PREFIX: &str = "api";
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// A larger body is parsed off the async workers, which every other request needs.
+const INLINE_PARSE_BYTES: usize = 64 * 1024;
+const MAX_LOGGED_PATH: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -60,12 +63,48 @@ impl Refusal {
     }
 }
 
-/// A path template split into segments, each with whether it is a `{name}`.
-type Template = Box<[(Box<str>, bool)]>;
+/// The path templates by segment, so that a request is compared with those that share its first
+/// segments only.
+#[derive(Default)]
+struct TemplateNode {
+    literals: HashMap<Box<str>, TemplateNode>,
+    /// Where a `{name}` segment leads.
+    param: Option<Box<TemplateNode>>,
+    /// Indexes of the endpoints whose template ends here.
+    endpoints: Vec<usize>,
+}
+
+impl TemplateNode {
+    fn insert(&mut self, template: &str, index: usize) {
+        let mut node = self;
+        for segment in template.trim_end_matches('/').split('/') {
+            node = if segment.starts_with('{') && segment.ends_with('}') {
+                node.param.get_or_insert_default()
+            } else {
+                node.literals.entry(segment.into()).or_default()
+            };
+        }
+        node.endpoints.push(index);
+    }
+
+    fn visit(&self, mut rest: std::str::Split<'_, char>, found: &mut impl FnMut(usize)) {
+        let Some(segment) = rest.next() else {
+            self.endpoints.iter().copied().for_each(found);
+            return;
+        };
+        if let Some(node) = self.literals.get(segment) {
+            node.visit(rest.clone(), found);
+        }
+        if let Some(node) = self.param.as_ref().filter(|_| !segment.is_empty()) {
+            node.visit(rest, found);
+        }
+    }
+}
 
 /// A domain's API settings as requests are checked against them, built once per configuration.
 pub(crate) struct CompiledApi {
-    templates: Box<[Template]>,
+    templates: TemplateNode,
+    checks_bodies: bool,
     key_header: Option<HeaderName>,
     /// Configured key digests to the caller they name. The first entry of a digest wins.
     keys: HashMap<[u8; 32], String>,
@@ -77,18 +116,10 @@ pub(crate) struct CompiledApi {
 impl CompiledApi {
     pub(crate) fn new(domain: &DomainConfig) -> Self {
         let api = &domain.waf.api;
-        let templates = api
-            .endpoints
-            .iter()
-            .map(|endpoint| {
-                endpoint
-                    .path
-                    .trim_end_matches('/')
-                    .split('/')
-                    .map(|want| (want.into(), want.starts_with('{') && want.ends_with('}')))
-                    .collect()
-            })
-            .collect();
+        let mut templates = TemplateNode::default();
+        for (index, endpoint) in api.endpoints.iter().enumerate() {
+            templates.insert(&endpoint.path, index);
+        }
         let (key_header, keys) = match &api.auth {
             Some(ApiAuth::ApiKey { header, keys }) => {
                 let mut digests = HashMap::new();
@@ -105,6 +136,7 @@ impl CompiledApi {
         };
         Self {
             templates,
+            checks_bodies: api.endpoints.iter().any(|endpoint| endpoint.body.is_some()),
             key_header,
             keys,
             scope: crate::waf::scope_id(domain.domain.clone()),
@@ -133,24 +165,50 @@ impl CompiledApi {
             return Ok(None);
         }
         let mut path_known = false;
-        for (endpoint, template) in api.endpoints.iter().zip(&self.templates) {
-            if !template_matches(template, path) {
-                continue;
-            }
-            path_known = true;
-            if endpoint
-                .methods
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(method.as_str()))
-            {
-                return Ok(Some(endpoint));
-            }
+        let mut first: Option<usize> = None;
+        self.templates
+            .visit(path.trim_end_matches('/').split('/'), &mut |index| {
+                path_known = true;
+                let allowed = api.endpoints[index]
+                    .methods
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(method.as_str()));
+                if allowed && first.is_none_or(|first| index < first) {
+                    first = Some(index);
+                }
+            });
+        match first {
+            Some(index) => Ok(Some(&api.endpoints[index])),
+            None if path_known => Err(Refusal::MethodNotAllowed),
+            None => Err(Refusal::UnknownEndpoint),
         }
-        Err(if path_known {
-            Refusal::MethodNotAllowed
-        } else {
-            Refusal::UnknownEndpoint
-        })
+    }
+
+    /// The endpoints a request must satisfy: the one its path names as sent, and the one it names
+    /// once normalized if that is another, since the backend may serve either.
+    fn endpoints<'a>(
+        &self,
+        api: &'a ApiConfig,
+        method: &Method,
+        raw: &str,
+        path: &ResolvedPath<'_>,
+    ) -> Result<[Option<&'a ApiEndpoint>; 2], Refusal> {
+        let resolved = self.endpoint(api, method, &path.normalized);
+        if raw == path.normalized {
+            return Ok([resolved?, None]);
+        }
+        match (self.endpoint(api, method, raw), resolved) {
+            (Ok(sent), Ok(resolved)) => {
+                let same = sent.map(std::ptr::from_ref) == resolved.map(std::ptr::from_ref);
+                Ok([sent, resolved.filter(|_| !same)])
+            }
+            // An id may hold an encoded slash, as in `/projects/group%2Fname`.
+            (Ok(sent), Err(Refusal::UnknownEndpoint)) if !path.traversal && !path.over_encoded => {
+                Ok([sent, None])
+            }
+            (Err(Refusal::UnknownEndpoint), Ok(resolved)) => Ok([None, resolved]),
+            (_, Err(refusal)) | (Err(refusal), _) => Err(refusal),
+        }
     }
 }
 
@@ -168,17 +226,23 @@ fn decode_sha256(hex: &str) -> Option<[u8; 32]> {
     Some(digest)
 }
 
-fn template_matches(template: &[(Box<str>, bool)], path: &str) -> bool {
-    let mut given = path.trim_end_matches('/').split('/');
-    for (want, param) in template {
-        let Some(have) = given.next() else {
-            return false;
-        };
-        if !(*param && !have.is_empty()) && **want != *have {
-            return false;
-        }
+/// The value of a credential header. Two of them are refused, as the backend may read the one that
+/// was not checked.
+fn credential<'a>(
+    headers: &'a HeaderMap,
+    name: &HeaderName,
+    missing: &str,
+) -> Result<&'a str, Refusal> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(Refusal::Unauthorized(format!(
+            "more than one {name} header"
+        )));
     }
-    given.next().is_none()
+    first
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| Refusal::Unauthorized(missing.to_string()))
 }
 
 /// The caller as the auth setting identifies it, or `None` without one.
@@ -190,12 +254,12 @@ fn authenticate(
 ) -> Result<Option<String>, Refusal> {
     match auth {
         ApiAuth::ApiKey { .. } => {
-            let given = compiled
+            const MISSING: &str = "no API key";
+            let header = compiled
                 .key_header
                 .as_ref()
-                .and_then(|header| headers.get(header))
-                .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| Refusal::Unauthorized("no API key".to_string()))?;
+                .ok_or_else(|| Refusal::Unauthorized(MISSING.to_string()))?;
+            let given = credential(headers, header, MISSING)?;
             let digest: [u8; 32] = Sha256::digest(given.as_bytes()).into();
             compiled
                 .keys
@@ -211,11 +275,10 @@ fn authenticate(
             leeway_secs,
             require_exp,
         } => {
-            let token = headers
-                .get(http::header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("Bearer "))
-                .ok_or_else(|| Refusal::Unauthorized("no bearer token".to_string()))?;
+            const MISSING: &str = "no bearer token";
+            let token = credential(headers, &http::header::AUTHORIZATION, MISSING)?
+                .strip_prefix("Bearer ")
+                .ok_or_else(|| Refusal::Unauthorized(MISSING.to_string()))?;
             let subject = jwt::verify(
                 token.trim(),
                 &jwt::Expect {
@@ -325,11 +388,13 @@ fn check_head(
     domain: &DomainConfig,
     compiled: &CompiledApi,
     req: &Request<ReqBody>,
+    path: &ResolvedPath<'_>,
     client: std::net::IpAddr,
     now: u64,
 ) -> Result<(), Refusal> {
     let api = &domain.waf.api;
-    if let Some(endpoint) = compiled.endpoint(api, req.method(), req.uri().path())? {
+    let endpoints = compiled.endpoints(api, req.method(), req.uri().path(), path)?;
+    for endpoint in endpoints.into_iter().flatten() {
         let query = req.uri().query().unwrap_or_default();
         let given = |name: &str| {
             query
@@ -351,7 +416,10 @@ fn check_head(
         None => None,
     };
     if let Some(limit) = api.limit {
-        let caller = subject.map_or(Caller::Ip(client), Caller::Named);
+        let caller = subject.map_or_else(
+            || Caller::Ip(crate::waf::rate_bucket(client)),
+            Caller::Named,
+        );
         if LIMITER.over(compiled.scope, caller, limit, now) {
             return Err(Refusal::TooManyRequests);
         }
@@ -360,15 +428,13 @@ fn check_head(
 }
 
 fn report(domain: &str, refusal: &Refusal, enforced: bool, path: &str) {
+    let path: String = path.chars().take(MAX_LOGGED_PATH).collect();
     let mut fields = serde_json::Map::new();
     fields.insert(
         "rule".into(),
         serde_json::Value::String(refusal.rule().into()),
     );
-    fields.insert(
-        "path".into(),
-        serde_json::Value::String(path.chars().take(512).collect()),
-    );
+    fields.insert("path".into(), serde_json::Value::String(path.clone()));
     fields.insert("enforced".into(), serde_json::Value::Bool(enforced));
     crate::export::emit(
         crate::config::ExportEventKind::Request,
@@ -422,14 +488,20 @@ impl WafRule for ApiFilter {
         let domain = request.ctx.domain()?;
         let api = &domain.waf.api;
         let path = request.req.uri().path();
-        if !api.covers(path) {
+        if !api.covers(path, &request.path.normalized) {
             return None;
         }
+        let resolved = ResolvedPath {
+            normalized: request.path.normalized.as_ref().into(),
+            traversal: request.path.path_traversal,
+            over_encoded: request.path.over_encoded,
+        };
         let refusal = with_compiled(request.ctx, domain, |compiled| {
             check_head(
                 domain,
                 compiled,
                 request.req,
+                &resolved,
                 request.client_ip,
                 crate::challenge::unix_now(),
             )
@@ -451,31 +523,54 @@ fn is_json(headers: &HeaderMap) -> bool {
         })
 }
 
+fn check_body<'a>(
+    bytes: &[u8],
+    mut schemas: impl Iterator<Item = &'a crate::config::BodySchema>,
+) -> Result<(), String> {
+    let schema::UniqueNames(value) =
+        serde_json::from_slice(bytes).map_err(|err| format!("not JSON: {err}"))?;
+    schemas.try_for_each(|schema| schema::validate(&value, schema))
+}
+
 /// Reads and checks the JSON body of an endpoint with a schema, then hands the request on with
-/// the same bytes. Other requests pass untouched and unread.
+/// the same bytes. Other requests pass untouched and unread, as do those of a paused WAF and those
+/// `earlier` let past the whole WAF.
 ///
 /// # Errors
 /// In `enforce` mode, a body that is not JSON, too large, too slow or breaks the schema.
 pub async fn inspect_body(
     req: Request<ReqBody>,
     ctx: &RequestContext,
+    earlier: Option<&WafDecision>,
 ) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>> {
-    if crate::emergency::bypassed() {
+    if crate::emergency::bypassed()
+        || earlier.is_some_and(|decision| decision.verdict == WafVerdict::Bypass)
+    {
         return Ok(req);
     }
     let Some(domain) = ctx.domain() else {
         return Ok(req);
     };
     let api = &domain.waf.api;
-    if !api.covers(req.uri().path()) {
+    if api.mode == ApiMode::Off || api.endpoints.is_empty() || domain.waf.paused {
         return Ok(req);
     }
-    let Ok(Some(schema)) = with_compiled(ctx, domain, |compiled| {
-        compiled.endpoint(api, req.method(), req.uri().path())
-    })
-    .map(|found| found.and_then(|endpoint| endpoint.body.as_ref())) else {
+    let schemas = with_compiled(ctx, domain, |compiled| {
+        if !compiled.checks_bodies {
+            return [None, None];
+        }
+        let (raw, path) = (req.uri().path(), ResolvedPath::of(req.uri()));
+        if !api.covers(raw, &path.normalized) {
+            return [None, None];
+        }
+        compiled
+            .endpoints(api, req.method(), raw, &path)
+            .unwrap_or_default()
+            .map(|endpoint| endpoint.and_then(|endpoint| endpoint.body.as_ref()))
+    });
+    if schemas.iter().all(Option::is_none) {
         return Ok(req);
-    };
+    }
     let enforced = api.mode == ApiMode::Enforce;
     let path = req.uri().path().to_owned();
     let (parts, body) = req.into_parts();
@@ -510,9 +605,16 @@ pub async fn inspect_body(
             bytes,
         );
     }
-    let checked = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .map_err(|err| format!("not JSON: {err}"))
-        .and_then(|value| schema::validate(&value, schema));
+    let checked = if bytes.len() > INLINE_PARSE_BYTES {
+        let (bytes, schemas) = (bytes.clone(), schemas.map(Option::<&_>::cloned));
+        tokio::task::spawn_blocking(move || {
+            check_body(&bytes, schemas.iter().filter_map(Option::as_ref))
+        })
+        .await
+        .unwrap_or_else(|_| Err("the body could not be checked".to_string()))
+    } else {
+        check_body(&bytes, schemas.into_iter().flatten())
+    };
     match checked {
         Ok(()) => Ok(Request::from_parts(
             parts,
@@ -563,6 +665,17 @@ mod tests {
             "waf": { "api": value },
         }))
         .expect("domain")
+    }
+
+    fn check_head(
+        domain: &DomainConfig,
+        compiled: &CompiledApi,
+        req: &Request<ReqBody>,
+        client: std::net::IpAddr,
+        now: u64,
+    ) -> Result<(), Refusal> {
+        let path = ResolvedPath::of(req.uri());
+        super::check_head(domain, compiled, req, &path, client, now)
     }
 
     fn get(method: &str, uri: &str, headers: &[(&str, &str)]) -> Request<ReqBody> {
@@ -995,10 +1108,101 @@ mod tests {
     #[test]
     fn only_api_paths_are_covered_and_off_covers_nothing() {
         let domain = api(serde_json::json!({ "paths": ["/api/"] }));
-        assert!(domain.waf.api.covers("/api/v1"));
-        assert!(!domain.waf.api.covers("/index.html"));
+        let covers = |api: &ApiConfig, uri: &str| {
+            let uri: http::Uri = uri.parse().expect("uri");
+            api.covers(uri.path(), &ResolvedPath::of(&uri).normalized)
+        };
+        for uri in [
+            "/api/v1",
+            "/%61pi/v1",
+            "//api/v1",
+            "/./api/v1",
+            "/x/../api/v1",
+            "/API/v1",
+            "/api;x/v1",
+            "/api",
+            "/api/../index.html",
+        ] {
+            assert!(covers(&domain.waf.api, uri), "{uri}");
+        }
+        for uri in ["/index.html", "/apis", "/x/api/v1", "/"] {
+            assert!(!covers(&domain.waf.api, uri), "{uri}");
+        }
         let off = api(serde_json::json!({ "mode": "off", "paths": ["/api/"] }));
-        assert!(!off.waf.api.covers("/api/v1"));
+        assert!(!covers(&off.waf.api, "/api/v1"));
+    }
+
+    #[test]
+    fn the_contract_holds_for_the_path_as_sent_and_as_resolved() {
+        let domain = api(serde_json::json!({
+            "mode": "enforce", "paths": ["/api/"],
+            "endpoints": [
+                { "path": "/api/orders", "methods": ["GET"] },
+                { "path": "/api/projects/{id}", "methods": ["GET"], "required_query": ["v"] },
+                { "path": "/api/projects/{id}/members", "methods": ["GET"], "required_query": ["w"] },
+            ],
+        }));
+        let compiled = CompiledApi::new(&domain);
+        let check = |uri| {
+            let ip = "198.51.100.1".parse().unwrap();
+            check_head(&domain, &compiled, &get("GET", uri, &[]), ip, 0)
+        };
+        for uri in [
+            "/api/orders",
+            "/%61pi/%6frders",
+            "//api//orders",
+            "/api/projects/group%2Fname?v=1",
+            "/api/projects/7%2Fmembers?v=1&w=1",
+        ] {
+            assert_eq!(check(uri), Ok(()), "{uri}");
+        }
+        assert!(
+            matches!(
+                check("/api/projects/7%2Fmembers?v=1"),
+                Err(Refusal::BadRequest(_))
+            ),
+            "a backend that decodes the slash serves the second endpoint"
+        );
+        for uri in ["/%61pi/users", "/api/projects/%2e%2e%2fusers?v=1"] {
+            assert_eq!(check(uri), Err(Refusal::UnknownEndpoint), "{uri}");
+        }
+    }
+
+    #[test]
+    fn one_ipv6_network_is_one_caller() {
+        let domain = api(serde_json::json!({
+            "mode": "enforce", "paths": ["/api/"],
+            "limit": { "requests": 2, "window_secs": 60 },
+        }));
+        let compiled = CompiledApi {
+            scope: crate::waf::scope_id("one-ipv6-network.example".into()),
+            ..CompiledApi::new(&domain)
+        };
+        let results: Vec<_> = (1..=3)
+            .map(|n| {
+                let ip = format!("2001:db8:1:2::{n}").parse().unwrap();
+                check_head(&domain, &compiled, &get("GET", "/api/x", &[]), ip, 6_000)
+            })
+            .collect();
+        assert_eq!(results, [Ok(()), Ok(()), Err(Refusal::TooManyRequests)]);
+    }
+
+    #[test]
+    fn a_second_credential_header_is_refused() {
+        let key = "secret-key-1";
+        let domain = api(serde_json::json!({
+            "mode": "enforce", "paths": ["/api/"],
+            "auth": { "type": "api_key", "keys": [{ "name": "a", "sha256": crate::cluster::sha256_hex(key.as_bytes()) }] },
+        }));
+        let compiled = CompiledApi::new(&domain);
+        let ip = "198.51.100.1".parse().unwrap();
+        let one = get("GET", "/api/x", &[("x-api-key", key)]);
+        assert_eq!(check_head(&domain, &compiled, &one, ip, 0), Ok(()));
+        let two = get("GET", "/api/x", &[("x-api-key", key), ("x-api-key", "b")]);
+        assert!(matches!(
+            check_head(&domain, &compiled, &two, ip, 0),
+            Err(Refusal::Unauthorized(_))
+        ));
     }
 
     mod head {

@@ -14,7 +14,7 @@ use serde_json::json;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use tokio_postgres::Client;
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(6);
@@ -353,11 +353,29 @@ pub(super) fn fill_series(rows: &[(u64, i64, i64)], now: u64) -> Vec<Point> {
         .collect()
 }
 
-/// Reads what the telemetry pipeline stored. One connection is enough for one operator, and the
-/// mutex keeps a slow query from opening a second.
+/// The telemetry writer and the configuration table share the server's connections with these.
+const MAX_CONNECTIONS: usize = 4;
+
+/// Reads what the telemetry pipeline stored. One connection is kept for the next query; others are
+/// opened only while several queries run at once.
 pub(super) struct Stats {
     engine: ConfigEngine,
     connection: Mutex<Option<(String, Client)>>,
+    open: Semaphore,
+}
+
+struct Held<'a> {
+    client: Client,
+    url: String,
+    _open: SemaphorePermit<'a>,
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        &self.client
+    }
 }
 
 impl Stats {
@@ -365,6 +383,7 @@ impl Stats {
         Self {
             engine,
             connection: Mutex::new(None),
+            open: Semaphore::new(MAX_CONNECTIONS),
         }
     }
 
@@ -382,7 +401,12 @@ impl Stats {
 
     /// The connection stays out of its slot until a query succeeds, so that one left in an unknown
     /// state by a timeout is never reused.
-    async fn take_client(&self) -> Result<Client, StatsError> {
+    async fn take_client(&self) -> Result<Held<'_>, StatsError> {
+        let open = tokio::time::timeout(QUERY_TIMEOUT, self.open.acquire())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(StatsError::Timeout)?;
         let url = self
             .engine
             .load()
@@ -390,18 +414,22 @@ impl Stats {
             .map(str::to_owned)
             .ok_or(StatsError::NoDatabase)?;
 
-        match self.connection.lock().await.take() {
-            Some((known, client)) if known == url && !client.is_closed() => Ok(client),
+        let kept = self.connection.lock().await.take();
+        let client = match kept {
+            Some((known, client)) if known == url && !client.is_closed() => client,
             _ => tokio::time::timeout(QUERY_TIMEOUT, Self::connect(&url))
                 .await
-                .map_err(|_| StatsError::Timeout)?,
-        }
+                .map_err(|_| StatsError::Timeout)??,
+        };
+        Ok(Held {
+            client,
+            url,
+            _open: open,
+        })
     }
 
-    async fn keep_client(&self, client: Client) {
-        if let Some(url) = self.engine.load().telemetry_postgres_url() {
-            *self.connection.lock().await = Some((url.to_owned(), client));
-        }
+    async fn keep_client(&self, held: Held<'_>) {
+        *self.connection.lock().await = Some((held.url, held.client));
     }
 
     pub(super) fn source(&self, hours: u32) -> Source {

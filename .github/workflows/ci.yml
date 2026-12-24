@@ -146,4 +146,4 @@ jobs:
         with:
           node-version: lts/*
       - name: OpenAPI spec is valid
-        run: npx --yes @redocly/cli@latest lint ditchddos-l7/docs/api/openapi.yaml
+        run: npx --yes @redocly/cli@2.98.0 lint ditchddos-l7/docs/api/openapi.yaml

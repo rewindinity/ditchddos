@@ -8,8 +8,10 @@ use crate::config::{ConfigEngine, DitchConfig, NotificationEvent};
 use crate::i18n::Locale;
 use crate::tls::{AcmeManager, CertRegistry};
 use crate::under_attack::{OpenIncident, Scope, Source, UnderAttack};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -332,7 +334,12 @@ impl Notifier {
                 }
                 tokio::select! {
                     _ = &mut stopped => break,
-                    () = notifier.poll() => {}
+                    // Alerts must not end for good over one message, and nobody would be told.
+                    polled = AssertUnwindSafe(notifier.poll()).catch_unwind() => {
+                        if polled.is_err() {
+                            tracing::error!("Collecting notifications panicked; trying again");
+                        }
+                    }
                 }
             }
         });

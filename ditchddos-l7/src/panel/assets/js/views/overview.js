@@ -412,6 +412,23 @@ const CHECKLIST_HIDDEN = "ditch-checklist-hidden";
 
 // The steps that take a new installation to full protection, each ticked from live state. Steps
 // whose state this user cannot read are left out.
+// A browser that refuses storage shows the checklist again on the next visit.
+let checklistHidden = false;
+try {
+  checklistHidden = localStorage.getItem(CHECKLIST_HIDDEN) === "1";
+} catch {
+  // Shown.
+}
+
+function hideChecklist() {
+  checklistHidden = true;
+  try {
+    localStorage.setItem(CHECKLIST_HIDDEN, "1");
+  } catch {
+    // Hidden until the page is loaded again.
+  }
+}
+
 function gettingStarted() {
   const node = el("section.panel.checklist");
   let notificationChannels = null;
@@ -426,7 +443,7 @@ function gettingStarted() {
   api.restorePoints().then((view) => { backups = view; }).catch(() => {});
 
   function update({ domains, tls, overview }) {
-    if (localStorage.getItem(CHECKLIST_HIDDEN) === "1") {
+    if (checklistHidden) {
       node.hidden = true;
       return;
     }
@@ -453,7 +470,7 @@ function gettingStarted() {
         "div.checklist-head",
         el("div", el("h2", t("Getting started")), el("p.hint", t("{done} of {total} done", { done: steps.length - left.length, total: steps.length }))),
         button(t("Hide"), () => {
-          localStorage.setItem(CHECKLIST_HIDDEN, "1");
+          hideChecklist();
           node.hidden = true;
         }, { kind: "quiet" }),
       ),

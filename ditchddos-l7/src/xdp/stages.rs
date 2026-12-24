@@ -13,8 +13,8 @@ use super::sys::{
 };
 use super::{XdpGuardValues, XdpLimitValues, XdpMaps};
 use crate::config::{
-    ConfigEngine, DitchConfig, ObservableMode, ServiceKind, ServiceRates, ServicesConfig,
-    TargetProfile, TargetSources, TcpStateConfig, XdpLimitsConfig,
+    ConfigEngine, DitchConfig, MAX_RULES_PER_PREFIX, ObservableMode, ServiceKind, ServiceRates,
+    ServicesConfig, TargetProfile, TargetSources, TcpStateConfig, XdpLimitsConfig,
 };
 use crate::ipset::{
     IpSetCategory, IpSetManager, IpSetSnapshot, asn_set_name, parse_cidr_entry, read_networks_with,
@@ -301,9 +301,10 @@ impl StageMaps {
     }
 
     /// The host's addresses, new ones before old ones go, so that none is missing in between.
-    /// Whatever is not listed counts as forwarded, which the SYN proxy leaves alone.
+    /// Whatever is not listed counts as forwarded, which the SYN proxy leaves alone, so before the
+    /// network is up every address counts as local.
     fn refresh_addresses(&self, addresses: &[IpAddr]) -> Result<(), XdpError> {
-        if addresses.is_empty() || addresses.len() > LOCAL_ADDR_MAX {
+        if !addresses.iter().any(is_configured) || addresses.len() > LOCAL_ADDR_MAX {
             self.edit_config(FLAG_LOCAL_ADDRS, 0, |_| {})?;
             return Ok(());
         }
@@ -317,6 +318,14 @@ impl StageMaps {
         }
         self.edit_config(FLAG_LOCAL_ADDRS, FLAG_LOCAL_ADDRS, |_| {})?;
         Ok(())
+    }
+}
+
+/// Whether the network configured the address, rather than the kernel by itself.
+fn is_configured(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local(),
+        IpAddr::V6(ip) => !ip.is_loopback() && !ip.is_unicast_link_local(),
     }
 }
 
@@ -403,22 +412,48 @@ pub(super) fn profile_slots(targets: &[TargetProfile]) -> Vec<u32> {
     assigned
 }
 
-fn target_entries(
-    targets: &[TargetProfile],
-    slots: &[u32],
-) -> BTreeMap<[u8; TARGET_KEY_SIZE], [u8; TARGET_ENTRY_SIZE]> {
-    type Rule = (u8, u16, u16, u8);
+/// Protocol or 0 for any, first and last port, and profile slot.
+type TargetRule = (u8, u16, u16, u8);
+
+/// The rules of a network, then those of each wider one: the filter reads the entry of the narrowest
+/// network alone, so that a rule for one port of a host would otherwise leave its other ports
+/// outside the target that names the whole network.
+fn with_covering_rules(
+    rules: &BTreeMap<(u32, [u8; 16]), Vec<TargetRule>>,
+    bits: u32,
+    address: &[u8; 16],
+    own: &[TargetRule],
+) -> Vec<TargetRule> {
+    let mut list = own.to_vec();
+    for wider in (0..bits).rev() {
+        let network = u128::from_be_bytes(*address) & !(u128::MAX >> wider);
+        for rule in rules
+            .get(&(wider, network.to_be_bytes()))
+            .into_iter()
+            .flatten()
+        {
+            let hidden = list.iter().any(|(proto, low, high, _)| {
+                (*proto == 0 || *proto == rule.0) && *low <= rule.1 && *high >= rule.2
+            });
+            if !hidden {
+                list.push(*rule);
+            }
+        }
+    }
+    list
+}
+
+type TargetEntries = BTreeMap<[u8; TARGET_KEY_SIZE], [u8; TARGET_ENTRY_SIZE]>;
+
+/// Also returns the networks whose entry has no room for every rule of the wider ones.
+fn target_entries(targets: &[TargetProfile], slots: &[u32]) -> (TargetEntries, Vec<IpAddr>) {
     // The most specific rule of a network comes first, since the filter takes the first match.
-    let mut rules: BTreeMap<[u8; TARGET_KEY_SIZE], Vec<Rule>> = BTreeMap::new();
+    let mut rules: BTreeMap<(u32, [u8; 16]), Vec<TargetRule>> = BTreeMap::new();
     for (target, slot) in targets.iter().zip(slots) {
         for matched in &target.matches {
             let Some(network) = parse_cidr_entry(matched.network.trim()) else {
                 continue;
             };
-            let (bits, address) = mapped_network(network);
-            let mut key = [0u8; TARGET_KEY_SIZE];
-            key[..4].copy_from_slice(&bits.to_ne_bytes());
-            key[4..].copy_from_slice(&address);
             let protocols: Vec<u8> = match matched.proto {
                 None => vec![0],
                 Some(proto) => [(proto.tcp(), IPPROTO_TCP), (proto.udp(), IPPROTO_UDP)]
@@ -435,7 +470,7 @@ fn target_entries(
                     .map(|range| (range.first, range.last))
                     .collect()
             };
-            let list = rules.entry(key).or_default();
+            let list = rules.entry(mapped_network(network)).or_default();
             for proto in protocols {
                 for (low, high) in &ranges {
                     list.push((proto, *low, *high, *slot as u8));
@@ -443,10 +478,20 @@ fn target_entries(
             }
         }
     }
-    rules
-        .into_iter()
-        .map(|(key, mut list)| {
-            list.sort_by_key(|(proto, low, high, _)| (high - low, *proto == 0, *low));
+    for list in rules.values_mut() {
+        list.sort_by_key(|(proto, low, high, _)| (high - low, *proto == 0, *low));
+    }
+    let mut crowded = Vec::new();
+    let entries = rules
+        .iter()
+        .map(|((bits, address), own)| {
+            let list = with_covering_rules(&rules, *bits, address, own);
+            if list.len() > MAX_RULES_PER_PREFIX {
+                crowded.push(IpAddr::from(*address).to_canonical());
+            }
+            let mut key = [0u8; TARGET_KEY_SIZE];
+            key[..4].copy_from_slice(&bits.to_ne_bytes());
+            key[4..].copy_from_slice(address);
             let mut entry = [0u8; TARGET_ENTRY_SIZE];
             for (bytes, (proto, low, high, slot)) in entry
                 .as_chunks_mut::<TARGET_RULE_SIZE>()
@@ -461,7 +506,8 @@ fn target_entries(
             }
             (key, entry)
         })
-        .collect()
+        .collect();
+    (entries, crowded)
 }
 
 fn preset_bit(name: &str) -> u32 {
@@ -850,7 +896,13 @@ impl StageController {
             .checked
             .is_none_or(|at| now.duration_since(at) >= FULL_RECHECK);
         if recheck || lists.is_some() {
-            let entries = target_entries(targets, &slots);
+            let (entries, crowded) = target_entries(targets, &slots);
+            if lists.is_some() && !crowded.is_empty() {
+                warn!(
+                    networks = ?crowded,
+                    "These targets have no room for every rule of the wider targets around them, so some of their ports count as outside any target"
+                );
+            }
             let current = StageMaps::keys::<TARGET_KEY_SIZE>(&maps.targets)?;
             for (key, entry) in &entries {
                 changed += StageMaps::write_changed(&maps.targets, key, entry)?;
@@ -1127,7 +1179,7 @@ mod tests {
                 vec![on("10.0.0.5", Some(FirewallProto::Udp), &["30000-30010"])],
             ),
         ];
-        let entries = target_entries(&targets, &[1, 2]);
+        let (entries, _) = target_entries(&targets, &[1, 2]);
         assert_eq!(entries.len(), 1);
         let (key, entry) = entries.first_key_value().unwrap();
         assert_eq!(u32::from_ne_bytes(key[..4].try_into().unwrap()), 128);
@@ -1138,6 +1190,48 @@ mod tests {
         assert_eq!(&entry[8..10], &[0, 1]);
         assert_eq!(u16::from_ne_bytes([entry[12], entry[13]]), u16::MAX);
         assert!(entry[16..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn a_narrow_target_leaves_the_rest_of_its_host_to_the_covering_one() {
+        let targets = [
+            target(
+                "site",
+                vec![on("10.0.0.0/8", Some(FirewallProto::Tcp), &[])],
+            ),
+            target("rack", vec![on("10.0.0.0/24", None, &[])]),
+            target(
+                "web",
+                vec![on("10.0.0.5", Some(FirewallProto::Tcp), &["443"])],
+            ),
+            target("elsewhere", vec![on("10.0.1.0/24", None, &[])]),
+        ];
+        let (entries, crowded) = target_entries(&targets, &[1, 2, 3, 4]);
+        assert!(crowded.is_empty());
+        let slots = |network: &str| -> Vec<u8> {
+            let (bits, address) = mapped_network(parse_cidr_entry(network).unwrap());
+            let mut key = [0u8; TARGET_KEY_SIZE];
+            key[..4].copy_from_slice(&bits.to_ne_bytes());
+            key[4..].copy_from_slice(&address);
+            let rules = entries[&key].as_chunks::<TARGET_RULE_SIZE>().0;
+            rules
+                .iter()
+                .map(|rule| rule[1])
+                .take_while(|slot| *slot != 0)
+                .collect()
+        };
+        assert_eq!(slots("10.0.0.5"), [3, 2]);
+        assert_eq!(slots("10.0.0.0/24"), [2], "it already takes every packet");
+        assert_eq!(slots("10.0.0.0/8"), [1]);
+    }
+
+    #[test]
+    fn before_the_network_is_up_no_address_is_known() {
+        let ips = |raw: &[&str]| raw.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<_>>();
+        let boot: Vec<IpAddr> = ips(&["127.0.0.1", "::1", "169.254.3.4", "fe80::1"]);
+        assert!(!boot.iter().any(is_configured));
+        let up: Vec<IpAddr> = ips(&["10.0.0.1", "2001:db8::1"]);
+        assert!(up.iter().all(is_configured));
     }
 
     #[test]

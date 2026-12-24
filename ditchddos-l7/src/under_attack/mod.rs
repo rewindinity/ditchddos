@@ -655,6 +655,11 @@ impl UnderAttack {
         }
     }
 
+    /// Changes whenever what [`Self::derive`] makes of the same configuration may change.
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.current_generation.load(Ordering::Acquire)
+    }
+
     /// The configuration requests see: `base` itself while no domain is under attack, otherwise a
     /// copy with each such domain tightened, built once per change.
     #[must_use]

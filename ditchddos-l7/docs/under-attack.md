@@ -70,9 +70,12 @@ that domain.
 A botnet that keeps every address under the limits still tends to share a TLS stack, a header
 order or a query shape. While a domain is under attack, the node looks for the smallest combination
 of JA4, User-Agent, header order, HTTP/2 fingerprint, method and query parameter names that covers
-80 % of the attack and at most 1 % of normal traffic. When several botnets attack at once and none
+80 % of the attack and at most 1 % of normal traffic. Whatever it asks for, the client software it
+names may make up at most a quarter of normal traffic, so a flood of form posts does not stop
+everyone who posts a form. When several botnets attack at once and none
 has that share, a combination of client software alone is enough at 25 % of the attack and at most
 0.1 % of normal traffic, and the search goes on for the next. The node offers what it finds in the panel's Under Attack view
 (`waf.auto_signatures.mode` `suggest`, the default) or applies it at once (`enforce`), as a
-challenge or a block (`waf.auto_signatures.action`). Clients with a clearance are never stopped by
-one; see `api/general/under-attack.md`.
+challenge or a block (`waf.auto_signatures.action`). Clients with a clearance, admins, verified
+crawlers, trusted proxies and the bypass sets are never stopped by one, and API paths are never
+challenged by one; see `api/general/under-attack.md`.

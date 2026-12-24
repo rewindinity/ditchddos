@@ -79,6 +79,7 @@ impl Panel {
         &self,
         name: Option<&str>,
         switch: UnderAttackSwitch,
+        grant: Option<&TokenGrant>,
     ) -> Result<serde_json::Value, Refusal> {
         let config = self.context.engine.snapshot();
         let domain = match name {
@@ -103,6 +104,7 @@ impl Panel {
         let applied = std::sync::Arc::clone(&config);
         let target = domain.clone();
         let for_secs = switch.for_secs.filter(|_| switch.mode != Switch::Auto);
+        let by = super::activity::acting_label().unwrap_or_else(|| "panel".to_owned());
         tokio::task::spawn_blocking(move || {
             let now = unix_now();
             under_attack.set_manual(
@@ -110,7 +112,7 @@ impl Panel {
                 &target,
                 switch.mode,
                 for_secs,
-                Some("panel".to_string()),
+                Some(by),
                 now,
             )?;
             under_attack.refresh(&applied, now);
@@ -143,7 +145,11 @@ impl Panel {
             format!("Under Attack mode for {whom}: {how}"),
             Vec::new(),
         );
-        Ok(self.under_attack_view())
+        let mut view = self.under_attack_view();
+        if grant.is_some_and(TokenGrant::is_limited) {
+            view = only_domain(&view, &domain);
+        }
+        Ok(view)
     }
 
     pub(super) async fn save_under_attack_settings(
@@ -163,6 +169,29 @@ impl Panel {
     }
 }
 
+/// For a caller limited to some domains, whom `GET /api/under-attack` refuses.
+fn only_domain(view: &serde_json::Value, name: &str) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = view["domains"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row["domain"]
+                .as_str()
+                .is_some_and(|domain| domain.eq_ignore_ascii_case(name))
+        })
+        .cloned()
+        .map(|mut row| {
+            // The names of the cluster's other nodes.
+            if let Some(row) = row.as_object_mut() {
+                row.remove("active_on");
+            }
+            row
+        })
+        .collect();
+    json!({ "now": view["now"], "domains": rows })
+}
+
 fn duration_words(secs: u64) -> String {
     match secs {
         s if s % 3600 == 0 => format!("{} h", s / 3600),
@@ -178,12 +207,12 @@ impl Panel {
         parts: &[&str],
         req: Request<Incoming>,
         _peer: SocketAddr,
-        _grant: Option<&TokenGrant>,
+        grant: Option<&TokenGrant>,
     ) -> ApiResponse {
         match (method, parts) {
             (&Method::GET, ["under-attack"]) => reply(Ok::<_, Refusal>(self.under_attack_view())),
             (&Method::POST, ["under-attack"]) => match json_body(req).await {
-                Ok(switch) => reply(self.switch_under_attack(None, switch).await),
+                Ok(switch) => reply(self.switch_under_attack(None, switch, grant).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
             (&Method::PUT, ["under-attack", "settings"]) => match json_body(req).await {

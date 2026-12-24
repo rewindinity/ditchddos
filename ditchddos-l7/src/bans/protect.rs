@@ -133,9 +133,7 @@ pub fn is_admin_address(config: &DitchConfig, ip: IpAddr) -> bool {
 /// buckets and stateless checks, so these sources are still rate-limited.
 #[must_use]
 pub fn guard_exempt_networks(config: &DitchConfig, resolvers: &[IpAddr]) -> Vec<IpNetwork> {
-    let mut networks = admin_networks(config);
-    networks.extend(cluster_peer_networks(config));
-    networks.extend(backend_addresses(config).map(IpNetwork::from));
+    let mut networks = firewall_exempt_networks(config);
     networks.extend(
         resolvers
             .iter()
@@ -148,6 +146,20 @@ pub fn guard_exempt_networks(config: &DitchConfig, resolvers: &[IpAddr]) -> Vec<
             .iter()
             .filter_map(|raw| parse_network(raw.trim())),
     );
+    networks.retain(|network| !is_too_broad(network));
+    networks.sort_unstable();
+    networks.dedup();
+    networks
+}
+
+/// Those of [`guard_exempt_networks`] that also pass the host firewall: the administrator networks,
+/// the cluster and the backends. A proxy or a resolver is someone else's host, which has no
+/// business at a port the firewall closes.
+#[must_use]
+pub fn firewall_exempt_networks(config: &DitchConfig) -> Vec<IpNetwork> {
+    let mut networks = admin_networks(config);
+    networks.extend(cluster_peer_networks(config));
+    networks.extend(backend_addresses(config).map(IpNetwork::from));
     networks.extend(
         config
             .cluster
@@ -391,6 +403,20 @@ mod tests {
                 "198.51.100.9/32",
                 "198.51.100.40/32",
                 "203.0.113.0/24",
+                "2001:db8::40/128"
+            ]
+        );
+        let passing: Vec<String> = firewall_exempt_networks(&config)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            passing,
+            [
+                "10.0.0.2/32",
+                "10.9.0.1/32",
+                "192.0.2.0/24",
+                "198.51.100.40/32",
                 "2001:db8::40/128"
             ]
         );

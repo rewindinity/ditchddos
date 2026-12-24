@@ -1,4 +1,5 @@
 use super::ApiState;
+use crate::config::SyncScope;
 use crate::server::admin::Refusal;
 use crate::tls::{AcmeError, AcmeManager, RenewalStatus};
 use http::StatusCode;
@@ -16,6 +17,7 @@ impl ApiState {
     }
 
     pub(super) async fn renew_certificate(&self, domain: &str) -> Result<RenewalStatus, Refusal> {
+        self.takes(SyncScope::Certificates)?;
         self.acme()?
             .renew_now(domain)
             .await

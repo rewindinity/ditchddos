@@ -135,6 +135,45 @@ pub fn stream_backend(raw: &str) -> Option<(String, u16)> {
     valid.then(|| (host.to_owned(), port))
 }
 
+fn clash(a: &SocketAddr, b: &SocketAddr) -> bool {
+    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+}
+
+/// Refuses a stream that is not among `before` on the port nodes that fetch connect to, or on the
+/// panel's HTTP/3 port. Not part of [`validate_streams`], since a configuration from before this
+/// check must still load.
+///
+/// # Errors
+/// Names the stream and the listener that has its port.
+pub(crate) fn check_added_streams(
+    config: &DitchConfig,
+    before: &[StreamConfig],
+) -> Result<(), String> {
+    let pull = config.cluster.pull_listener.as_ref();
+    let pull = pull.and_then(|listener| listener.bind.parse::<SocketAddr>().ok());
+    let panel = config.panel.http3.then_some(&config.listeners.panel_bind);
+    let panel = panel.and_then(|bind| bind.parse::<SocketAddr>().ok());
+    for stream in &config.streams {
+        if before.contains(stream) || !stream.runs_on(&config.node_id) {
+            continue;
+        }
+        let (taken, by) = match stream.protocol {
+            StreamProtocol::Tcp => (pull, "cluster.pull_listener"),
+            StreamProtocol::Udp => (panel, "listeners.panel_bind"),
+        };
+        if let (Some(taken), Some(address)) = (taken, stream.address())
+            && clash(&taken, &address)
+        {
+            return Err(format!(
+                "streams `{}`: port {} belongs to {by}",
+                stream.name,
+                address.port()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// # Errors
 /// A stream that could not run, or that would take another listener's port.
 pub fn validate_streams(config: &DitchConfig) -> Result<(), String> {
@@ -180,12 +219,7 @@ pub fn validate_streams(config: &DitchConfig) -> Result<(), String> {
             .address()
             .filter(|address| address.port() != 0)
             .ok_or_else(|| format!("{what}: bind must be an address with a port"))?;
-        let clashes = |other: &SocketAddr| {
-            other.port() == address.port()
-                && (other.ip() == address.ip()
-                    || other.ip().is_unspecified()
-                    || address.ip().is_unspecified())
-        };
+        let clashes = |other: &SocketAddr| clash(other, &address);
         if let Some((_, _, by)) = taken
             .iter()
             .find(|(other, protocol, _)| *protocol == stream.protocol && clashes(other))
@@ -302,5 +336,29 @@ mod tests {
         stream.nodes = vec!["de".to_string()];
         assert!(!stream.runs_on("pl"));
         assert!(stream.runs_on("de"));
+    }
+
+    #[test]
+    fn a_new_stream_keeps_off_the_ports_of_fetching_nodes_and_the_panels_http3() {
+        let mut taking = config(serde_json::json!([
+            {"name": "tcp", "bind": "0.0.0.0:9443", "backends": ["10.0.0.2:1"]},
+        ]));
+        taking.cluster.api_bind = "127.0.0.1:9444".into();
+        assert!(check_added_streams(&taking, &[]).is_ok());
+        taking.cluster.pull_listener = Some(crate::config::PullListener {
+            bind: "0.0.0.0:9443".into(),
+            address: "203.0.113.5".into(),
+        });
+        assert!(check_added_streams(&taking, &[]).is_err());
+        assert!(check_added_streams(&taking, &taking.streams).is_ok());
+        validate_streams(&taking).expect("a configuration from before the check loads");
+
+        let mut panel = config(serde_json::json!([
+            {"name": "udp", "bind": "0.0.0.0:8998", "protocol": "udp", "backends": ["10.0.0.2:1"]},
+        ]));
+        panel.listeners.panel_bind = "0.0.0.0:8998".into();
+        assert!(check_added_streams(&panel, &[]).is_ok());
+        panel.panel.http3 = true;
+        assert!(check_added_streams(&panel, &[]).is_err());
     }
 }

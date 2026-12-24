@@ -35,6 +35,7 @@ drop counter in `xdp_stats`.
 | `xdp_fw_ports`                     | array         | port            | firewall bits and service kinds |
 | `xdp_fw_src_rules`                 | LPM trie      | kind, port, address | `1`             |
 | `xdp_fw_flows`                     | LRU hash      | `struct fw_flow_key` | last packet out (ns) |
+| `xdp_fw_forwards`                  | LRU hash      | `struct fw_flow_key` | the same for forwarded flows |
 | `xdp_proto_config`                 | array         | service kind    | `struct xdp_proto_config` |
 | `xdp_proto_stats`                  | per-CPU array | kind × reason   | packets             |
 | `xdp_bucket_proto`                 | LRU hash      | source, kind    | `struct bucket`     |
@@ -86,9 +87,11 @@ against that process's `memlock` limit instead. Measured on Linux 7.2, x86-64:
 
 The L7 backend mirrors the sets `config.json` lists under `xdp_geoblock_sets`,
 `xdp_malicious_sets` and `xdp_asn_sets` (preset `asn`, 21) into the CIDR maps, at startup and
-whenever the configuration or a `.cidr` file changes. `xdp_asn_pass_sets` loads ASN sets as `pass`
+whenever the configuration or a `.cidr` file changes. `xdp_asn_pass_sets` loads ASN sets as `trust`
 entries, ahead of every drop list, to keep a network such as a payment provider reachable through a
-geoblock. It owns `set_id` values from `0x8000` and never touches other entries, so whatever is
+geoblock. Only the set with the id `0xf135` (`CIDR_SET_TRUSTED`: administrators, cluster, backends)
+also passes the host firewall. A prefix of any list inside a trusted network is left out, since the
+longest match would shut out part of it; a manual block is not. It owns `set_id` values from `0x8000` and never touches other entries, so whatever is
 loaded here stays, and such an entry wins when both claim the same prefix. Sets of a disabled preset
 leave the map, and prefixes broader than `/8` or `/12` are refused. A sync that changes at least half
 of the loaded prefixes builds the whole set in the idle tries, copies the entries it does not own, and

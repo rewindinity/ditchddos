@@ -10,7 +10,7 @@ use ditchddos_l7::proxy::{
     ReverseProxy, X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO, X_REAL_IP,
 };
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, crypto_provider, load_certified_key_from_pem_bytes};
 use futures_util::stream;
 use http::header::{CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING, UPGRADE};
 use http::{Method, Request, Response, StatusCode, Version};
@@ -165,12 +165,11 @@ async fn keepalive_pool_and_forwarding_headers_across_h1_h2_h3_and_https_upstrea
     let https_up_key_parsed =
         load_certified_key_from_pem_bytes(https_up_pem.as_bytes(), https_up_key.as_bytes(), "up")
             .expect("up key");
-    let mut https_up_server_cfg =
-        rustls::ServerConfig::builder_with_provider(crypto_provider())
-            .with_safe_default_protocol_versions()
-            .expect("tls versions")
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SingleCertResolver(https_up_key_parsed)));
+    let mut https_up_server_cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SingleCertResolver(https_up_key_parsed)));
     https_up_server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let tls_acceptor = TlsAcceptor::from(Arc::new(https_up_server_cfg));
 
@@ -1962,4 +1961,149 @@ async fn an_http3_stream_its_client_stops_reading_is_reset_and_frees_the_backend
     })
     .await;
     assert!(ended.is_ok(), "the stream was reset");
+}
+
+const UPGRADE_HEADERS: &str = "connection: Upgrade\r\nupgrade: websocket\r\n\
+     sec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+/// Sends `request` and reads until the response head is complete.
+async fn send_for_head(edge: SocketAddr, request: &[u8]) -> (TcpStream, String) {
+    let mut client = TcpStream::connect(edge).await.expect("connect");
+    client.write_all(request).await.expect("request");
+    let mut head = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+            let byte = client.read_u8().await.expect("response head");
+            head.push(byte);
+        }
+    })
+    .await
+    .expect("a response head in time");
+    (client, String::from_utf8(head).expect("ascii head"))
+}
+
+#[tokio::test]
+async fn an_upgrade_the_backend_declines_is_streamed_like_any_response() {
+    let open = Arc::new(AtomicUsize::new(0));
+    let backend = spawn_endless_backend(Arc::clone(&open)).await;
+    let (server, _tmp) = start_stall_proxy(backend).await;
+
+    let request = format!("GET /big HTTP/1.1\r\nhost: stall.example.com\r\n{UPGRADE_HEADERS}\r\n");
+    let (client, head) = send_for_head(server.http_addr(), request.as_bytes()).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(open.load(Ordering::Acquire), 1);
+
+    drop(client);
+    wait_for("the backend response to be dropped", || {
+        open.load(Ordering::Acquire) == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_declined_upgrade_holds_a_backend_slot_and_a_tunnel_does_not() {
+    let capped = |backend: SocketAddr| {
+        let mut domain = make_proxy_domain(
+            "caps.example.com",
+            format!("http://{backend}"),
+            DomainLimits {
+                connect_timeout_ms: 300,
+                ..DomainLimits::default()
+            },
+        );
+        if let DomainMode::Proxy(proxy) = &mut domain.mode {
+            proxy.max_requests_per_backend = 1;
+        }
+        domain
+    };
+    let request = format!("GET /big HTTP/1.1\r\nhost: caps.example.com\r\n{UPGRADE_HEADERS}\r\n");
+
+    let open = Arc::new(AtomicUsize::new(0));
+    let (server, _tmp) = start_proxy(capped(spawn_endless_backend(Arc::clone(&open)).await)).await;
+    let (_first, head) = send_for_head(server.http_addr(), request.as_bytes()).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let (_second, head) = send_for_head(server.http_addr(), request.as_bytes()).await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    assert_eq!(open.load(Ordering::Acquire), 1);
+
+    let (server, _tmp) = start_proxy(capped(spawn_ws_echo_backend().await)).await;
+    let mut tunnels = Vec::new();
+    for _ in 0..3 {
+        tunnels.push(connect_plain_ws(server.http_addr(), "caps.example.com", "/socket").await);
+    }
+    for ws in &mut tunnels {
+        write_masked_ws_frame(ws, 0x1, b"hi").await.expect("write");
+        let echoed = read_ws_frame(ws).await.expect("read").expect("frame");
+        assert_eq!(echoed.1, b"hi");
+    }
+}
+
+#[tokio::test]
+async fn an_upgrade_request_with_a_body_is_refused() {
+    let (server, _tmp) = start_proxy(make_proxy_domain(
+        "ws.example.com",
+        format!("http://{}", spawn_ws_echo_backend().await),
+        DomainLimits::default(),
+    ))
+    .await;
+    let request = format!(
+        "GET /socket HTTP/1.1\r\nhost: ws.example.com\r\n{UPGRADE_HEADERS}content-length: 5\r\n\r\nhello"
+    );
+    let (_client, head) = send_for_head(server.http_addr(), request.as_bytes()).await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+}
+
+/// Answers each connection's first request as soon as its head has arrived, then reads on.
+async fn spawn_hasty_backend(connections: Arc<AtomicUsize>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let backend = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            connections.fetch_add(1, Ordering::AcqRel);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+                    let Ok(byte) = stream.read_u8().await else {
+                        return;
+                    };
+                    head.push(byte);
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                    .await;
+                let mut sink = vec![0; 1 << 16];
+                while stream.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+            });
+        }
+    });
+    backend
+}
+
+#[tokio::test]
+async fn a_request_never_waits_behind_another_clients_unfinished_upload() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let backend = spawn_hasty_backend(Arc::clone(&connections)).await;
+    let (server, _tmp) = start_proxy(make_proxy_domain(
+        "early.example.com",
+        format!("http://{backend}"),
+        DomainLimits::default(),
+    ))
+    .await;
+
+    let mut upload = b"POST /upload HTTP/1.1\r\nhost: early.example.com\r\n\
+        content-type: application/octet-stream\r\ncontent-length: 1000000\r\n\r\n"
+        .to_vec();
+    upload.resize(upload.len() + 80 * 1024, b'x');
+    let (mut uploading, head) = send_for_head(server.http_addr(), &upload).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let mut body = [0; 2];
+    uploading.read_exact(&mut body).await.expect("body");
+
+    let (_other, head) = send_for_head(
+        server.http_addr(),
+        b"GET / HTTP/1.1\r\nhost: early.example.com\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(connections.load(Ordering::Acquire), 2);
 }

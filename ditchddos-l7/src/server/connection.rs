@@ -512,18 +512,15 @@ pub(crate) fn track(
     if limits.stall.is_none() && limits.lifetime.is_none() && limits.pace.is_none() {
         return response.map(|body| guard_body(body, in_flight));
     }
-    let activity = Arc::clone(&in_flight.0);
-    let sending = activity.start_sending(limits);
+    let sending = in_flight.0.start_sending(limits);
     response.map(|body| {
         WatchedBody {
             body,
             rest: Bytes::new(),
             sending,
-            budget: Arc::clone(&activity.send_budget),
             held: None,
             acquiring: None,
-            activity,
-            _in_flight: in_flight,
+            in_flight,
         }
         .boxed()
     })
@@ -537,21 +534,20 @@ struct WatchedBody {
     /// What is left of a frame larger than [`MAX_SEND_PIECE`].
     rest: Bytes,
     sending: Arc<Sending>,
-    activity: Arc<Activity>,
-    budget: Arc<Semaphore>,
     /// Held from a pull until the client's side asks for more, which means it took the piece.
     held: Option<OwnedSemaphorePermit>,
     acquiring: Option<Acquiring>,
-    _in_flight: InFlight,
+    in_flight: InFlight,
 }
 
 impl WatchedBody {
     fn poll_budget(&mut self, cx: &mut Context<'_>) -> Poll<OwnedSemaphorePermit> {
         if self.acquiring.is_none() {
-            if let Ok(permit) = Arc::clone(&self.budget).try_acquire_owned() {
+            let budget = &self.in_flight.0.send_budget;
+            if let Ok(permit) = Arc::clone(budget).try_acquire_owned() {
                 return Poll::Ready(permit);
             }
-            self.acquiring = Some(Box::pin(Arc::clone(&self.budget).acquire_owned()));
+            self.acquiring = Some(Box::pin(Arc::clone(budget).acquire_owned()));
         }
         let acquiring = self.acquiring.as_mut().expect("set above");
         let permit = ready!(acquiring.as_mut().poll(cx));
@@ -569,7 +565,7 @@ impl Body for WatchedBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
         let waited = self.sending.waiting_since.swap(0, Ordering::AcqRel);
-        self.activity.waited(&self.sending, waited);
+        self.in_flight.0.waited(&self.sending, waited);
         let this = &mut *self;
         let frame = if this.rest.is_empty() {
             this.held = None;
@@ -593,7 +589,7 @@ impl Body for WatchedBody {
             Frame::data(this.rest.split_to(take))
         };
         if !this.is_end_stream() {
-            let mark = this.activity.mark();
+            let mark = this.in_flight.0.mark();
             this.sending.waiting_since.store(mark, Ordering::Release);
         }
         Poll::Ready(Some(Ok(frame)))
@@ -610,7 +606,7 @@ impl Body for WatchedBody {
 
 impl Drop for WatchedBody {
     fn drop(&mut self) {
-        self.activity.stop_sending(&self.sending);
+        self.in_flight.0.stop_sending(&self.sending);
     }
 }
 

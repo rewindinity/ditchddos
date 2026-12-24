@@ -388,7 +388,9 @@ fn open_xdp_maps(
 fn note_xdp_unavailable(layout: &DirectoryLayout, err: Option<&BootstrapError>) {
     let path = layout.xdp_unavailable_file();
     let written = match err {
-        Some(err) => std::fs::write(&path, format!("{err}\n")),
+        // Replaced rather than written into, which would follow a link in its place.
+        Some(err) => layout::write_atomic(&path, format!("{err}\n").as_bytes(), false)
+            .map_err(|err| err.source),
         None => match std::fs::remove_file(&path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             other => other,
@@ -469,6 +471,30 @@ mod tests {
         assert!(matches!(ctx.bans, BanBackend::Memory(_)));
         assert!(!ctx.bans.enforced_at_l3());
         assert!(ctx.layout.xdp_unavailable_file().is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_xdp_note_and_the_templates_never_follow_a_link() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(tmp.path().join("base"));
+        let victim = tmp.path().join("victim");
+        let absent = tmp.path().join("absent");
+        std::fs::write(&victim, "kept").expect("write");
+        std::fs::create_dir_all(layout.templates_errors_dir()).expect("templates");
+        symlink(&absent, layout.templates_errors_dir().join("403.html")).expect("link");
+        layout.ensure_directories().expect("dirs");
+        assert!(!absent.exists());
+
+        symlink(&victim, layout.xdp_unavailable_file()).expect("link");
+        let err = layout
+            .verify_xdp_environment(std::path::Path::new("/none\nssh-ed25519 AAAA\n"))
+            .expect_err("no such directory");
+        note_xdp_unavailable(&layout, Some(&err.into()));
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "kept");
+        let note = std::fs::read_to_string(layout.xdp_unavailable_file()).expect("read");
+        assert_eq!(note.lines().count(), 1, "{note}");
     }
 
     fn no_xdp_args(tmp: &TempDir) -> CliArgs {

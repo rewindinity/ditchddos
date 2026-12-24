@@ -19,7 +19,8 @@ L7 writes the settings from `xdp.targets`, `xdp.services`, `xdp.tcp_state`, `xdp
 `ditchddos-xdp preset NAME observe` counts what a preset would drop in `xdp_observed` and lets the
 packet pass. It works for every preset that judges traffic, not for the ones that carry out bans
 (`ditchddos`, `ratelimit`, `manual`, `manual_block`) nor for `synproxy`. An observed packet goes on to
-the later checks, so one packet can count for several presets.
+the later checks, so one packet can count for several presets, and an enforced preset after it still
+drops the packet.
 
 ## Protected targets
 
@@ -35,14 +36,24 @@ ditchddos-xdp target deny 1 198.51.100.0/24
 ditchddos-xdp target list
 ```
 
-Bans, trusted networks and header sanity stay the host's. Ports in later fragments and behind IPv6
-extension headers are not seen, so only a match on every port takes those packets.
+The filter reads the entry of the most specific prefix alone. L7 therefore copies the rules of each
+wider target into the narrower ones, after their own, so a target for one port of a host leaves the
+other ports to the target of its network. With `ditchddos-xdp target add`, add those rules yourself.
+Eight rules fit in one entry; L7 logs a warning when the wider ones do not.
+
+Bans, trusted networks and header sanity stay the host's. Ports in later fragments are not seen, so
+only a match on every port takes those packets. IPv6 extension headers are followed to the port; when
+the chain is too long for that, the first rule of the prefix decides.
 
 `syn_reset` puts the SYN proxy in front of a server behind this host. This host cannot finish such a
 handshake itself, so during a SYN flood a new source gets a cookie, and once it answers correctly it
 is reset once and its next attempt goes through. Browsers and most clients try again by themselves; a
-program that does not will report one failed connection. An address counts as local only when it is
-configured on an interface. One that only a `local` route or AnyIP covers counts as forwarded.
+program that does not will report one failed connection. A SYN the proxy cannot answer (IPv4 options,
+IPv6 extension headers, a fragment) is dropped meanwhile. An address counts as local only when it is
+configured on an interface. One that only a `local` route or AnyIP covers counts as forwarded. Until
+an interface has an address besides loopback and link-local, as when `attach` runs at boot before the
+network is up, every address counts as local. L7 reads the addresses again every 30 seconds; without
+it, `attach` and `synproxy on` or `auto` do.
 
 ## Service filters
 
@@ -51,7 +62,8 @@ it forwards. A packet whose shape the server would refuse is dropped, and what a
 (queries, handshakes, new connections) is metered per source and for all sources together.
 `ditchddos-xdp service NAME rate|packets|total PER_SECOND [BURST]` changes a rate, and `0` turns it
 off. Shapes and rates are taken from published filters or from the protocol itself. Where nobody has
-published a rate, there is none, except for `dns`, which has the rate of the older DNS filter.
+published a rate, there is none, except for `dns`, which has the rate of the older DNS filter. A
+source is an IPv4 address or an IPv6 network of `v6_prefix` bits (/64 by default).
 
 | Service | Shape that passes | Metered by default | Source |
 | --- | --- | --- | --- |
@@ -127,6 +139,8 @@ rates are starting points of other operators, not measurements of your server. C
 belong to a socket of this host, to a valid SYN cookie, or to a forwarded connection whose server the
 TC egress program saw answer. Unknown segments still pass at 100 per second for the whole host
 (`tcpstate budget`), so that connections lost in a restart end with a reset instead of a timeout.
+A forwarded SYN alone proves nothing, in either direction: the connection counts once an answer to it
+was seen. An IPv6 segment is judged the same behind extension headers.
 
 - Forwarded connections need the replies to leave through this host as well. If they take another
   route, the filter never learns the connection and drops it. Start with `tcpstate observe`, and use
@@ -145,7 +159,8 @@ TCP window, ports, first payload bytes) whose values at least 80 % of one kind o
 and at most 1 % of normal packets of that kind have. It needs 500 attack packets from at least 32
 sources. Up to eight signatures go into `xdp_signatures`; each counts its matches, and one with too
 few normal packets to compare with is only ever suggested. `ditchddos-xdp signature list` shows them
-and `signature clear` removes them. Without L7 there are no signatures.
+and `signature clear` removes them. Samples are kept apart by protocol, TCP flags and target, 256
+kinds at most, and a new kind then takes the place of the rarest. Without L7 there are no signatures.
 
 ## Cost per packet
 

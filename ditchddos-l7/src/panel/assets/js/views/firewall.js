@@ -34,6 +34,7 @@ import { later } from "../poll.js";
 import { t, tn } from "../i18n.js";
 import { nodeName } from "../nodes.js";
 
+const PAGE_SIZE = 25;
 const REFRESH_MS = 15_000;
 const RANGES = [
   ["1", t("1 hour")],
@@ -135,7 +136,7 @@ function dropsTable(series) {
     packets: preset.packets,
     nodes: Object.fromEntries(
       series.by_node.map((node) => [
-        nodeName(node.node),
+        node.node,
         node.by_preset.find((entry) => entry.preset === preset.preset)?.packets ?? 0,
       ]),
     ),
@@ -145,7 +146,7 @@ function dropsTable(series) {
       { title: t("Preset"), cell: (row) => dropName(row.preset) },
       { title: t("All nodes"), cell: (row) => compact(row.packets) },
       ...(nodes.length > 1
-        ? nodes.map((node) => ({ title: node, cell: (row) => compact(row.nodes[node]) }))
+        ? nodes.map((node) => ({ title: nodeName(node), cell: (row) => compact(row.nodes[node]) }))
         : []),
     ],
     rows,
@@ -484,6 +485,7 @@ function interfacesTable(xdp) {
 
 export async function render(root, params = []) {
   let filter = "";
+  let page = 0;
   let nodes = [];
   let manual = { bans: [], nodes: [] };
   let hours = 1;
@@ -570,20 +572,17 @@ export async function render(root, params = []) {
     );
   }
 
-  function draw() {
+  // The lists can hold a thousand bans per node, so they are drawn only while they are open.
+  function drawBans() {
+    if (tabs.active !== "bans") return;
+    drawManual();
+    drawActive();
+  }
+
+  function drawState() {
     const failed = nodes.filter((node) => node.error);
-    const listed = manualByTarget();
-    const rows = nodes.flatMap((node) =>
-      (node.list?.bans ?? []).map((ban) => {
-        const target = ban.prefix_len ? `${ban.ip}/${ban.prefix_len}` : ban.ip;
-        return { ...ban, target, node: node.node, manual: listed.get(target) };
-      }),
-    );
-    const total = nodes.reduce((sum, node) => sum + (node.list?.total ?? 0), 0);
     const enforced = nodes.some((node) => node.list?.enforced);
     const stale = nodes.filter((node) => !node.list?.enforced && node.list?.stale_maps);
-    const shown = rows.filter((row) => row.target.includes(filter.trim()));
-
     state.replaceChildren(
       ...stale.map((node) =>
         notice(
@@ -602,6 +601,22 @@ export async function render(root, params = []) {
             ]),
       ...failed.map((node) => notice("bad", t("{node} did not answer", { node: nodeName(node.node) }), node.error)),
     );
+  }
+
+  function drawActive() {
+    const listed = manualByTarget();
+    const rows = nodes.flatMap((node) =>
+      (node.list?.bans ?? []).map((ban) => {
+        const target = ban.prefix_len ? `${ban.ip}/${ban.prefix_len}` : ban.ip;
+        return { ...ban, target, node: node.node, manual: listed.get(target) };
+      }),
+    );
+    const total = nodes.reduce((sum, node) => sum + (node.list?.total ?? 0), 0);
+    const shown = rows.filter((row) => row.target.includes(filter.trim()));
+    const pages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
+    page = Math.min(page, pages - 1);
+    const first = page * PAGE_SIZE;
+    const last = Math.min(shown.length, first + PAGE_SIZE);
 
     totals.textContent = shown.length < total
       ? t("Showing {shown} of {total} bans", { shown: count(shown.length), total: count(total) })
@@ -655,9 +670,23 @@ export async function render(root, params = []) {
                   ),
               },
             ],
-            shown,
+            shown.slice(first, last),
             { rowKey: (row) => `${row.node} ${row.target}` },
           ),
+      pages > 1
+        ? el(
+            "div.pager",
+            el("span", t("{first} to {last} of {total}", { first: first + 1, last, total: shown.length })),
+            button(t("Previous"), () => {
+              page = Math.max(0, page - 1);
+              drawActive();
+            }, { name: "bx-chevron-left" }),
+            button(t("Next"), () => {
+              page = Math.min(pages - 1, page + 1);
+              drawActive();
+            }, { name: "bx-chevron-right" }),
+          )
+        : "",
     );
   }
 
@@ -731,8 +760,8 @@ export async function render(root, params = []) {
     try {
       [nodes, manual] = await Promise.all([api.bans(), api.manualBans(), loadXdp()]);
       if (stale) return;
-      draw();
-      drawManual();
+      drawState();
+      drawBans();
       await loadDrops();
     } catch (err) {
       if (!stale) state.replaceChildren(notice("bad", t("Bans could not be loaded"), err.message));
@@ -754,7 +783,11 @@ export async function render(root, params = []) {
     ? header(t("Blocked addresses"), t("Everyone kept out of the whole server, by you or automatically. To block someone on one domain only, use that domain's Security rules."), button(t("Block an address"), () => add(""), { kind: "primary", name: "bx-plus" }))
     : header(t("Network firewall"), t("Packet filtering in the network driver (XDP), before traffic reaches the WAF. It stops floods that would overwhelm the server.")));
   drawTitle();
-  window.addEventListener("tab-changed", drawTitle);
+  const onTab = () => {
+    drawTitle();
+    drawBans();
+  };
+  window.addEventListener("tab-changed", onTab);
   root.append(top, state, ...tabs.nodes);
   tabs.pane("status").append(
     section(t("Interfaces"), t("The network interfaces the filter runs on. One is enough for it to work. Where it does not run, such as on a VPN tunnel, L7 checks bans itself."), interfaces),
@@ -817,7 +850,8 @@ export async function render(root, params = []) {
         "div.table-tools",
         input("", (value) => {
           filter = value;
-          draw();
+          page = 0;
+          drawActive();
         }, { placeholder: t("Find an address"), "aria-label": t("Find an address"), type: "search" }),
         totals,
         el(
@@ -834,7 +868,7 @@ export async function render(root, params = []) {
   return () => {
     stale = true;
     timer?.();
-    window.removeEventListener("tab-changed", drawTitle);
+    window.removeEventListener("tab-changed", onTab);
     hostFirewall.stop();
   };
 }

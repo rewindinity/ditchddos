@@ -104,7 +104,21 @@ fn ports_in_use(config: &crate::config::DitchConfig, takes_pushes: bool) -> BTre
     if config.metrics.enabled {
         binds.push(config.metrics.bind.as_str());
     }
-    binds.into_iter().filter_map(bind_port).collect()
+    binds
+        .into_iter()
+        .filter_map(bind_port)
+        .chain(
+            config
+                .streams
+                .iter()
+                .filter(|stream| {
+                    stream.protocol == crate::config::StreamProtocol::Tcp
+                        && stream.runs_on(&config.node_id)
+                })
+                .filter_map(|stream| stream.address())
+                .map(|address| address.port()),
+        )
+        .collect()
 }
 
 fn free_pull_port(config: &crate::config::DitchConfig, takes_pushes: bool) -> u16 {
@@ -273,13 +287,22 @@ impl Panel {
         let fresh = random_hex(32).ok_or_else(|| Refusal::internal("no randomness available"))?;
         let mut key = String::new();
         let added = url.clone();
+        // A command nobody ran yet is replaced whole; a node already here keeps syncing with its
+        // key until it joins again.
+        let mut first = self.context.manager.never_joined(&url);
         let applied = self
             .edit_config_noted(
                 Some(format!("Issued a join command for {added}")),
                 |config| {
                     let cluster = &mut config.cluster;
+                    first |= !cluster.worker_nodes.contains(&added);
                     let peer = cluster.peers.entry(added.clone()).or_default();
-                    key = peer.api_key.get_or_insert(fresh).clone();
+                    if first {
+                        peer.api_key = Some(fresh);
+                    } else {
+                        peer.api_key.get_or_insert(fresh);
+                    }
+                    key = peer.api_key.clone().unwrap_or_default();
                     cluster.tls = Some(tls);
                     if !cluster.worker_nodes.contains(&added) {
                         cluster.worker_nodes.push(added.clone());
@@ -295,9 +318,20 @@ impl Panel {
                 },
             )
             .await?;
+        let expires_unix = unix_now() + JOIN_VALID_SECS;
+        self.context
+            .manager
+            .join_issued(
+                &applied,
+                &url,
+                crate::cluster::tls_expires_unix(pair.cert_pem.as_bytes()),
+                expires_unix,
+                first,
+            )
+            .await
+            .map_err(Refusal::internal)?;
         self.context.manager.request_sync();
 
-        let expires_unix = unix_now() + JOIN_VALID_SECS;
         let token = JoinToken {
             source: applied.node_id.clone(),
             url: url.clone(),
@@ -403,6 +437,9 @@ impl Panel {
         let fresh = random_hex(32).ok_or_else(|| Refusal::internal("no randomness available"))?;
         let mut key = String::new();
         let added = url.clone();
+        // A command nobody ran yet is replaced whole; a node already here keeps syncing with its
+        // key until it joins again.
+        let mut first = self.context.manager.never_joined(&url);
         let applied = self
             .edit_config_noted(
                 Some(format!(
@@ -410,8 +447,14 @@ impl Panel {
                 )),
                 |config| {
                     let cluster = &mut config.cluster;
+                    first |= !cluster.worker_nodes.contains(&added);
                     let peer = cluster.peers.entry(added.clone()).or_default();
-                    key = peer.api_key.get_or_insert(fresh).clone();
+                    if first {
+                        peer.api_key = Some(fresh);
+                    } else {
+                        peer.api_key.get_or_insert(fresh);
+                    }
+                    key = peer.api_key.clone().unwrap_or_default();
                     peer.name = Some(label.clone());
                     cluster.tls = Some(tls);
                     cluster.pull_listener = Some(listener.clone());
@@ -426,9 +469,20 @@ impl Panel {
                 },
             )
             .await?;
+        let expires_unix = unix_now() + JOIN_VALID_SECS;
+        self.context
+            .manager
+            .join_issued(
+                &applied,
+                &url,
+                crate::cluster::tls_expires_unix(pair.cert_pem.as_bytes()),
+                expires_unix,
+                first,
+            )
+            .await
+            .map_err(Refusal::internal)?;
         self.context.manager.request_sync();
 
-        let expires_unix = unix_now() + JOIN_VALID_SECS;
         let token = JoinToken {
             source: applied.node_id.clone(),
             url: url.clone(),

@@ -393,7 +393,7 @@ fn build_snapshot(
     let agents = match agents_dir {
         Some(dir) => Arc::new(crate::agents::AgentSnapshot::build(
             crate::agents::load_dir(dir)?,
-        )?),
+        )),
         None => crate::agents::AgentSnapshot::builtin(),
     };
     let agent_patterns = agents.sets().iter().map(|set| set.patterns).sum();

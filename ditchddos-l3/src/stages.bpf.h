@@ -6,6 +6,8 @@
  */
 
 #define OOB_HEADER 0xffffffffU
+/* How far ahead of its first bytes a client may send. */
+#define FIRST_BYTES_WINDOW (1U << 20)
 #define TS3_CLIENT_HEADER 18
 #define TS3_COMMAND_OFFSET 17
 #define LITENETLIB_PROPERTIES 19
@@ -35,8 +37,9 @@ static __always_inline void address_at(__u8 *out, const void *l3, int is_v4, int
 }
 
 /*
- * The profile of the target a packet is addressed to, 0 for none. Ports behind IPv6 extension
- * headers and in later fragments are not seen, so only a rule for every port takes those.
+ * The profile of the target a packet is addressed to, 0 for none. Later fragments carry no ports,
+ * so only a rule for every port takes those. A packet whose IPv6 chain hides where it goes could
+ * be for any rule, so it gets the first.
  */
 __noinline int find_target(struct xdp_md *ctx)
 {
@@ -46,6 +49,7 @@ __noinline int find_target(struct xdp_md *ctx)
 	struct target_key key = { .prefixlen = 128 };
 	struct target_entry *entry;
 	__u32 port = 0, has_port = 0;
+	__u32 hidden = 0, l3_offset = sizeof(*eth);
 	__u8 proto, *l4;
 	__u16 type;
 	int is_v4;
@@ -64,6 +68,7 @@ __noinline int find_target(struct xdp_md *ctx)
 			return 0;
 		type = tag->encapsulated_proto;
 		l3 = tag + 1;
+		l3_offset += sizeof(*tag);
 	}
 	if (type == bpf_htons(ETH_P_IP)) {
 		struct iphdr *ip = l3;
@@ -83,6 +88,14 @@ __noinline int find_target(struct xdp_md *ctx)
 		proto = ip->nexthdr;
 		l4 = (__u8 *)(ip + 1);
 		has_port = 1;
+		if (v6_is_extension(proto)) {
+			__u32 chain = walk_v6_chain(ctx, l3_offset, 0);
+
+			proto = (chain >> CHAIN_PROTO_SHIFT) & 0xff;
+			l4 += chain & (V6_MAX_CHAIN - 1);
+			has_port = ((chain >> CHAIN_FRAGMENT_SHIFT) & 3) != FRAGMENT_LATER;
+			hidden = chain & CHAIN_NO_TRANSPORT;
+		}
 	} else {
 		return 0;
 	}
@@ -90,6 +103,8 @@ __noinline int find_target(struct xdp_md *ctx)
 	entry = bpf_map_lookup_elem(&xdp_targets, &key);
 	if (!entry)
 		return 0;
+	if (hidden)
+		return entry->rules[0].profile & (PROFILE_SLOTS - 1);
 	if (has_port && (proto == IPPROTO_TCP || proto == IPPROTO_UDP) && (void *)(l4 + 4) <= data_end)
 		port = ((__u32)l4[2] << 8) | l4[3];
 	else
@@ -423,7 +438,7 @@ static __always_inline int flow_key(struct tcp_flow_key *key, const void *l3, in
 	return 0;
 }
 
-/* The bytes an IP packet carries past its TCP header, from the headers and not the frame. */
+/* The bytes an IP packet carries past its TCP header, from the headers and not a padded frame. */
 static __always_inline __u32 tcp_payload(const void *l3, int is_v4, const struct tcphdr *th,
 					 __u32 l3_offset, __u32 l4_offset, const void *data_end)
 {
@@ -440,8 +455,11 @@ static __always_inline __u32 tcp_payload(const void *l3, int is_v4, const struct
 
 		if ((const void *)(ip + 1) > data_end)
 			return 0;
-		total = (__u32)bpf_ntohs(ip->payload_len) + sizeof(*ip);
+		total = ip->payload_len ? (__u32)bpf_ntohs(ip->payload_len) + sizeof(*ip) : 0;
 	}
+	/* What the header does not say, the frame does, as in filter_v4 and filter_v6. */
+	if (!total)
+		total = (__u32)((long)data_end - (long)l3);
 	return total > headers ? total - headers : 0;
 }
 
@@ -471,6 +489,7 @@ __noinline int judge_service(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offse
 	config = bpf_map_lookup_elem(&xdp_service_config, &kind);
 	if (!config || packet_source(key.addr, data, data_end, l3_offset, is_v4))
 		return NOT_DROPPED;
+	mask_rate_key(&key, is_v4);
 
 	if (config->all_pps) {
 		key.kind = kind | SERVICE_BUCKET_ALL;
@@ -497,7 +516,7 @@ __noinline int judge_service(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offse
 
 	{
 		struct tcphdr *th = (void *)l4;
-		__u32 payload, sequence, *expected, payload_offset;
+		__u32 payload, sequence, *expected, payload_offset, ahead;
 		int judged;
 
 		scratch = stage_scratch();
@@ -533,8 +552,15 @@ __noinline int judge_service(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offse
 		expected = bpf_map_lookup_elem(&xdp_service_pending, &scratch->flow);
 		if (!expected)
 			return NOT_DROPPED;
+		/*
+		 * Far from the SYN, which was then forged onto a live connection. The entry stays, and a
+		 * segment that reaches into the first bytes is still judged, so this opens no way past.
+		 */
+		ahead = sequence - *expected;
+		if (ahead >= FIRST_BYTES_WINDOW && -ahead >= payload)
+			return NOT_DROPPED;
 		/* Out of order before the first bytes: the client sends it again behind them. */
-		if (*expected != sequence ||
+		if (ahead ||
 		    !(kind == SERVICE_MINECRAFT ? minecraft_handshake(ctx, payload_offset) :
 						  first_data(ctx, payload_offset, payload, kind))) {
 			service_count(kind, PROTO_REASON_SHAPE);
@@ -608,10 +634,11 @@ __noinline int judge_tcp_state(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_off
 	if (!ctx || !config || !scratch)
 		return NOT_DROPPED;
 	mark = (void *)(long)ctx->data_meta;
-	if ((void *)(mark + 1) <= data && *mark == ACK_META_ASSIGN)
+	/* synproxy_ack has just found the socket or a valid cookie. */
+	if ((void *)(mark + 1) <= data && (*mark == ACK_META_ASSIGN || *mark == ACK_META_SOCKET))
 		return NOT_DROPPED;
 	l3 = data + (l3_offset & 31);
-	th = data + (l4_offset & 127);
+	th = data + (l4_offset & L4_OFFSET_MASK);
 	if ((void *)(th + 1) > data_end || (th->syn && !th->ack))
 		return NOT_DROPPED;
 	if (socket_expects(ctx, l3, th, is_v4, data_end))
@@ -812,7 +839,7 @@ static __always_inline __u32 judge_stage(struct xdp_md *ctx, struct xdp_stage_co
 			return slot;
 	}
 	if ((config->flags & STAGE_FLAG_TCP_STATE) && (meta & 0xff) == IPPROTO_TCP &&
-	    !(profile_flags & PROFILE_NO_TCP_STATE) && l4_offset < 108) {
+	    !(profile_flags & PROFILE_NO_TCP_STATE)) {
 		slot = settle(judge_tcp_state(ctx, l3_offset, l4_offset, is_v4), profile_id);
 		if (slot != NOT_DROPPED)
 			return slot;
@@ -826,9 +853,9 @@ static __always_inline __u32 judge_stage(struct xdp_md *ctx, struct xdp_stage_co
 }
 
 /* The first program counted this packet as passed, on this CPU, before it called us. */
-static __always_inline void take_back_pass(void)
+static __always_inline void take_back_pass(__u32 meta)
 {
-	__u32 slot = STAT_PASSED;
+	__u32 slot = meta & FW_META_EXEMPT ? STAT_WHITELISTED : STAT_PASSED;
 	__u64 *counter = bpf_map_lookup_elem(&xdp_stats, &slot);
 
 	if (counter)
@@ -847,7 +874,7 @@ int xdp_services(struct xdp_md *ctx)
 		return XDP_PASS;
 	slot = judge_stage(ctx, config, scratch);
 	if (slot != NOT_DROPPED) {
-		take_back_pass();
+		take_back_pass(scratch->meta);
 		count(slot);
 		verdict = XDP_DROP;
 	}
@@ -926,8 +953,9 @@ int xdp_filter(struct xdp_md *ctx)
 
 /*
  * Records what a forwarded connection's server says, which is proof that the connection exists: a
- * SYN-ACK until the client confirms it, anything later at once, so connections from before the
- * filter started are learned from their next segment out. A reset proves nothing.
+ * SYN or SYN-ACK, whose address may be forged, until the other side confirms its number, anything
+ * later at once, so connections from before the filter started are learned from their next segment
+ * out. A reset proves nothing.
  */
 static __noinline void tcp_record(struct __sk_buff *skb)
 {
@@ -949,7 +977,7 @@ static __noinline void tcp_record(struct __sk_buff *skb)
 	data_end = (void *)(long)skb->data_end;
 	flow_key(&key, t.l3, t.is_v4, t.th, 0, data_end);
 	now = bpf_ktime_get_coarse_ns();
-	if (t.th->syn && t.th->ack) {
+	if (t.th->syn) {
 		struct tcp_half half = { .at_ns = now, .expected_ack = bpf_ntohl(t.th->seq) + 1 };
 
 		bpf_map_update_elem(&xdp_tcp_half, &key, &half, BPF_ANY);

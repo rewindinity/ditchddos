@@ -27,6 +27,8 @@ const SPACING: Duration = Duration::from_secs(1);
 const CLIENT_NAME: &str = concat!("DitchDDoS/", env!("CARGO_PKG_VERSION"));
 const MAX_TEXT_CHARS: usize = 3_000;
 const MAX_SLACK_FIELDS: usize = 10;
+/// Slack refuses the whole message over one longer field.
+const MAX_SLACK_FIELD_CHARS: usize = 2_000;
 /// The documented shape of the generic webhook's body.
 pub const WEBHOOK_PAYLOAD_VERSION: u32 = 1;
 
@@ -145,6 +147,18 @@ fn clipped(text: &str) -> String {
     text.chars().take(MAX_TEXT_CHARS).collect()
 }
 
+/// At most `most` characters, without half an entity at the end.
+fn clipped_escaped(escaped: &str, most: usize) -> &str {
+    let Some((end, _)) = escaped.char_indices().nth(most) else {
+        return escaped;
+    };
+    let kept = &escaped[..end];
+    match kept.rfind('&') {
+        Some(entity) if !kept[entity..].contains(';') => &kept[..entity],
+        _ => kept,
+    }
+}
+
 /// Slack's mrkdwn treats these three as markup.
 fn slack_escape(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -176,7 +190,7 @@ fn slack_payload(config: &SlackConfig, message: &Message) -> Value {
     if !text.is_empty() {
         blocks.push(json!({
             "type": "section",
-            "text": { "type": "mrkdwn", "text": clipped(&slack_escape(&text)) },
+            "text": { "type": "mrkdwn", "text": clipped_escaped(&slack_escape(&text), MAX_TEXT_CHARS) },
         }));
     }
     let fields: Vec<Value> = message
@@ -186,11 +200,14 @@ fn slack_payload(config: &SlackConfig, message: &Message) -> Value {
         .map(|(name, value, _)| {
             json!({
                 "type": "mrkdwn",
-                "text": clipped(&format!(
-                    "*{}*\n{}",
-                    slack_escape(&super::plain(name)),
-                    slack_escape(&super::plain(value))
-                )),
+                "text": clipped_escaped(
+                    &format!(
+                        "*{}*\n{}",
+                        slack_escape(&super::plain(name)),
+                        slack_escape(&super::plain(value))
+                    ),
+                    MAX_SLACK_FIELD_CHARS,
+                ),
             })
         })
         .collect();

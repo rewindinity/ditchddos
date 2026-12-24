@@ -7,6 +7,7 @@ mod decoy;
 mod expression;
 mod induced;
 pub mod inject;
+mod json;
 pub mod lfi;
 mod login;
 pub(crate) use login::form_decoded;
@@ -33,8 +34,9 @@ use crate::ipset::{IpSetLookup, IpSetManager};
 use crate::proxy::{early_rejection_response, validate_upstream};
 use crate::server::handler::{ReqBody, RespBody, empty_response_body};
 use crate::server::metadata::RequestContext;
-use http::header::{CONTENT_TYPE, HeaderValue};
+use http::header::HeaderValue;
 use http::{Method, Request, Response, StatusCode};
+use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -45,8 +47,8 @@ pub use antibot::AntiBotFilter;
 pub use decoy::{BAIT_RULE_ID, LABYRINTH_RULE_ID};
 pub use expression::ExpressionFilter;
 pub use network::NetworkFilter;
-pub(crate) use path::PathMatcher;
 pub use path::{PathFilter, RequestPath, builtin_rule, inspect_request_line};
+pub(crate) use path::{PathMatcher, ResolvedPath, normalized_path, prefix_matches};
 pub use policy::{DomainPolicy, WafConfigError};
 pub use rate_limit::RateLimitFilter;
 pub(crate) use rate_limit::{rate_bucket, scope_id};
@@ -318,8 +320,13 @@ impl WafEngine {
                 .filter(|rule| rule.counts_stopped_requests())
                 .filter_map(|rule| rule.evaluate(request))
                 .fold(decision, |current, later| {
-                    let stricter =
-                        request.settle(later.verdict).severity() > current.verdict.severity();
+                    let severity = request.settle(later.verdict).severity();
+                    // Of two bans the rate limit decides, because a bait file may answer in place
+                    // of the other rules and would hide that the client is over its limit.
+                    let stricter = severity > current.verdict.severity()
+                        || (severity == current.verdict.severity()
+                            && bans_for_rate(later.verdict)
+                            && !bans_for_rate(current.verdict));
                     if stricter { later } else { current }
                 }),
         )
@@ -623,8 +630,8 @@ impl WafEngine {
     }
 
     /// Holds back up to `path_filter.lfi.inspect_form_body_bytes` of a form body, scans its fields,
-    /// and hands the request on with the body intact. A body that stalls past the read timeout is
-    /// scanned as far as it arrived. `earlier` is what [`Self::enforce`] decided, as a whitelist
+    /// and hands the request on with the body intact. A body that is compressed, or that stalls past
+    /// the read timeout before the filters have seen their share, is refused. `earlier` is what [`Self::enforce`] decided, as a whitelist
     /// `Bypass` covers the body too.
     pub(crate) async fn inspect_form_body(
         &self,
@@ -632,7 +639,8 @@ impl WafEngine {
         ctx: &RequestContext,
         earlier: Option<&WafDecision>,
     ) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>> {
-        if self.rules.is_empty()
+        if http_body::Body::is_end_stream(req.body())
+            || self.rules.is_empty()
             || earlier.is_some_and(|decision| decision.verdict == WafVerdict::Bypass)
             || crate::emergency::bypassed()
         {
@@ -663,20 +671,48 @@ impl WafEngine {
         let Some(form) = FormKind::of(&req) else {
             return Ok(req);
         };
-        if http_body::Body::is_end_stream(req.body()) {
+
+        let Some(index) = ctx.domain_index() else {
             return Ok(req);
+        };
+        let is_tool = |ja4: &crate::tls::Ja4Fingerprint| policy.anti_bot.is_tool_fingerprint(ja4);
+        let passes = |req: &Request<ReqBody>, verdict: WafVerdict| {
+            matches!(verdict, WafVerdict::Challenge(demand)
+                if ClearanceCheck::new(compiled.clearance()).passes(req.headers(), ctx, demand, &is_tool))
+        };
+        let refuse = |req: &Request<ReqBody>, rule_id: &'static str, status: StatusCode| {
+            // Nothing the filters could find would stop this client.
+            let waived = injections
+                .clone()
+                .map(|injection| injection.verdict)
+                .chain(lfi.map(|lfi| lfi.verdict))
+                .all(|verdict| passes(req, verdict));
+            let decision = WafDecision::new(rule_id, WafVerdict::Drop { status });
+            (!waived)
+                .then(|| self.respond(&decision, req, ctx, &compiled))
+                .flatten()
+                .map(|response| Box::new((response, decision)))
+        };
+        if body::is_encoded(req.headers()) {
+            let status = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+            return match refuse(&req, body::ENCODED_RULE_ID, status) {
+                Some(refused) => Err(refused),
+                None => Ok(req),
+            };
         }
 
         let read_timeout = ctx.domain().map_or(Duration::from_secs(30), |domain| {
             Duration::from_millis(domain.limits.read_timeout_ms)
         });
         let (parts, body) = req.into_parts();
-        let (prefix, body) = body::buffer_prefix(body, wanted, read_timeout).await;
-        let req = Request::from_parts(parts, body);
-
-        let Some(index) = ctx.domain_index() else {
-            return Ok(req);
-        };
+        let held = body::buffer_prefix(body, wanted, read_timeout).await;
+        let req = Request::from_parts(parts, held.body);
+        let prefix = held.prefix;
+        if held.stalled
+            && let Some(refused) = refuse(&req, body::SLOW_RULE_ID, StatusCode::REQUEST_TIMEOUT)
+        {
+            return Err(refused);
+        }
         // A large body is scanned off the async workers, which every other request needs.
         let found = if prefix.len() > INLINE_SCAN_BYTES {
             let (compiled, prefix) = (Arc::clone(&compiled), prefix.clone());
@@ -690,11 +726,7 @@ impl WafEngine {
         let Some((rule_id, verdict)) = found else {
             return Ok(req);
         };
-        let clearance = ClearanceCheck::new(compiled.clearance());
-        let is_tool = |ja4: &crate::tls::Ja4Fingerprint| policy.anti_bot.is_tool_fingerprint(ja4);
-        if let WafVerdict::Challenge(demand) = verdict
-            && clearance.passes(req.headers(), ctx, demand, &is_tool)
-        {
+        if passes(&req, verdict) {
             return Ok(req);
         }
         let decision = WafDecision::new(rule_id, verdict);
@@ -706,7 +738,7 @@ impl WafEngine {
 }
 
 impl WafEngine {
-    /// The OWASP CRS subset over a form or JSON body, which [`crs::CrsFilter`] left for here.
+    /// The OWASP CRS subset over a form, multipart or JSON body, which [`crs::CrsFilter`] left for here.
     pub(crate) async fn inspect_crs_body(
         &self,
         req: Request<ReqBody>,
@@ -811,15 +843,15 @@ fn scan_form(
 ) -> Option<(&'static str, WafVerdict)> {
     let policy = compiled.domain(index)?;
     let lfi = policy.path.lfi().filter(|lfi| lfi.body_bytes > 0);
-    let mut split: Vec<(usize, Vec<&[u8]>)> = Vec::new();
-    let mut fields = |limit: usize| -> Vec<&[u8]> {
+    let mut split: Vec<(usize, Vec<Cow<'_, [u8]>>)> = Vec::new();
+    let mut fields = |limit: usize| -> Vec<Cow<'_, [u8]>> {
         let limit = prefix.len().min(limit);
         if let Some((_, fields)) = split.iter().find(|(seen, _)| *seen == limit) {
             return fields.clone();
         }
         let prefix = &prefix[..limit];
-        let fields: Vec<&[u8]> = match form {
-            FormKind::UrlEncoded => lfi::query_fields(prefix).collect(),
+        let fields: Vec<Cow<'_, [u8]>> = match form {
+            FormKind::UrlEncoded => lfi::query_fields(prefix).map(Cow::Borrowed).collect(),
             FormKind::Multipart(boundaries) => {
                 let (mut fields, mut split) = (Vec::new(), false);
                 for boundary in boundaries {
@@ -829,7 +861,7 @@ fn scan_form(
                     }
                 }
                 if !split {
-                    fields.push(prefix);
+                    fields.push(Cow::Borrowed(prefix));
                 }
                 fields
             }
@@ -841,7 +873,7 @@ fn scan_form(
         let targets = &lfi.targets;
         fields(lfi.body_bytes)
             .into_iter()
-            .find_map(|value| lfi::scan(value, lfi::Placement::Value, targets))
+            .find_map(|value| lfi::scan(&value, lfi::Placement::Value, targets))
             .map(|rule| (rule.rule_id(), lfi.verdict))
     })
     .or_else(|| {
@@ -853,7 +885,7 @@ fn scan_form(
             .find_map(|injection| {
                 fields(injection.body_bytes)
                     .into_iter()
-                    .find_map(|value| inject::scan(value, injection.kind))
+                    .find_map(|value| inject::scan(&value, injection.kind))
                     .map(|rule_id| (rule_id, injection.verdict))
             })
     })
@@ -868,21 +900,34 @@ enum FormKind {
 
 impl FormKind {
     fn of(req: &Request<ReqBody>) -> Option<Self> {
-        let content_type = req.headers().get(CONTENT_TYPE)?.to_str().ok()?;
-        let essence = content_type.split(';').next()?.trim();
-        if essence.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
-            Some(Self::UrlEncoded)
-        } else if essence.eq_ignore_ascii_case("multipart/form-data") {
-            Some(Self::Multipart(
-                lfi::multipart_boundaries(content_type)
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
-            ))
-        } else {
-            None
-        }
+        body::media_types(req.headers()).find_map(|(essence, value)| {
+            if essence.eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
+                Some(Self::UrlEncoded)
+            } else {
+                essence
+                    .eq_ignore_ascii_case(b"multipart/form-data")
+                    .then(|| Self::Multipart(boundaries(value)))
+            }
+        })
     }
+}
+
+/// Each boundary a backend might read from a multipart `Content-Type`.
+fn boundaries(content_type: &HeaderValue) -> Vec<String> {
+    lfi::multipart_boundaries(&String::from_utf8_lossy(content_type.as_bytes()))
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn bans_for_rate(verdict: WafVerdict) -> bool {
+    matches!(
+        verdict,
+        WafVerdict::FullDrop {
+            preset: BanPreset::RateLimit,
+            ..
+        }
+    )
 }
 
 pub(crate) fn rejection_response(
@@ -1104,6 +1149,23 @@ mod tests {
             assert_eq!(decide(&engine), Some(WafDecision::new("geoip", verdict)));
             assert_eq!(calls.load(Ordering::SeqCst), 1, "{verdict:?}");
         }
+    }
+
+    #[test]
+    fn a_hard_rate_limit_decides_over_a_ban_a_bait_file_would_replace() {
+        let ban = |preset| WafVerdict::FullDrop {
+            status: StatusCode::FORBIDDEN,
+            ban_secs: 60,
+            preset,
+        };
+        let engine = WafEngine::new()
+            .with_rule(always("path:sensitive-file", ban(BanPreset::DitchDdos)))
+            .with_rule(counts_everything(
+                &Arc::new(AtomicUsize::new(0)),
+                Some(ban(BanPreset::RateLimit)),
+            ));
+        let decision = decide(&engine).expect("a decision");
+        assert!(bans_for_rate(decision.verdict));
     }
 
     #[test]

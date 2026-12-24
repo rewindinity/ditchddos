@@ -319,15 +319,26 @@ impl Limiter {
         }
     }
 
-    /// Takes one recorded request back.
+    /// Takes one recorded request back. A counter left with nothing gives up its place, so
+    /// requests that are taken back cannot fill the table.
     pub(super) fn refund(&self, scope: u32, client: IpAddr) {
-        if let Some(mut counter) = self.counters.get_mut(&RateKey { scope, client }) {
+        if let Entry::Occupied(mut entry) = self.counters.entry(RateKey { scope, client }) {
+            let counter = entry.get_mut();
             if counter.current > 0 {
                 counter.current -= 1;
             } else {
                 counter.previous = counter.previous.saturating_sub(1);
             }
+            if counter.current == 0 && counter.previous == 0 {
+                entry.remove();
+                self.len.fetch_sub(1, Ordering::Relaxed);
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn tracked(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
     }
 
     fn sweep(&self, now: Instant) {
@@ -365,10 +376,52 @@ impl Limiter {
     }
 }
 
+/// Of a cookie or header sent more than once, so many values count each for itself. A request with
+/// more counts under one key shared by all such requests, which no browser sends.
+const MAX_KEY_VALUES: usize = 4;
+
+fn keys_of(key: &RateLimitKey, request: &WafRequest<'_>) -> Vec<IpAddr> {
+    let headers = request.req.headers();
+    let values: Vec<IpAddr> = match key {
+        RateLimitKey::Cookie(name) => distinct(
+            super::cookies(headers)
+                .filter(|(cookie, _)| cookie == name)
+                .map(|(_, value)| value)
+                .filter(|value| !value.is_empty())
+                .map(|value| hashed(value.as_bytes())),
+        ),
+        RateLimitKey::Header(name) => distinct(
+            headers
+                .get_all(name)
+                .iter()
+                .filter(|value| !value.is_empty())
+                .map(|value| hashed(value.as_bytes())),
+        ),
+        _ => return single_key(key, request).into_iter().collect(),
+    };
+    if values.len() > MAX_KEY_VALUES {
+        return vec![hashed(b"\0several values")];
+    }
+    values
+}
+
+/// Up to one value past [`MAX_KEY_VALUES`], which is enough to tell that there are too many.
+fn distinct(values: impl Iterator<Item = IpAddr>) -> Vec<IpAddr> {
+    let mut found = Vec::new();
+    for value in values {
+        if !found.contains(&value) {
+            found.push(value);
+        }
+        if found.len() > MAX_KEY_VALUES {
+            break;
+        }
+    }
+    found
+}
+
 /// What a request counts under, packed into an address so that the counters keep one shape.
 /// `None` when the request has nothing to count by: the limits by address still hold for it.
-fn key_of(key: &RateLimitKey, request: &WafRequest<'_>) -> Option<IpAddr> {
-    let headers = request.req.headers();
+fn single_key(key: &RateLimitKey, request: &WafRequest<'_>) -> Option<IpAddr> {
     let connection = request.ctx.connection();
     Some(match key {
         RateLimitKey::ClientIp => rate_bucket(request.client_ip),
@@ -379,14 +432,7 @@ fn key_of(key: &RateLimitKey, request: &WafRequest<'_>) -> Option<IpAddr> {
         RateLimitKey::Asn => hashed(request.ip_sets.as_ref()?.asn()?.as_bytes()),
         RateLimitKey::Ja4 => hashed(connection.ja4()?.as_str().as_bytes()),
         RateLimitKey::Http2Fingerprint => hashed(connection.http2_fingerprint()?.as_bytes()),
-        RateLimitKey::Cookie(name) => super::cookies(headers)
-            .find(|(cookie, _)| cookie == name)
-            .filter(|(_, value)| !value.is_empty())
-            .map(|(_, value)| hashed(value.as_bytes()))?,
-        RateLimitKey::Header(name) => headers
-            .get(name)
-            .filter(|value| !value.is_empty())
-            .map(|value| hashed(value.as_bytes()))?,
+        RateLimitKey::Cookie(_) | RateLimitKey::Header(_) => return None,
     })
 }
 
@@ -474,9 +520,11 @@ impl WafRule for RateLimitFilter {
                 if rule.key.is_client_ip() {
                     return self.check(&rule.limits, client, network, now);
                 }
-                let key = key_of(&rule.key, request)?;
-                rule.limits
-                    .decide(self.keys.record(&rule.limits, key, now)?)
+                let requests = keys_of(&rule.key, request)
+                    .into_iter()
+                    .filter_map(|key| self.keys.record(&rule.limits, key, now))
+                    .max()?;
+                rule.limits.decide(requests)
             })
             .collect();
 

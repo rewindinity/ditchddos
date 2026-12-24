@@ -6,6 +6,7 @@ pub mod transform;
 
 use self::parse::{Condition, Operator, Rule, Target, Variable};
 use self::transform::Transform;
+use super::json::Token;
 use super::{WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::{CrsConfig, CrsMode};
 use crate::server::handler::ReqBody;
@@ -23,9 +24,19 @@ use std::time::Duration;
 pub const BUNDLED: &str = include_str!("rules.conf");
 pub const BUNDLED_VERSION: &str = "ditchddos-crs-subset/1";
 const REGEX_SIZE: usize = 2 * 1024 * 1024;
-const MAX_VALUES: usize = 1024;
+/// Of the query and of the body each, names and values counted apart.
+const MAX_ARGUMENTS: usize = 1024;
 const MAX_VALUE_BYTES: usize = 16 * 1024;
-const MAX_JSON_DEPTH: usize = 32;
+/// How much of a name exclusions and rule targets compare.
+const MAX_KEY_BYTES: usize = 1024;
+const PIECE_OVERLAP: usize = 512;
+/// Between joined values. A line break or a comma would let two honest neighbours read as an attack.
+const LATE_SEPARATOR: &[u8] = b" ~ ";
+/// A larger body is scored off the async workers.
+const INLINE_SCORE_BYTES: usize = 16 * 1024;
+/// The id CRS gives a request body its parser refuses, and the score of a critical rule.
+const UNREADABLE_BODY_ID: u32 = 200_002;
+const UNREADABLE_BODY_SCORE: u32 = 5;
 const MAX_FEED_BYTES: u64 = 8 * 1024 * 1024;
 
 enum Check {
@@ -82,6 +93,38 @@ fn regex(pattern: &str) -> Result<Regex, String> {
                 .unwrap_or_default()
                 .to_owned()
         })
+}
+
+/// The path an exclusion is compared with. An exclusion lets a request past rules, so it takes the
+/// path as sent and as normalized: `/editor/%2e%2e/admin` is not `/editor`.
+#[derive(Debug, Clone, Copy)]
+pub struct ExclusionPath<'a> {
+    pub raw: &'a str,
+    pub normalized: &'a str,
+}
+
+impl<'a> From<&'a str> for ExclusionPath<'a> {
+    fn from(path: &'a str) -> Self {
+        Self {
+            raw: path,
+            normalized: path,
+        }
+    }
+}
+
+fn exclusions<'c>(
+    config: &'c CrsConfig,
+    path: ExclusionPath<'c>,
+) -> impl Iterator<Item = (u32, u32)> + 'c {
+    config
+        .exclusions
+        .iter()
+        .filter(move |exclusion| {
+            exclusion.path.as_deref().is_none_or(|prefix| {
+                path.raw.starts_with(prefix) && path.normalized.starts_with(prefix)
+            })
+        })
+        .filter_map(crate::config::CrsExclusion::range)
 }
 
 impl Ruleset {
@@ -207,18 +250,13 @@ impl Ruleset {
 
     /// Scores `values` with the rules `config` keeps for `path`.
     #[must_use]
-    pub fn evaluate(&self, values: &[Value<'_>], config: &CrsConfig, path: &str) -> Outcome {
-        let excluded: Vec<(u32, u32)> = config
-            .exclusions
-            .iter()
-            .filter(|exclusion| {
-                exclusion
-                    .path
-                    .as_deref()
-                    .is_none_or(|prefix| path.starts_with(prefix))
-            })
-            .filter_map(crate::config::CrsExclusion::range)
-            .collect();
+    pub fn evaluate<'a>(
+        &self,
+        values: &[Value<'_>],
+        config: &'a CrsConfig,
+        path: impl Into<ExclusionPath<'a>>,
+    ) -> Outcome {
+        let excluded: Vec<(u32, u32)> = exclusions(config, path.into()).collect();
         let active: Vec<bool> = self
             .rules
             .iter()
@@ -366,66 +404,215 @@ fn capped(bytes: &[u8]) -> &[u8] {
     &bytes[..bytes.len().min(MAX_VALUE_BYTES)]
 }
 
-fn push_form<'a>(values: &mut Vec<Value<'a>>, form: &'a [u8]) {
-    for pair in form.split(|b| *b == b'&').filter(|pair| !pair.is_empty()) {
-        if values.len() >= MAX_VALUES {
+/// A long value in pieces of at most [`MAX_VALUE_BYTES`], which overlap so that no match is cut.
+fn pieces(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = Some(bytes);
+    std::iter::from_fn(move || {
+        let current = rest?;
+        let piece = capped(current);
+        rest = (piece.len() < current.len()).then(|| &current[MAX_VALUE_BYTES - PIECE_OVERLAP..]);
+        Some(piece)
+    })
+}
+
+/// Collects arguments. The first [`MAX_ARGUMENTS`] keep their name; the texts of later ones are
+/// joined into a few long values, so that filling the list hides nothing and costs little.
+struct Arguments<'v, 'a> {
+    values: &'v mut Vec<Value<'a>>,
+    room: usize,
+    late_names: Vec<u8>,
+    late_texts: Vec<u8>,
+}
+
+impl<'v, 'a> Arguments<'v, 'a> {
+    fn new(values: &'v mut Vec<Value<'a>>) -> Self {
+        Self {
+            values,
+            room: MAX_ARGUMENTS,
+            late_names: Vec::new(),
+            late_texts: Vec::new(),
+        }
+    }
+
+    fn flush(values: &mut Vec<Value<'a>>, variable: Variable, late: &mut Vec<u8>) {
+        if !late.is_empty() {
+            values.push(Value {
+                variable,
+                key: None,
+                bytes: Cow::Owned(std::mem::take(late)),
+            });
+        }
+    }
+
+    /// `name` is the text to inspect, `key` what rules call the argument.
+    fn name(&mut self, key: impl FnOnce() -> Cow<'a, str>, name: Cow<'a, [u8]>) {
+        if self.room > 0 {
+            self.room -= 1;
+            self.values.push(Value {
+                variable: Variable::ArgsNames,
+                key: Some(key()),
+                bytes: name,
+            });
             return;
         }
+        if name.is_empty() {
+            return;
+        }
+        if self.late_names.len() + name.len() > MAX_VALUE_BYTES {
+            Self::flush(self.values, Variable::ArgsNames, &mut self.late_names);
+        }
+        self.late_names.extend_from_slice(&name);
+        self.late_names.extend_from_slice(LATE_SEPARATOR);
+    }
+
+    fn text(&mut self, key: impl FnOnce() -> Cow<'a, str>, text: Cow<'a, [u8]>) {
+        if self.room > 0 {
+            self.room -= 1;
+            self.values.push(Value {
+                variable: Variable::Args,
+                key: Some(key()),
+                bytes: text,
+            });
+            return;
+        }
+        if text.is_empty() {
+            return;
+        }
+        if self.late_texts.len() + text.len() > MAX_VALUE_BYTES {
+            Self::flush(self.values, Variable::Args, &mut self.late_texts);
+        }
+        self.late_texts.extend_from_slice(&text);
+        self.late_texts.extend_from_slice(LATE_SEPARATOR);
+    }
+
+    fn finish(mut self) {
+        Self::flush(self.values, Variable::ArgsNames, &mut self.late_names);
+        Self::flush(self.values, Variable::Args, &mut self.late_texts);
+    }
+}
+
+fn key_text(name: &[u8]) -> Cow<'_, str> {
+    match String::from_utf8_lossy(name) {
+        Cow::Borrowed(text) => Cow::Borrowed(&text[..text.floor_char_boundary(MAX_KEY_BYTES)]),
+        Cow::Owned(mut text) => {
+            text.truncate(text.floor_char_boundary(MAX_KEY_BYTES));
+            Cow::Owned(text)
+        }
+    }
+}
+
+fn push_form<'a>(values: &mut Vec<Value<'a>>, form: &'a [u8]) {
+    let mut arguments = Arguments::new(values);
+    for pair in form.split(|b| *b == b'&').filter(|pair| !pair.is_empty()) {
         let (name, value) = match pair.iter().position(|b| *b == b'=') {
             Some(at) => (&pair[..at], &pair[at + 1..]),
             None => (pair, &b""[..]),
         };
-        let name = match decoded(capped(name)) {
-            Cow::Borrowed(bytes) => String::from_utf8_lossy(bytes),
-            Cow::Owned(bytes) => Cow::Owned(String::from_utf8_lossy(&bytes).into_owned()),
+        let key = match decoded(capped(name)) {
+            Cow::Borrowed(bytes) => key_text(bytes),
+            Cow::Owned(bytes) => Cow::Owned(key_text(&bytes).into_owned()),
         };
-        let name_bytes = match &name {
-            Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
-            Cow::Owned(text) => Cow::Owned(text.clone().into_bytes()),
-        };
-        values.push(Value {
-            variable: Variable::ArgsNames,
-            key: Some(name.clone()),
-            bytes: name_bytes,
-        });
-        values.push(Value {
-            variable: Variable::Args,
-            key: Some(name),
-            bytes: decoded(capped(value)),
-        });
+        for piece in pieces(name) {
+            let name = match decoded(piece) {
+                Cow::Borrowed(bytes) => match String::from_utf8_lossy(bytes) {
+                    Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+                    Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+                },
+                Cow::Owned(bytes) => {
+                    Cow::Owned(String::from_utf8_lossy(&bytes).into_owned().into_bytes())
+                }
+            };
+            arguments.name(|| key.clone(), name);
+        }
+        for piece in pieces(value) {
+            arguments.text(|| key.clone(), decoded(piece));
+        }
     }
+    arguments.finish();
 }
 
-fn push_json(values: &mut Vec<Value<'_>>, value: &serde_json::Value, name: &str, depth: usize) {
-    if values.len() >= MAX_VALUES || depth > MAX_JSON_DEPTH {
-        return;
-    }
-    let leaf = |values: &mut Vec<Value<'_>>, bytes: Vec<u8>| {
-        values.push(Value {
-            variable: Variable::ArgsNames,
-            key: Some(Cow::Owned(name.to_owned())),
-            bytes: Cow::Owned(name.as_bytes().to_vec()),
-        });
-        values.push(Value {
-            variable: Variable::Args,
-            key: Some(Cow::Owned(name.to_owned())),
-            bytes: Cow::Owned(bytes),
-        });
+/// Reads every name and text of a JSON body, whether or not a strict parser would accept it.
+/// Returns `false` for one that is not JSON.
+fn push_json<'a>(values: &mut Vec<Value<'a>>, body: &'a [u8], whole: bool) -> bool {
+    let mut arguments = Arguments::new(values);
+    let key = |path: &str| -> Cow<'a, str> {
+        if path.is_empty() {
+            Cow::Borrowed("json")
+        } else {
+            Cow::Owned(format!("json.{path}"))
+        }
     };
-    match value {
-        serde_json::Value::Object(map) => {
-            for (key, inner) in map {
-                push_json(values, inner, &format!("{name}.{key}"), depth + 1);
+    let each_piece = |text: Cow<'a, [u8]>, push: &mut dyn FnMut(Cow<'a, [u8]>)| match text {
+        Cow::Borrowed(text) => pieces(text).for_each(|piece| push(Cow::Borrowed(piece))),
+        Cow::Owned(text) if text.len() <= MAX_VALUE_BYTES => push(Cow::Owned(text)),
+        Cow::Owned(text) => pieces(&text).for_each(|piece| push(Cow::Owned(piece.to_vec()))),
+    };
+    let well_formed = super::json::scan(body, whole, &mut |path, token| match token {
+        Token::Name(name) => each_piece(name, &mut |name| {
+            let full = if arguments.room > 0 {
+                let mut full = key(path).into_owned().into_bytes();
+                full.push(b'.');
+                full.extend_from_slice(&name);
+                Cow::Owned(full)
+            } else {
+                name
+            };
+            let named = key_text(&full).into_owned();
+            arguments.name(|| Cow::Owned(named), full);
+        }),
+        Token::Text(text) => each_piece(text, &mut |text| {
+            arguments.text(|| key(path), text);
+        }),
+        // Digits and letters alone match no rule, so they are only kept where they cost no place
+        // another value needs.
+        Token::Bare(text) if arguments.room > MAX_ARGUMENTS / 2 => {
+            arguments.text(|| key(path), Cow::Borrowed(capped(text)));
+        }
+        Token::Bare(_) => {}
+    });
+    arguments.finish();
+    well_formed || (whole && body.trim_ascii().is_empty())
+}
+
+/// The text fields of a multipart form; what a file holds is data and no argument.
+fn push_multipart<'a>(values: &mut Vec<Value<'a>>, body: &'a [u8], boundaries: &[String]) {
+    let mut arguments = Arguments::new(values);
+    let mut split = false;
+    for boundary in boundaries {
+        let delimiter = format!("--{boundary}");
+        if super::lfi::find(body, delimiter.as_bytes()).is_none() {
+            continue;
+        }
+        split = true;
+        for part in super::lfi::multipart_parts(body, delimiter.as_bytes()) {
+            if part.is_file() {
+                continue;
+            }
+            let names = part.names();
+            let key = names.first().cloned().unwrap_or_default();
+            for name in names {
+                let key = key_text(name.as_bytes()).into_owned();
+                for piece in pieces(name.as_bytes()) {
+                    arguments.name(|| Cow::Owned(key.clone()), Cow::Owned(piece.to_vec()));
+                }
+            }
+            let key = key_text(key.as_bytes());
+            for piece in pieces(part.value) {
+                arguments.text(|| Cow::Owned(key.to_string()), Cow::Borrowed(piece));
+            }
+            if let Some(decoded) = part.decoded() {
+                for piece in pieces(&decoded) {
+                    arguments.text(|| Cow::Owned(key.to_string()), Cow::Owned(piece.to_vec()));
+                }
             }
         }
-        serde_json::Value::Array(items) => {
-            for inner in items {
-                push_json(values, inner, name, depth + 1);
-            }
-        }
-        serde_json::Value::String(text) => leaf(values, capped(text.as_bytes()).to_vec()),
-        other => leaf(values, other.to_string().into_bytes()),
     }
+    if !split {
+        for piece in pieces(body) {
+            arguments.text(|| Cow::Borrowed(""), Cow::Borrowed(piece));
+        }
+    }
+    arguments.finish();
 }
 
 /// The values of the request line and headers.
@@ -436,66 +623,82 @@ pub fn head_values<B>(req: &Request<B>) -> Vec<Value<'_>> {
         .uri()
         .path_and_query()
         .map_or_else(|| req.uri().path(), http::uri::PathAndQuery::as_str);
-    values.push(Value {
+    values.extend(pieces(uri.as_bytes()).map(|piece| Value {
         variable: Variable::RequestUri,
         key: None,
-        bytes: Cow::Borrowed(capped(uri.as_bytes())),
-    });
-    values.push(Value {
+        bytes: Cow::Borrowed(piece),
+    }));
+    values.extend(pieces(req.uri().path().as_bytes()).map(|piece| Value {
         variable: Variable::RequestFilename,
         key: None,
-        bytes: decoded(capped(req.uri().path().as_bytes())),
-    });
+        bytes: decoded(piece),
+    }));
     if let Some(query) = req.uri().query() {
         push_form(&mut values, query.as_bytes());
     }
     for (name, value) in req.headers() {
-        values.push(Value {
+        values.extend(pieces(value.as_bytes()).map(|piece| Value {
             variable: Variable::RequestHeaders,
             key: Some(Cow::Borrowed(name.as_str())),
-            bytes: Cow::Borrowed(capped(value.as_bytes())),
-        });
+            bytes: Cow::Borrowed(piece),
+        }));
     }
     values
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum BodyKind {
     Form,
     Json,
+    /// Each boundary a backend might use.
+    Multipart(Vec<String>),
 }
 
 fn body_kind<B>(req: &Request<B>) -> Option<BodyKind> {
-    let content_type = req
-        .headers()
-        .get(http::header::CONTENT_TYPE)?
-        .to_str()
-        .ok()?;
-    let essence = content_type.split(';').next()?.trim();
-    if essence.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
-        Some(BodyKind::Form)
-    } else if essence.eq_ignore_ascii_case("application/json") || essence.ends_with("+json") {
-        Some(BodyKind::Json)
-    } else {
-        None
-    }
+    let json = |essence: &[u8]| {
+        essence.eq_ignore_ascii_case(b"application/json")
+            || essence
+                .len()
+                .checked_sub(5)
+                .is_some_and(|at| essence[at..].eq_ignore_ascii_case(b"+json"))
+    };
+    super::body::media_types(req.headers()).find_map(|(essence, value)| {
+        if essence.eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
+            Some(BodyKind::Form)
+        } else if essence.eq_ignore_ascii_case(b"multipart/form-data") {
+            Some(BodyKind::Multipart(super::boundaries(value)))
+        } else {
+            json(essence).then_some(BodyKind::Json)
+        }
+    })
 }
 
-fn push_body<'a>(values: &mut Vec<Value<'a>>, kind: Option<BodyKind>, body: &'a [u8]) {
-    match kind {
-        Some(BodyKind::Form) => push_form(values, body),
-        Some(BodyKind::Json) => {
-            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
-                push_json(values, &json, "json", 0);
-            }
+/// Returns `false` for a body that is not what its type says. `whole` tells that `body` is not
+/// the start of a longer one.
+fn push_body<'a>(
+    values: &mut Vec<Value<'a>>,
+    kind: &BodyKind,
+    body: &'a [u8],
+    whole: bool,
+) -> bool {
+    let readable = match kind {
+        BodyKind::Form => {
+            push_form(values, body);
+            true
         }
-        None => {}
-    }
+        BodyKind::Json => push_json(values, body, whole),
+        BodyKind::Multipart(boundaries) => {
+            push_multipart(values, body, boundaries);
+            // As in ModSecurity, `REQUEST_BODY` is empty, since a file may hold anything.
+            return true;
+        }
+    };
     values.push(Value {
         variable: Variable::RequestBody,
         key: None,
         bytes: Cow::Borrowed(body),
     });
+    readable
 }
 
 static RULES: LazyLock<ArcSwap<Ruleset>> =
@@ -527,14 +730,12 @@ fn judge(domain: &str, config: &CrsConfig, outcome: &Outcome, path: &str) -> boo
         return false;
     }
     let enforced = config.mode == CrsMode::Enforce;
+    let path: String = path.chars().take(512).collect();
     let mut fields = serde_json::Map::new();
     fields.insert("rule".into(), "crs".into());
     fields.insert("score".into(), outcome.score.into());
     fields.insert("rules".into(), outcome.rules.clone().into());
-    fields.insert(
-        "path".into(),
-        path.chars().take(512).collect::<String>().into(),
-    );
+    fields.insert("path".into(), path.clone().into());
     fields.insert("enforced".into(), enforced.into());
     crate::export::emit(
         crate::config::ExportEventKind::Request,
@@ -560,7 +761,7 @@ fn has_body<B: http_body::Body>(req: &Request<B>, config: &CrsConfig) -> bool {
     config.body_bytes > 0 && body_kind(req).is_some() && !req.body().is_end_stream()
 }
 
-/// The request line and headers. A form or JSON body is scored with them in [`inspect_body`].
+/// The request line and headers. A form, multipart or JSON body is scored with them in [`inspect_body`].
 pub struct CrsFilter;
 
 impl WafRule for CrsFilter {
@@ -573,7 +774,11 @@ impl WafRule for CrsFilter {
         let rules = rules();
         let values = head_values(request.req);
         let path = request.req.uri().path();
-        let outcome = rules.evaluate(&values, config, path);
+        let compared = ExclusionPath {
+            raw: path,
+            normalized: &request.path.normalized,
+        };
+        let outcome = rules.evaluate(&values, config, compared);
         judge(&domain.domain, config, &outcome, path).then(|| decision(&outcome))
     }
 }
@@ -582,12 +787,27 @@ fn score_with_body<B>(
     rules: &Ruleset,
     config: &CrsConfig,
     head: &Request<B>,
-    kind: Option<BodyKind>,
+    kind: &BodyKind,
     body: &[u8],
+    whole: bool,
 ) -> Outcome {
+    let path = super::ResolvedPath::of(head.uri());
+    let path = ExclusionPath {
+        raw: head.uri().path(),
+        normalized: &path.normalized,
+    };
     let mut values = head_values(head);
-    push_body(&mut values, kind, body);
-    rules.evaluate(&values, config, head.uri().path())
+    let readable = push_body(&mut values, kind, body, whole);
+    let mut outcome = rules.evaluate(&values, config, path);
+    let excluded = |range: (u32, u32)| (range.0..=range.1).contains(&UNREADABLE_BODY_ID);
+    if !readable && !exclusions(config, path).any(excluded) {
+        outcome.score += UNREADABLE_BODY_SCORE;
+        outcome.rules.push(UNREADABLE_BODY_ID);
+        if outcome.message.is_empty() {
+            outcome.message = "The request body is not the JSON it claims to be".to_owned();
+        }
+    }
+    outcome
 }
 
 /// Scores a request with its form or JSON body, then hands it on with the body whole.
@@ -607,22 +827,59 @@ pub(crate) async fn inspect_body(
     {
         return Ok(req);
     }
+    let Some(kind) = body_kind(&req) else {
+        return Ok(req);
+    };
+    // What cannot be scored is refused as if it had scored enough, so log mode only reports it.
+    let refuse = |rule_id: &'static str, status: StatusCode, why: &str, path: &str| {
+        let outcome = Outcome {
+            score: config.inbound_threshold,
+            rules: Vec::new(),
+            message: why.to_owned(),
+        };
+        judge(&domain.domain, config, &outcome, path)
+            .then(|| WafDecision::new(rule_id, WafVerdict::Drop { status }))
+    };
+    if super::body::is_encoded(req.headers()) {
+        let refused = refuse(
+            super::body::ENCODED_RULE_ID,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "a compressed form or JSON body cannot be inspected",
+            req.uri().path(),
+        );
+        return match refused {
+            Some(decision) => Err(Box::new((req, decision))),
+            None => Ok(req),
+        };
+    }
     let timeout = Duration::from_millis(domain.limits.read_timeout_ms);
-    let kind = body_kind(&req);
     let (parts, body) = req.into_parts();
-    let (prefix, body) = super::body::buffer_prefix(body, config.body_bytes, timeout).await;
-    let req = Request::from_parts(parts, body);
+    let held = super::body::buffer_prefix(body, config.body_bytes, timeout).await;
+    let req = Request::from_parts(parts, held.body);
+    let (prefix, whole) = (held.prefix, held.whole);
+    if held.stalled
+        && let Some(decision) = refuse(
+            super::body::SLOW_RULE_ID,
+            StatusCode::REQUEST_TIMEOUT,
+            "the body stopped before it could be inspected",
+            req.uri().path(),
+        )
+    {
+        return Err(Box::new((req, decision)));
+    }
     // A large body is scored off the async workers, which every other request needs.
-    let outcome = if config.body_bytes > 64 * 1024 {
+    let outcome = if prefix.len() > INLINE_SCORE_BYTES {
         let mut head = Request::new(());
         *head.uri_mut() = req.uri().clone();
         *head.headers_mut() = req.headers().clone();
         let (rules, owned) = (rules(), config.clone());
-        tokio::task::spawn_blocking(move || score_with_body(&rules, &owned, &head, kind, &prefix))
-            .await
-            .unwrap_or_default()
+        tokio::task::spawn_blocking(move || {
+            score_with_body(&rules, &owned, &head, &kind, &prefix, whole)
+        })
+        .await
+        .unwrap_or_default()
     } else {
-        score_with_body(&rules(), config, &req, kind, &prefix)
+        score_with_body(&rules(), config, &req, &kind, &prefix, whole)
     };
     if judge(&domain.domain, config, &outcome, req.uri().path()) {
         return Err(Box::new((req, decision(&outcome))));

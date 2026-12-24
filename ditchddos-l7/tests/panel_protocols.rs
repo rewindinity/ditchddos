@@ -16,6 +16,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -315,6 +316,51 @@ async fn the_panel_serves_http3_on_its_port_when_asked() {
     .await;
     assert_eq!(account.status, StatusCode::OK, "{}", account.body);
     assert_eq!(account.body["username"], "admin");
+
+    node.server.shutdown().await;
+}
+
+/// Sends up to 8 MiB after a frame that declares 1 GiB, and says whether the panel stopped it.
+async fn is_stopped(stream: &mut quinn::SendStream, frame: u8) -> bool {
+    let chunk = vec![0u8; 64 * 1024];
+    if stream
+        .write_all(&[frame, 0xc0, 0, 0, 0, 0x40, 0, 0, 0])
+        .await
+        .is_err()
+    {
+        return true;
+    }
+    for _ in 0..128 {
+        match tokio::time::timeout(Duration::from_secs(3), stream.write_all(&chunk)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return true,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn the_panel_stops_an_oversized_http3_frame_before_buffering_it() {
+    let node = Node::start(true).await;
+    let crypto = QuicClientConfig::try_from(client_tls(b"h3")).expect("quic config");
+    let mut endpoint =
+        quinn::Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("endpoint");
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let quic = endpoint
+        .connect(node.server.local_addr(), "localhost")
+        .expect("connect")
+        .await
+        .expect("quic handshake");
+    let mut control = quic.open_uni().await.expect("control");
+    control
+        .write_all(&[0x00, 0x04, 0x00])
+        .await
+        .expect("settings");
+
+    let (mut request, _recv) = quic.open_bi().await.expect("request stream");
+    assert!(is_stopped(&mut request, 0x01).await, "HEADERS");
+    assert!(is_stopped(&mut control, 0x21).await, "a control frame");
 
     node.server.shutdown().await;
 }

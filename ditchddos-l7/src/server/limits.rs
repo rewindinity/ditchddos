@@ -161,14 +161,61 @@ struct PerIp {
     window_start: Instant,
 }
 
+/// Open connections of one transport, held to `listeners.max_connections`.
+struct Budget {
+    open: AtomicUsize,
+    /// What the last admission was held to, for leaving pressure as connections close.
+    max: AtomicUsize,
+    pressure: Arc<Pressure>,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self {
+            open: AtomicUsize::new(0),
+            max: AtomicUsize::new(usize::MAX),
+            pressure: Arc::default(),
+        }
+    }
+
+    fn take(&self, max: usize) -> Result<(), Refusal> {
+        self.max.store(max, Ordering::Relaxed);
+        let open = self.open.fetch_add(1, Ordering::AcqRel);
+        if open >= max {
+            self.open.fetch_sub(1, Ordering::AcqRel);
+            return Err(Refusal::Total);
+        }
+        if !self.pressure.is_on()
+            && (open + 1).saturating_mul(PRESSURE_ON.1) >= max.saturating_mul(PRESSURE_ON.0)
+        {
+            self.pressure.set(true, open + 1, max);
+        }
+        Ok(())
+    }
+
+    fn release(&self) {
+        let open = self.open.fetch_sub(1, Ordering::AcqRel) - 1;
+        let max = self.max.load(Ordering::Relaxed);
+        if self.pressure.is_on() && open * PRESSURE_OFF.1 < max.saturating_mul(PRESSURE_OFF.0) {
+            self.pressure.set(false, open, max);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Tcp,
+    Quic,
+}
+
+/// TCP and QUIC have equal budgets of their own, so that a flood over one cannot keep visitors
+/// from reaching the node over the other.
 pub(crate) struct ConnectionLimiter {
-    tcp_open: AtomicUsize,
+    tcp: Budget,
+    quic: Budget,
     per_ip: DashMap<IpAddr, PerIp>,
     handshakes: AtomicUsize,
     derived_max: usize,
-    /// The budget the last admission was held to, for leaving pressure as connections close.
-    max: AtomicUsize,
-    pressure: Arc<Pressure>,
     bans: Arc<dyn BanSink>,
 }
 
@@ -181,53 +228,57 @@ impl Default for ConnectionLimiter {
 impl ConnectionLimiter {
     pub(crate) fn new(bans: Arc<dyn BanSink>) -> Self {
         Self {
-            tcp_open: AtomicUsize::new(0),
+            tcp: Budget::new(),
+            quic: Budget::new(),
             per_ip: DashMap::new(),
             handshakes: AtomicUsize::new(0),
             derived_max: derived_max_connections(),
-            max: AtomicUsize::new(usize::MAX),
-            pressure: Arc::default(),
             bans,
         }
     }
 
-    /// A trusted proxy carries many clients, so it is counted only toward the total.
+    const fn budget(&self, transport: Transport) -> &Budget {
+        match transport {
+            Transport::Tcp => &self.tcp,
+            Transport::Quic => &self.quic,
+        }
+    }
+
     pub(crate) fn admit_tcp(
         self: &Arc<Self>,
         ip: IpAddr,
         limits: &ListenerConfig,
         trusted_proxy: bool,
     ) -> Result<ConnectionSlot, Refusal> {
-        let max = limits.max_connections.unwrap_or(self.derived_max);
-        self.max.store(max, Ordering::Relaxed);
-        let open = self.tcp_open.fetch_add(1, Ordering::AcqRel);
-        if open >= max {
-            self.tcp_open.fetch_sub(1, Ordering::AcqRel);
-            return Err(Refusal::Total);
-        }
-        if !self.pressure.is_on()
-            && (open + 1).saturating_mul(PRESSURE_ON.1) >= max.saturating_mul(PRESSURE_ON.0)
-        {
-            self.pressure.set(true, open + 1, max);
-        }
+        self.admit(Transport::Tcp, ip, limits, trusted_proxy)
+    }
 
-        let taken = if trusted_proxy {
-            Ok(None)
-        } else {
-            self.take_ip(ip, limits)
+    /// A trusted proxy carries many clients, so it is counted only toward the total.
+    fn admit(
+        self: &Arc<Self>,
+        transport: Transport,
+        ip: IpAddr,
+        limits: &ListenerConfig,
+        trusted_proxy: bool,
+    ) -> Result<ConnectionSlot, Refusal> {
+        self.budget(transport)
+            .take(limits.max_connections.unwrap_or(self.derived_max))?;
+        // From here on the slot gives the budget back when it is dropped.
+        let mut slot = ConnectionSlot {
+            limiter: Arc::clone(self),
+            bucket: None,
+            transport,
+            live: None,
         };
-        match taken {
-            Ok(bucket) => Ok(ConnectionSlot {
-                limiter: Arc::clone(self),
-                bucket,
-                tcp: true,
-                live: None,
-            }),
-            Err(refusal) => {
-                self.tcp_open.fetch_sub(1, Ordering::AcqRel);
-                Err(refusal)
-            }
+        if !trusted_proxy {
+            slot.bucket = self.take_ip(ip, limits)?;
         }
+        Ok(slot)
+    }
+
+    /// Whether the QUIC budget is spent, for refusing a connection before its handshake.
+    pub(crate) fn quic_is_full(&self, limits: &ListenerConfig) -> bool {
+        self.quic.open.load(Ordering::Acquire) >= limits.max_connections.unwrap_or(self.derived_max)
     }
 
     /// A QUIC Initial can carry a spoofed source, so this neither takes a slot nor counts toward a
@@ -249,17 +300,7 @@ impl ConnectionLimiter {
         limits: &ListenerConfig,
         trusted_proxy: bool,
     ) -> Result<ConnectionSlot, Refusal> {
-        let taken = if trusted_proxy {
-            Ok(None)
-        } else {
-            self.take_ip(ip, limits)
-        };
-        taken.map(|bucket| ConnectionSlot {
-            limiter: Arc::clone(self),
-            bucket,
-            tcp: false,
-            live: None,
-        })
+        self.admit(Transport::Quic, ip, limits, trusted_proxy)
     }
 
     fn take_ip(&self, ip: IpAddr, limits: &ListenerConfig) -> Result<Option<IpAddr>, Refusal> {
@@ -327,13 +368,13 @@ impl ConnectionLimiter {
 pub(crate) struct ConnectionSlot {
     limiter: Arc<ConnectionLimiter>,
     bucket: Option<IpAddr>,
-    tcp: bool,
+    transport: Transport,
     live: Option<super::live::LiveGuard>,
 }
 
 impl ConnectionSlot {
     pub(crate) fn pressure(&self) -> Arc<Pressure> {
-        Arc::clone(&self.limiter.pressure)
+        Arc::clone(&self.limiter.budget(self.transport).pressure)
     }
 
     /// Keeps the connection in the live list for as long as the socket lives.
@@ -356,14 +397,7 @@ impl ConnectionSlot {
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
-        if self.tcp {
-            let open = self.limiter.tcp_open.fetch_sub(1, Ordering::AcqRel) - 1;
-            let max = self.limiter.max.load(Ordering::Relaxed);
-            let pressure = &self.limiter.pressure;
-            if pressure.is_on() && open * PRESSURE_OFF.1 < max.saturating_mul(PRESSURE_OFF.0) {
-                pressure.set(false, open, max);
-            }
-        }
+        self.limiter.budget(self.transport).release();
         if let Some(bucket) = self.bucket {
             self.limiter.per_ip.remove_if_mut(&bucket, |_, entry| {
                 entry.active -= 1;
@@ -501,6 +535,50 @@ mod tests {
     }
 
     #[test]
+    fn quic_has_a_total_of_its_own_that_leaves_tcp_alone() {
+        let limiter = Arc::new(ConnectionLimiter::default());
+        let limits = limits(2, 0);
+
+        let first = limiter
+            .admit_quic(ip("192.0.2.1"), &limits, false)
+            .expect("first");
+        assert!(!limiter.quic_is_full(&limits));
+        let _second = limiter
+            .admit_quic(ip("192.0.2.2"), &limits, true)
+            .expect("second");
+        assert!(limiter.quic_is_full(&limits));
+        assert_eq!(
+            limiter.admit_quic(ip("192.0.2.3"), &limits, false).err(),
+            Some(Refusal::Total)
+        );
+        assert!(first.pressure().is_on());
+
+        let tcp = limiter
+            .admit_tcp(ip("192.0.2.4"), &limits, false)
+            .expect("TCP keeps its own budget");
+        assert!(!tcp.pressure().is_on());
+
+        drop(first);
+        assert!(limiter.admit_quic(ip("192.0.2.3"), &limits, false).is_ok());
+    }
+
+    #[test]
+    fn a_refusal_per_address_gives_the_total_back() {
+        let limiter = Arc::new(ConnectionLimiter::default());
+        let limits = limits(10, 1);
+        let _held = limiter
+            .admit_quic(ip("192.0.2.1"), &limits, false)
+            .expect("held");
+        for _ in 0..20 {
+            assert_eq!(
+                limiter.admit_quic(ip("192.0.2.1"), &limits, false).err(),
+                Some(Refusal::PerIp)
+            );
+        }
+        assert_eq!(limiter.quic.open.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
     fn three_quarters_of_the_budget_turns_pressure_on_and_seven_tenths_off() {
         let limiter = Arc::new(ConnectionLimiter::default());
         let limits = limits(20, 0);
@@ -511,18 +589,18 @@ mod tests {
                     .expect("admitted")
             })
             .collect();
-        assert!(!limiter.pressure.is_on());
+        assert!(!limiter.tcp.pressure.is_on());
         held.push(
             limiter
                 .admit_tcp(ip("192.0.2.200"), &limits, false)
                 .expect("fifteenth"),
         );
-        assert!(limiter.pressure.is_on());
+        assert!(limiter.tcp.pressure.is_on());
 
         held.truncate(14);
-        assert!(limiter.pressure.is_on(), "held until well under");
+        assert!(limiter.tcp.pressure.is_on(), "held until well under");
         held.truncate(13);
-        assert!(!limiter.pressure.is_on());
+        assert!(!limiter.tcp.pressure.is_on());
     }
 
     #[test]
@@ -565,7 +643,7 @@ mod tests {
 
         drop(tcp);
         assert!(limiter.has_room(ip("2001:db8::3"), &limits));
-        assert_eq!(limiter.tcp_open.load(Ordering::Acquire), 0);
+        assert_eq!(limiter.tcp.open.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -660,7 +738,7 @@ mod tests {
         let mut second = limiter
             .admit_tcp(ip("10.0.0.2"), &limits, true)
             .expect("second");
-        assert_eq!(limiter.tcp_open.load(Ordering::Acquire), 2);
+        assert_eq!(limiter.tcp.open.load(Ordering::Acquire), 2);
 
         first
             .claim_client(ip("203.0.113.9"), &limits)

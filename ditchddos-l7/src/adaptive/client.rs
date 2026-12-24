@@ -19,7 +19,8 @@ const SUSPECT_SECS: u64 = 120;
 const MAX_CHARGE: Duration = Duration::from_secs(2);
 pub(super) const REFUSE_FACTOR: u64 = 4;
 
-const VARIANTS: f64 = 120.0;
+/// Of [`Distinct`]'s 256 bits, how many stay clear once about 120 values were seen.
+const VARIANTS_CLEAR: u32 = 160;
 const VARIANT_POINTS: u64 = 60;
 const ONE_PATH_REQUESTS: u32 = 60;
 const ONE_PATH_POINTS: u64 = 40;
@@ -33,7 +34,7 @@ const REFUSED_POINTS: u64 = 40;
 
 /// Seeded at random, so nobody can pick values that share a bit.
 fn hash(value: &[u8]) -> u64 {
-    static SEED: LazyLock<std::hash::RandomState> = LazyLock::new(Default::default);
+    static SEED: LazyLock<foldhash::quality::RandomState> = LazyLock::new(Default::default);
     SEED.hash_one(value)
 }
 
@@ -46,10 +47,8 @@ impl Distinct {
         self.0[(hash >> 6) as usize % 4] |= 1 << (hash % 64);
     }
 
-    fn estimate(&self) -> f64 {
-        let set: u32 = self.0.iter().map(|word| word.count_ones()).sum();
-        let clear = 256_u32.saturating_sub(set).max(1);
-        256.0 * (256.0 / f64::from(clear)).ln()
+    fn clear_bits(&self) -> u32 {
+        self.0.iter().map(|word| word.count_zeros()).sum()
     }
 }
 
@@ -153,7 +152,7 @@ impl Minute {
         let resources = self.requests.saturating_sub(self.pages);
         let agents = self.agents.count_ones();
         [
-            (self.queries.estimate() >= VARIANTS, VARIANT_POINTS),
+            (self.queries.clear_bits() <= VARIANTS_CLEAR, VARIANT_POINTS),
             (
                 self.on_path >= ONE_PATH_REQUESTS && share(self.on_path, 95),
                 ONE_PATH_POINTS,

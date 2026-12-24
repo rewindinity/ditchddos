@@ -14,6 +14,7 @@ use dashmap::DashMap;
 use http::header::{
     ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue, LOCATION, SET_COOKIE,
 };
+use http::uri::{Authority, PathAndQuery};
 use http::{Method, Request, Response, StatusCode};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use ring::hmac;
@@ -21,9 +22,9 @@ use ring::rand::SecureRandom as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, LazyLock};
+use std::net::IpAddr;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
 
 const SESSION_COOKIE: &str = "__Host-ditch-access";
 /// Followed by the start of the sign-in's `state`, so that two tabs can sign in at once.
@@ -34,8 +35,58 @@ const MAX_REPLY_BYTES: usize = 256 * 1024;
 const PROVIDER_FRESH: Duration = Duration::from_secs(3600);
 const PROVIDER_RETRY: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
-/// Each finished sign-in calls the provider, so junk callbacks must not pile up.
-static CALLS: Semaphore = Semaphore::const_new(64);
+/// For everything a finished sign-in asks the provider, its keys included.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
+/// The system's root certificates are read again this often.
+const FETCHER_FRESH: Duration = Duration::from_secs(600);
+/// Sign-ins under way at once in one browser; more are given up from the oldest on, as their
+/// cookies would add up to more than a request may carry.
+const MAX_ATTEMPT_COOKIES: usize = 4;
+
+/// Each finished sign-in calls the provider, so junk callbacks must not pile up. The shares keep
+/// one client from using up a domain, and one domain with a slow provider from using up the node.
+const MAX_CALLS: usize = 128;
+const MAX_CALLS_PER_DOMAIN: usize = 32;
+const MAX_CALLS_PER_CLIENT: usize = 8;
+
+/// The domain and client of every call to a provider under way, at most [`MAX_CALLS`].
+static CALLS: Mutex<Vec<(String, IpAddr)>> = Mutex::new(Vec::new());
+
+struct CallSlot {
+    domain: String,
+    client: IpAddr,
+}
+
+impl CallSlot {
+    fn take(domain: &str, client: IpAddr) -> Option<Self> {
+        let mut calls = CALLS.lock().unwrap_or_else(PoisonError::into_inner);
+        let of_domain = calls.iter().filter(|(name, _)| name == domain);
+        let of_client = of_domain.clone().filter(|(_, ip)| *ip == client);
+        if calls.len() >= MAX_CALLS
+            || of_domain.count() >= MAX_CALLS_PER_DOMAIN
+            || of_client.count() >= MAX_CALLS_PER_CLIENT
+        {
+            return None;
+        }
+        calls.push((domain.to_owned(), client));
+        Some(Self {
+            domain: domain.to_owned(),
+            client,
+        })
+    }
+}
+
+impl Drop for CallSlot {
+    fn drop(&mut self) {
+        let mut calls = CALLS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = calls
+            .iter()
+            .position(|(domain, client)| *domain == self.domain && *client == self.client)
+        {
+            calls.swap_remove(at);
+        }
+    }
+}
 
 /// Attempts already used, so that a replayed callback cannot make another call.
 static SPENT: LazyLock<moka::sync::Cache<String, ()>> = LazyLock::new(|| {
@@ -120,13 +171,27 @@ async fn fetch_provider(issuer: &str) -> Result<Provider, String> {
     Ok(provider)
 }
 
+/// Building one reads every root certificate of the system from disk.
+fn fetcher() -> Result<Fetcher, String> {
+    static SHARED: Mutex<Option<(Instant, Fetcher)>> = Mutex::new(None);
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((built, fetcher)) = &*shared
+        && built.elapsed() < FETCHER_FRESH
+    {
+        return Ok(fetcher.clone());
+    }
+    let fetcher = Fetcher::new()?;
+    *shared = Some((Instant::now(), fetcher.clone()));
+    Ok(fetcher)
+}
+
 async fn call(
     method: Method,
     url: &FeedUrl,
     headers: &[(http::HeaderName, String)],
     body: Vec<u8>,
 ) -> Result<(StatusCode, Vec<u8>), String> {
-    let fetcher = Fetcher::new()?;
+    let fetcher = fetcher()?;
     tokio::time::timeout(
         CALL_TIMEOUT,
         fetcher.call(method, url, headers, body.into(), MAX_REPLY_BYTES),
@@ -280,6 +345,33 @@ fn authority(req: &Request<ReqBody>, ctx: &RequestContext) -> String {
         .unwrap_or_else(|| ctx.host().to_owned())
 }
 
+/// The address of this request over HTTPS, or `None` when its `Host` cannot be part of one: a
+/// wildcard domain also matches `evil/.example.com`. The port is added only for a client that named
+/// one itself, since the ports of a node behind a port mapping are not the ones clients use.
+fn https_address(req: &Request<ReqBody>, ctx: &RequestContext) -> Option<String> {
+    let port = ctx
+        .config()
+        .listeners
+        .https_bind
+        .parse::<std::net::SocketAddr>()
+        .map_or(0, |bind| bind.port());
+    let named_port = authority(req, ctx)
+        .parse::<Authority>()
+        .is_ok_and(|authority| authority.port().is_some());
+    let authority = match port {
+        port if named_port && port != 0 && port != 443 => format!("{}:{port}", ctx.host()),
+        _ => ctx.host().to_owned(),
+    };
+    let path = req.uri().path_and_query().cloned();
+    http::Uri::builder()
+        .scheme("https")
+        .authority(authority)
+        .path_and_query(path.unwrap_or_else(|| PathAndQuery::from_static("/")))
+        .build()
+        .ok()
+        .map(|uri| uri.to_string())
+}
+
 fn is_navigation(req: &Request<ReqBody>) -> bool {
     matches!(*req.method(), Method::GET | Method::HEAD)
         && req
@@ -351,10 +443,7 @@ pub(super) async fn user(
             ),
         )
     };
-    let (Some(sessions), Some(attempts)) = (
-        Seal::new(ctx, domain, "session"),
-        Seal::new(ctx, domain, "attempt"),
-    ) else {
+    let Some(sessions) = Seal::new(ctx, domain, "session") else {
         tracing::error!(domain = %domain.domain, "The access gate stays closed: `server_secret_key` is weak");
         return Err(closed(l.tr("The site's sign-in is not set up correctly.")));
     };
@@ -364,11 +453,9 @@ pub(super) async fn user(
             tracing::error!(domain = %domain.domain, "The proxy in front does not say that visitors used HTTPS");
             return Err(closed(l.tr("The site's sign-in is not set up correctly.")));
         }
-        let to = format!(
-            "https://{}{}",
-            ctx.host(),
-            req.uri().path_and_query().map_or("/", |path| path.as_str())
-        );
+        let Some(to) = https_address(req, ctx) else {
+            return Err(closed(l.tr("The site's sign-in is not set up correctly.")));
+        };
         return Err(refusal(OIDC_RULE, redirect(&to, Vec::new())));
     }
 
@@ -391,6 +478,17 @@ pub(super) async fn user(
         )));
     }
 
+    if path != CALLBACK_PATH
+        && path != LOGIN_PATH
+        && let Some(user) = session_user(req, config, &sessions)
+    {
+        return Ok(user);
+    }
+
+    // The secret is strong, or there would be no `sessions`.
+    let Some(attempts) = Seal::new(ctx, domain, "attempt") else {
+        return Err(closed(l.tr("The site's sign-in is not set up correctly.")));
+    };
     if path == CALLBACK_PATH {
         return Err(match finish(req, ctx, domain, &sessions, &attempts).await {
             Ok(response) => refusal(OIDC_RULE, response),
@@ -437,12 +535,6 @@ pub(super) async fn user(
                 )
             }
         });
-    }
-
-    if path != LOGIN_PATH
-        && let Some(user) = session_user(req, config, &sessions)
-    {
-        return Ok(user);
     }
 
     if !is_navigation(req) {
@@ -510,7 +602,29 @@ async fn start(
         .write(&attempt)
         .and_then(|value| set_cookie(&name, &value, ATTEMPT_SECS))
         .ok_or("the sign-in cookie is too large")?;
-    Ok(redirect(&location, vec![cookie]))
+    let cookies = std::iter::once(cookie)
+        .chain(surplus_attempts(req, seal))
+        .collect();
+    Ok(redirect(&location, cookies))
+}
+
+/// Takes back the cookies of unfinished sign-ins that leave no room for a new one.
+fn surplus_attempts(req: &Request<ReqBody>, seal: &Seal) -> Vec<HeaderValue> {
+    let mut held: Vec<(u64, String)> = crate::waf::cookies(req.headers())
+        .filter(|(name, _)| name.starts_with(ATTEMPT_COOKIE))
+        .map(|(name, value)| {
+            let expires = seal
+                .read::<Attempt>(&value)
+                .map_or(0, |attempt| attempt.expires);
+            (expires, name.to_string())
+        })
+        .collect();
+    held.sort_unstable_by(|a, b| b.cmp(a));
+    held.iter()
+        .skip(MAX_ATTEMPT_COOKIES - 1)
+        .take(32)
+        .filter_map(|(_, name)| set_cookie(name, "", 0))
+        .collect()
 }
 
 enum Failure {
@@ -561,12 +675,17 @@ async fn finish(
     }
     let code = field("code").ok_or(Failure::Expired)?;
 
-    let Ok(_permit) = CALLS.try_acquire() else {
+    let client = crate::net::client_bucket(ctx.client_ip());
+    let Some(_slot) = CallSlot::take(&domain.domain, client) else {
         return Err(Failure::Provider("too many sign-ins at once".to_string()));
     };
-    let provider = discover(config).await?;
     let redirect_uri = format!("https://{}{CALLBACK_PATH}", authority(req, ctx));
-    let session = exchange(config, &provider, &attempt, &code, &redirect_uri).await?;
+    let session = tokio::time::timeout(EXCHANGE_TIMEOUT, async {
+        let provider = discover(config).await?;
+        exchange(config, &provider, &attempt, &code, &redirect_uri).await
+    })
+    .await
+    .map_err(|_| "the provider did not answer in time".to_string())??;
     if !session.is_allowed(config) {
         return Err(Failure::Denied(session.name().to_owned()));
     }
@@ -717,4 +836,61 @@ fn groups(claims: &Value, config: &OidcConfig) -> Vec<String> {
         .take(16)
         .map(str::to_owned)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calls_to_providers_are_shared_out_between_clients_and_domains() {
+        let ip = |last: u8| IpAddr::from([192, 0, 2, last]);
+        let mut held: Vec<CallSlot> = (0..MAX_CALLS_PER_CLIENT)
+            .map(|_| CallSlot::take("slow.example", ip(1)).expect("slot"))
+            .collect();
+        assert!(CallSlot::take("slow.example", ip(1)).is_none());
+        for client in 2..=4 {
+            held.extend(
+                (0..MAX_CALLS_PER_CLIENT)
+                    .map(|_| CallSlot::take("slow.example", ip(client)).expect("slot")),
+            );
+        }
+        assert!(CallSlot::take("slow.example", ip(5)).is_none());
+        assert!(CallSlot::take("other.example", ip(1)).is_some());
+        held.pop();
+        assert!(CallSlot::take("slow.example", ip(5)).is_some());
+    }
+
+    #[test]
+    fn only_a_few_unfinished_sign_ins_are_kept() {
+        let seal = Seal(hmac::Key::new(hmac::HMAC_SHA256, b"test"));
+        let cookies: Vec<String> = (1..=5)
+            .map(|expires| {
+                let attempt = Attempt {
+                    state: String::new(),
+                    nonce: String::new(),
+                    verifier: String::new(),
+                    return_to: String::new(),
+                    expires,
+                };
+                format!(
+                    "{ATTEMPT_COOKIE}{expires}={}",
+                    seal.write(&attempt).expect("cookie")
+                )
+            })
+            .collect();
+        let req = Request::builder()
+            .header(http::header::COOKIE, cookies.join("; "))
+            .body(empty_response_body())
+            .expect("request");
+        let gone = surplus_attempts(&req, &seal);
+        assert_eq!(gone.len(), 2);
+        for (cookie, oldest) in gone.iter().zip(["2", "1"]) {
+            let cookie = cookie.to_str().expect("text");
+            assert!(
+                cookie.starts_with(&format!("{ATTEMPT_COOKIE}{oldest}=;")),
+                "{cookie}"
+            );
+        }
+    }
 }

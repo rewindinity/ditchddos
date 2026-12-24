@@ -45,7 +45,7 @@ fn trait_of(request: &WafRequest<'_>) -> Trait {
 
 /// Addresses whose requests stand for many clients, or that an operator or a published list
 /// vouches for.
-fn is_exempt(request: &WafRequest<'_>) -> bool {
+pub(super) fn is_exempt(request: &WafRequest<'_>) -> bool {
     request.ctx.client().is_trusted_proxy
         || request.ctx.runtime().is_admin(request.client_ip)
         || request.ip_sets.is_some_and(|sets| sets.is_verified_bot())

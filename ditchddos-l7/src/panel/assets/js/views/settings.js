@@ -343,8 +343,14 @@ function threatsSection(settings, reload) {
     class: "input mono",
     placeholder: isSet ? t("Saved. Leave empty to keep it.") : t("API key"),
   }));
-  const removeKey = (label, name, isSet) => isSet && button(t("Remove the {label} key", { label }), async () => {
-    await api.saveThreatSettings({ ...draft, report_enabled: false, [name]: "" });
+  // The other fields may hold edits nobody saved, and reporting goes on with the key that is left.
+  const removeKey = (label, name, isSet, otherSet) => isSet && button(t("Remove the {label} key", { label }), async () => {
+    await api.saveThreatSettings({
+      report_enabled: settings.report_enabled && otherSet,
+      report_threshold: settings.report_threshold,
+      report_cooldown_secs: settings.report_cooldown_secs,
+      [name]: "",
+    });
     toast(t("{label} key removed", { label }));
     await reload();
   }, { kind: "quiet" });
@@ -359,8 +365,8 @@ function threatsSection(settings, reload) {
       keyField(t("AbuseIPDB API key"), "abuseipdb_api_key", settings.abuseipdb_key_set),
       keyField(t("SniffCat API key"), "sniffcat_api_key", settings.sniffcat_key_set),
     ),
-    removeKey("AbuseIPDB", "abuseipdb_api_key", settings.abuseipdb_key_set),
-    removeKey("SniffCat", "sniffcat_api_key", settings.sniffcat_key_set),
+    removeKey("AbuseIPDB", "abuseipdb_api_key", settings.abuseipdb_key_set, settings.sniffcat_key_set),
+    removeKey("SniffCat", "sniffcat_api_key", settings.sniffcat_key_set, settings.abuseipdb_key_set),
     saveButton(t("Save threat reporting"), async () => {
       const body = { ...draft };
       for (const [name, value] of Object.entries(keys)) if (value) body[name] = value;

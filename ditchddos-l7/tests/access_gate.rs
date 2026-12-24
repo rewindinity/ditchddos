@@ -442,6 +442,25 @@ async fn a_sign_in_opens_the_site_and_names_the_visitor() {
     );
     assert!(!inside.body.contains("root"), "{}", inside.body);
 
+    // `Connection` drops headers the client sent, never the one the gate wrote.
+    for (connection, upgrade) in [
+        ("close, X-Access-User", None),
+        ("Upgrade, X-Access-User", Some("websocket")),
+    ] {
+        let mut headers = vec![
+            (COOKIE, session.clone()),
+            (http::header::CONNECTION, connection.to_string()),
+        ];
+        headers.extend(upgrade.map(|to| (http::header::UPGRADE, to.to_string())));
+        let named = edge.get("/data", &headers).await;
+        assert_eq!(named.status, StatusCode::OK, "{connection}");
+        assert!(
+            named.body.contains("x-access-user: ada@example.com"),
+            "{connection}: {}",
+            named.body
+        );
+    }
+
     // The backend allowed caching, yet nobody else may get the answer.
     let outside = edge.get("/data", &[]).await;
     assert_eq!(outside.status, StatusCode::UNAUTHORIZED);
@@ -646,4 +665,84 @@ async fn a_client_certificate_opens_the_site() {
         .await
         .expect("answer");
     assert_eq!(replaced.0, StatusCode::OK);
+}
+
+/// Answers discovery, and never the exchange of a code.
+async fn stalled_provider() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let issuer = format!("http://{}", listener.local_addr().expect("addr"));
+    let named = issuer.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let issuer = named.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let issuer = issuer.clone();
+                    async move {
+                        if req.uri().path() == "/token" {
+                            std::future::pending::<()>().await;
+                        }
+                        let reply = json!({
+                            "issuer": issuer,
+                            "authorization_endpoint": format!("{issuer}/authorize"),
+                            "token_endpoint": format!("{issuer}/token"),
+                            "jwks_uri": format!("{issuer}/keys"),
+                        });
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(
+                            reply.to_string(),
+                        ))))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    issuer
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sign_ins_waiting_for_one_provider_do_not_block_those_of_another_domain() {
+    let provider = provider().await;
+    let backend = backend().await;
+    let mut healthy = site(backend, oidc(&provider, json!({})));
+    healthy["waf"] = json!({ "ip_whitelist": ["127.0.0.0/8"] });
+    let mut stalled = healthy.clone();
+    stalled["domain"] = OTHER_SITE.into();
+    stalled["access"]["oidc"]["issuer"] = stalled_provider().await.into();
+    let edge = Arc::new(Edge::start(vec![healthy, stalled]).await);
+
+    let mut waiting = Vec::new();
+    for _ in 0..70 {
+        let start = edge
+            .try_get(edge.client(None), OTHER_SITE, OTHER_SITE, "/", &[page()])
+            .await
+            .expect("answer");
+        assert_eq!(start.status, StatusCode::FOUND, "{}", start.body);
+        let callback = format!(
+            "/_ditch/access/callback?code=the-code&state={}",
+            param(start.location(), "state")
+        );
+        let edge = Arc::clone(&edge);
+        waiting.push(tokio::spawn(async move {
+            edge.try_get(
+                edge.client(None),
+                OTHER_SITE,
+                OTHER_SITE,
+                &callback,
+                &[page(), (COOKIE, start.cookies())],
+            )
+            .await
+        }));
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    let (done, _, _) = provider
+        .sign_in(&edge, "ada@example.com", Value::Null)
+        .await;
+    assert_eq!(done.status, StatusCode::FOUND, "{}", done.body);
+    for task in waiting {
+        task.abort();
+    }
 }

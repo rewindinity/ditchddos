@@ -1,6 +1,6 @@
 import { api } from "../../api.js";
 import { clear, el } from "../../dom.js";
-import { facts, field, section, segmented, textarea, toggle } from "../../ui.js";
+import { facts, field, notice, section, segmented, textarea, toggle } from "../../ui.js";
 import { domainEditor } from "./common.js";
 import { HEALTH_REFRESH_MS, limitsSection, modeSection, redirectsSection, waitingRoomSection, websocketSection } from "./sections.js";
 import { later } from "../../poll.js";
@@ -86,8 +86,12 @@ function errorPagesSection(view, touch, context) {
       let html = "";
       try {
         html = (await api.template(name ?? `${status}.html`)).html;
-      } catch {
-        html = "";
+      } catch (err) {
+        // An empty editor would replace the page that could not be read.
+        if (name) {
+          holder.append(notice("bad", t("{status} page", { status }), err.message));
+          continue;
+        }
       }
       holder.append(
         field(t("{status} page", { status }), textarea(html, (value) => {

@@ -39,8 +39,27 @@ export function planRelease(tag, platforms, inputs = {}) {
 }
 
 /** Fails early, instead of after an hour of building, when files to reuse are not there. */
-async function checkReusedArtifacts(reuse, { github, context }) {
+async function checkReusedArtifacts(reuse, sha, { github, context, core }) {
+  if (!reuse.length) return;
+  const runOf = async (run_id) =>
+    (await github.rest.actions.getWorkflowRun({ ...context.repo, run_id })).data;
+  const current = await runOf(context.runId);
   for (const { name, run_id } of reuse) {
+    // A run of a pull request can upload an artifact of any name.
+    const run = await runOf(Number(run_id));
+    if (
+      run.workflow_id !== current.workflow_id ||
+      !["push", "workflow_dispatch"].includes(run.event)
+    ) {
+      throw new Error(`Run ${run_id} is not a run of this release workflow`);
+    }
+    // Not an error: a run started by hand for an existing tag names its branch's commit here.
+    if (run.head_sha !== sha) {
+      core.warning(
+        `Run ${run_id} was started at ${run.head_sha}, and this release is ${sha}: ` +
+          `check that its files are of this version`,
+      );
+    }
     const { data } = await github.rest.actions.listWorkflowRunArtifacts({
       ...context.repo,
       run_id: Number(run_id),
@@ -72,13 +91,14 @@ export default async function run({ github, context, core }) {
     const inputs = manual ? (context.payload.inputs ?? {}) : {};
     const tag = manual ? (inputs.release_tag ?? "").trim() : context.ref.replace("refs/tags/", "");
     const plan = planRelease(tag, JSON.parse(process.env.PLATFORMS), inputs);
-    await checkReusedArtifacts(plan.reuse, { github, context });
     // A tag that exists is built as it is; a new one is created on the chosen branch when published.
     const existing = manual ? await tagCommit(tag, { github, context }) : context.sha;
+    const sha = existing ?? context.sha;
+    await checkReusedArtifacts(plan.reuse, sha, { github, context, core });
     for (const note of plan.notes) core.notice(note);
     core.info(JSON.stringify(plan, null, 2));
     core.setOutput("tag", tag);
-    core.setOutput("sha", existing ?? context.sha);
+    core.setOutput("sha", sha);
     core.setOutput("new_tag", String(existing === null));
     for (const key of ["build", "docker", "reuse"]) core.setOutput(key, JSON.stringify(plan[key]));
   } catch (err) {

@@ -452,12 +452,19 @@ async fn hourly_totals_sum_whole_hours_once_and_take_rows_saved_later() {
             .collect::<Vec<_>>()
     };
 
-    assert!(!edge_1.maintain().await.expect("roll up"));
     let expected = vec![
         ("edge-1".to_string(), first, 30, 10),
         ("edge-1".to_string(), second, 40, 5),
         ("edge-2".to_string(), first, 7, 5),
     ];
+    // The advisory lock is one per database, so a test with a schema of its own may hold it.
+    for _ in 0..100 {
+        assert!(!edge_1.maintain().await.expect("roll up"));
+        if hourly().await == expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(hourly().await, expected);
 
     // Another node's run adds nothing more: the watermark is shared.
@@ -474,7 +481,13 @@ async fn hourly_totals_sum_whole_hours_once_and_take_rows_saved_later() {
         }])
         .await
         .expect("late row");
-    edge_1.maintain().await.expect("third run");
+    for _ in 0..100 {
+        edge_1.maintain().await.expect("third run");
+        if hourly().await.len() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let after = hourly().await;
     assert!(
         after.contains(&("edge-2".to_string(), second, 3, 5)),

@@ -75,6 +75,9 @@ domains and networks. `POST /api/password` with `{ "current": "…", "new": "…
 password and signs them out everywhere; `GET /api/session` returns `user` with their permissions and
 domains, which the panel uses to draw its menu.
 
+A user holds at most 8 sessions; the next sign-in ends their oldest. More than 10 sign-ins, or 5 wrong
+`current` passwords, within a minute answer `429`.
+
 ## Console recovery
 
 `ditchddos admin` password resets disable every panel user, as they revoke every API token. Turn the

@@ -109,7 +109,7 @@ pub(super) fn non_empty(value: Option<String>) -> Option<String> {
 
 pub(super) enum Signed {
     Admin,
-    User(crate::config::PanelUserConfig),
+    User(TokenGrant),
 }
 
 pub(super) fn session_token(req: &Request<Incoming>) -> Option<&str> {
@@ -445,7 +445,8 @@ impl Panel {
                     .users
                     .iter()
                     .find(|user| user.id == id && !user.disabled)?;
-                (held == super::auth::user_credential(user)).then(|| Signed::User(user.clone()))
+                (held == super::auth::user_credential(user))
+                    .then(|| Signed::User(TokenGrant::for_user(user)))
             }
         }
     }
@@ -468,7 +469,7 @@ impl Panel {
                 }
             }
             None => match self.signed(&req) {
-                Some(Signed::User(user)) => Some(TokenGrant::for_user(&user)),
+                Some(Signed::User(grant)) => Some(grant),
                 _ => None,
             },
         };
@@ -628,12 +629,20 @@ impl Panel {
         let edit = self.context.engine.edit().await;
 
         let before = edit.current();
-        let mut next = (*before).clone();
+        // Boxed, as a copy of it in every future up to the router would overflow the stack.
+        let mut next = Box::new((*before).clone());
         change(&mut next)?;
-        validate_config(&next).map_err(Refusal::unprocessable)?;
-        self.check_managed(&before, &next)?;
+        let held = Arc::clone(&before);
+        let next = tokio::task::spawn_blocking(move || {
+            crate::config_check::check_added_path_rules(&held, &next)?;
+            validate_config(&next).map(|()| next)
+        })
+        .await
+        .map_err(Refusal::internal)?
+        .map_err(Refusal::unprocessable)?;
+        self.check_managed(&before, &next).await?;
 
-        let applied = edit.save(next).await.map_err(Refusal::internal)?;
+        let applied = edit.save(*next).await.map_err(Refusal::internal)?;
         drop(edit);
         self.activity.record_config(&before, &applied, note);
         if let Some(local) = &self.context.local {

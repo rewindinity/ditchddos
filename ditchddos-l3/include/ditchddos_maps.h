@@ -66,8 +66,16 @@
 
 /* The L7 sync owns these set ids and leaves every other entry alone. */
 #define CIDR_SET_MANAGED 0x8000
+/*
+ * The one managed set of administrator networks and cluster peers, as every L7 has named it. Of the
+ * managed `trust` entries only these also pass the host firewall and the second program. The others
+ * are a country, an AS or a CDN, exempt from lists and bans alone.
+ */
+#define CIDR_SET_TRUSTED 0xf135
 /* Local address space trusted by attach, which records each entry in xdp_cidr_local. */
 #define CIDR_SET_LOCAL 0x7fff
+/* Local space that is not on a filtered interface, whose sources are exempt from lists and bans alone. */
+#define CIDR_SET_LOCAL_LISTS 0x7ffe
 #define CIDR_LOCAL_MAX_ENTRIES 256
 
 /*

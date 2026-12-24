@@ -2,7 +2,7 @@
 //! server certificate for the node, issued by the panel, so nobody copies certificate files.
 
 use super::tls::server_config;
-use crate::config::{ClusterTlsConfig, DitchConfig, SyncScope};
+use crate::config::{ClusterConfig, ClusterTlsConfig, DitchConfig, SyncScope};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
@@ -173,6 +173,7 @@ pub fn apply(config: &mut DitchConfig, base: &Path, token: &JoinToken) -> Result
     server_config(&tls, base).map_err(|err| err.to_string())?;
 
     let cluster = &mut config.cluster;
+    keep_worker_keys(cluster);
     cluster.api_key = Some(token.api_key.clone());
     cluster.api_bind.clone_from(&token.bind);
     cluster.tls = Some(tls);
@@ -220,6 +221,18 @@ fn node_name(url: &str) -> String {
     format!("node-{}", label.trim_matches('-'))
 }
 
+/// Gives each node this one pushes to without a key of its own the current `cluster.api_key`,
+/// which is about to change: it also opens this node's API, so it cannot stay for their sake.
+pub(super) fn keep_worker_keys(cluster: &mut ClusterConfig) {
+    let Some(shared) = cluster.api_key.clone() else {
+        return;
+    };
+    for url in &cluster.worker_nodes {
+        let peer = cluster.peers.entry(url.clone()).or_default();
+        peer.api_key.get_or_insert_with(|| shared.clone());
+    }
+}
+
 /// What [`leave`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Left {
@@ -227,22 +240,38 @@ pub struct Left {
     /// Domains the source sent, now removed or now this node's own.
     pub domains: Vec<String>,
     pub removed: bool,
-    /// The certificate pair of the join command was deleted.
-    pub deleted_files: bool,
+    /// The certificate files of the join command, which nothing uses any more.
+    unused_files: Vec<PathBuf>,
+}
+
+impl Left {
+    /// Deletes the join certificate once the configuration without it is saved. Returns whether
+    /// there was one.
+    ///
+    /// # Errors
+    /// A file could not be deleted.
+    pub fn delete_files(&self) -> Result<bool, String> {
+        let mut deleted = false;
+        for path in &self.unused_files {
+            match std::fs::remove_file(path) {
+                Ok(()) => deleted = true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("cannot delete `{}`: {err}", path.display())),
+            }
+        }
+        Ok(deleted)
+    }
 }
 
 /// Stops taking pushes: the cluster API and its join certificates go, and the domains the source
-/// sent are removed or kept as this node's own. The caller deletes the sync state, so ACME runs
-/// here again for every domain.
-///
-/// # Errors
-/// A join certificate could not be deleted.
+/// sent are removed or kept as this node's own. The caller saves the configuration, then deletes
+/// [`Left::delete_files`] and the sync state, so ACME runs here again for every domain.
 pub fn leave(
     config: &mut DitchConfig,
     base: &Path,
     state: &super::scopes::SyncState,
     remove_domains: bool,
-) -> Result<Left, String> {
+) -> Left {
     let sent: std::collections::BTreeSet<String> = if state.version >= 1 {
         state.pushed_domains.clone()
     } else {
@@ -269,37 +298,25 @@ pub fn leave(
     cluster.source = None;
     let defaults = crate::config::ClusterConfig::default();
     cluster.api_bind = defaults.api_bind;
-    // A node that also pushes to nodes of its own keeps its key for them.
-    if cluster.worker_nodes.is_empty() {
-        cluster.api_key = None;
-    }
+    // The source knows this key, and without `accept` it would open everything.
+    keep_worker_keys(cluster);
+    cluster.api_key = None;
     let joined = cluster.tls.as_ref().is_some_and(|tls| {
         matches!((&tls.cert_path, &tls.key_path), (Some(cert), Some(key)) if is_join_pair(base, cert, key))
     });
-    let mut deleted_files = false;
-    if joined {
-        // The CA stays when this node pushes to others: it may be their CA as well.
-        if cluster.worker_nodes.is_empty() {
-            cluster.tls = None;
-        }
+    let mut unused_files = Vec::new();
+    // This node may push to others, and then the pair and its CA are how it reaches them.
+    if joined && cluster.worker_nodes.is_empty() {
+        cluster.tls = None;
         let dir = base.join(crate::setup::cluster_ca::CLUSTER_DIR);
-        for name in &FILES[1..] {
-            match std::fs::remove_file(dir.join(name)) {
-                Ok(()) => deleted_files = true,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(format!("cannot delete `{name}`: {err}")),
-            }
-        }
-        if cluster.tls.is_none() {
-            let _ = std::fs::remove_file(dir.join(FILES[0]));
-        }
+        unused_files.extend(FILES.map(|name| dir.join(name)));
     }
-    Ok(Left {
+    Left {
         source: state.source.clone(),
         domains,
         removed: remove_domains,
-        deleted_files,
-    })
+        unused_files,
+    }
 }
 
 #[cfg(test)]
@@ -355,7 +372,7 @@ mod tests {
             .expect("a fetching node needs no port");
 
         let state = crate::cluster::scopes::SyncState::default();
-        leave(&mut config, node.path(), &state, false).expect("leave");
+        leave(&mut config, node.path(), &state, false);
         assert_eq!(config.cluster.source, None);
         assert_eq!(config.cluster.api_bind, "127.0.0.1:9443");
     }
@@ -474,9 +491,9 @@ mod tests {
         };
 
         let mut kept = config.clone();
-        let left = leave(&mut kept, base.path(), &state, false).expect("left");
+        let left = leave(&mut kept, base.path(), &state, false);
         assert_eq!(left.domains, ["sent.example"]);
-        assert!(left.deleted_files);
+        assert_eq!(left.delete_files(), Ok(true));
         assert_eq!(kept.domains.len(), 2);
         assert!(kept.cluster.accept.is_none());
         assert!(kept.cluster.api_key.is_none());
@@ -489,9 +506,47 @@ mod tests {
                 .exists()
         );
 
-        let left = leave(&mut config, base.path(), &state, true).expect("left");
-        assert!(left.removed && !left.deleted_files);
+        let left = leave(&mut config, base.path(), &state, true);
+        assert!(left.removed);
+        assert_eq!(left.delete_files(), Ok(false));
         let names: Vec<&str> = config.domains.iter().map(|d| d.domain.as_str()).collect();
         assert_eq!(names, ["own.example"]);
+    }
+
+    /// The source's key must not outlive the scopes that limited it, and the nodes this one
+    /// pushes to must stay reachable.
+    #[test]
+    fn leaving_with_nodes_of_its_own_shuts_out_the_source_and_keeps_reaching_them() {
+        let base = TempDir::new().expect("node");
+        let panel = TempDir::new().expect("panel");
+        let mut config = DitchConfig::default();
+        apply(&mut config, base.path(), &token(panel.path())).expect("joined");
+        config.cluster.accept = Some(vec![SyncScope::Waf]);
+        let (shared, own) = ("https://10.0.0.8:9443", "https://10.0.0.9:9443");
+        config.cluster.worker_nodes = vec![shared.into(), own.into()];
+        config.cluster.peers.insert(
+            own.into(),
+            crate::config::PeerOptions {
+                api_key: Some("o".repeat(64)),
+                ..Default::default()
+            },
+        );
+
+        let left = leave(
+            &mut config,
+            base.path(),
+            &crate::cluster::scopes::SyncState::default(),
+            false,
+        );
+
+        assert_eq!(config.cluster.api_key, None);
+        assert_eq!(
+            config.cluster.key_for(shared),
+            Some("k".repeat(64).as_str())
+        );
+        assert_eq!(config.cluster.key_for(own), Some("o".repeat(64).as_str()));
+        assert_eq!(left.delete_files(), Ok(false));
+        super::super::client::ClusterClient::from_config(&config, base.path())
+            .expect("its own nodes stay reachable");
     }
 }

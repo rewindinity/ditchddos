@@ -286,13 +286,28 @@ impl ClusterManager {
                     Ok(node) => client.put_api_key(&node, &change).await,
                     Err(err) => Err(err),
                 };
-                NodeReply {
-                    url: url.clone(),
-                    result: result.map_err(|err| err.to_string()),
-                }
+                (url, result)
             }
         });
         let pushed = join_all(pushes).await;
+        // A node whose reply got lost may have switched as well.
+        let maybe_switched: Vec<&String> = pushed
+            .iter()
+            .filter(|(_, result)| {
+                matches!(
+                    result,
+                    Ok(()) | Err(ClusterError::Timeout | ClusterError::Protocol(_))
+                )
+            })
+            .map(|(url, _)| *url)
+            .collect();
+        let pushed: Vec<NodeReply<()>> = pushed
+            .iter()
+            .map(|(url, result)| NodeReply {
+                url: (*url).clone(),
+                result: result.as_ref().copied().map_err(ToString::to_string),
+            })
+            .collect();
         if pushed.iter().all(|reply| reply.result.is_ok()) {
             // From the configuration as it is now: other edits may have landed during the pushes.
             let edit = self.inner.engine.edit().await;
@@ -305,8 +320,10 @@ impl ClusterManager {
             if let Some(own) = own {
                 next.cluster.api_key = Some(own);
             }
-            let switched = edit.save(next).await.is_ok();
-            return (pushed, switched);
+            match edit.save(next).await {
+                Ok(_) => return (pushed, true),
+                Err(err) => warn!(%err, "Cannot save the new cluster API keys"),
+            }
         }
 
         let mut with_new_keys = (*config).clone();
@@ -320,19 +337,19 @@ impl ClusterManager {
         }
         if let Ok(client) = ClusterClient::from_config(&with_new_keys, self.inner.layout.base_dir())
         {
-            for reply in pushed.iter().filter(|reply| reply.result.is_ok()) {
-                let Some(old) = config.cluster.key_for(&reply.url) else {
+            for url in maybe_switched {
+                let Some(old) = config.cluster.key_for(url) else {
                     continue;
                 };
                 let back = ApiKeyChange {
                     api_key: old.to_owned(),
                 };
-                let restored = match NodeAddress::parse(&reply.url) {
+                let restored = match NodeAddress::parse(url) {
                     Ok(node) => client.put_api_key(&node, &back).await,
                     Err(err) => Err(err),
                 };
                 if let Err(err) = restored {
-                    warn!(url = reply.url, %err, "A node kept its new API key after an aborted rotation");
+                    warn!(url, %err, "A node may have kept its new API key after an aborted rotation");
                 }
             }
         }

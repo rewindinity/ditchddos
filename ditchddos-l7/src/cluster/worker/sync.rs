@@ -1,5 +1,6 @@
 use super::{ApiState, Done, MAX_CONFIG_BYTES};
 use crate::cluster::files::{FileKind, SyncedFileError, SyncedFiles};
+use crate::cluster::scopes::{HeldPush, SyncState};
 use crate::cluster::wire::{
     ApiKeyChange, ConfigReply, FEATURE_CA_ROTATION, FEATURE_DOMAIN_SCOPES, FEATURE_FETCH_FEEDS,
     FEATURE_LEAVE, FEATURE_TLS_RENEW, FeedsMode, LeaveRequest, NodeState, TlsRenewal,
@@ -56,11 +57,18 @@ impl ApiState {
         }
     }
 
+    /// Read from disk each time: the panel and `ditchddos cluster promote` write it too.
+    async fn sync_state(&self) -> Result<SyncState, Refusal> {
+        let path = self.context.layout.cluster_sync_file();
+        tokio::task::spawn_blocking(move || SyncState::load(&path))
+            .await
+            .map_err(Refusal::internal)
+    }
+
     pub(super) async fn state(&self) -> Result<NodeState, Refusal> {
         let files = self.on_files(|files| files.manifest()).await?;
         let config = self.context.engine.snapshot();
-        let sync =
-            crate::cluster::scopes::SyncState::load(&self.context.layout.cluster_sync_file());
+        let sync = self.sync_state().await?;
         let own_feeds = if sync.fetch_feeds {
             crate::feeds::feed_files(&config)
         } else {
@@ -124,6 +132,7 @@ impl ApiState {
         let (pushed, unknown): (DitchConfig, _) =
             crate::config::parse_reporting_unknown(&bytes).map_err(Refusal::bad_request)?;
         crate::config::warn_unknown_keys(&unknown, "cluster push");
+        let pushed = crate::config::clamp_durations(pushed, "cluster push");
         if !pushed.has_strong_server_secret() {
             return Err(Refusal::unprocessable(
                 "refusing a config with a weak `server_secret_key`",
@@ -145,14 +154,15 @@ impl ApiState {
             })
         };
         let offered = param("scopes").map(|raw| crate::cluster::scopes::parse_scopes(&raw));
-        if offered.is_some() || current.cluster.accept.is_some() {
+        let state = self.sync_state().await?;
+        if offered.is_some() || current.cluster.accept.is_some() || state.promoted {
             let offered = offered.unwrap_or_else(|| SyncScope::ALL.into_iter().collect());
             let source = param("source").unwrap_or_else(|| "unnamed".to_string());
             let overrides = param("domain_scopes")
                 .map(|raw| crate::cluster::scopes::parse_domain_scopes(&raw))
                 .unwrap_or_default();
             return self
-                .put_scoped(&edit, pushed, &current, &offered, &overrides, &source)
+                .put_scoped(&edit, pushed, state, &offered, &overrides, &source)
                 .await;
         }
         let merged = pushed.for_node(&current);
@@ -185,13 +195,12 @@ impl ApiState {
         &self,
         edit: &crate::config::ConfigEdit<'_>,
         pushed: DitchConfig,
-        current: &Arc<DitchConfig>,
+        mut state: SyncState,
         offered: &BTreeSet<SyncScope>,
         overrides: &crate::cluster::scopes::DomainScopes,
         source: &str,
     ) -> Result<ConfigReply, Refusal> {
-        use crate::cluster::scopes::{HeldPush, SyncState};
-
+        let current = &edit.current();
         let accepted = crate::cluster::scopes::accepted(current);
         let effective: BTreeSet<SyncScope> = offered.intersection(&accepted).copied().collect();
         let overrides: crate::cluster::scopes::DomainScopes = overrides
@@ -204,19 +213,25 @@ impl ApiState {
             })
             .collect();
         let path = self.context.layout.cluster_sync_file();
-        let mut state = SyncState::load(&path);
-        let local_paths = current.cluster.local_paths.clone();
+        let local_paths = &current.cluster.local_paths;
+        let single = crate::cluster::scopes::override_only(&overrides, &effective);
         let held: BTreeSet<SyncScope> = if state.promoted {
-            effective.clone()
+            effective.union(&single).copied().collect()
         } else {
-            state.changed_locally(current, &effective, &local_paths)
+            let mut held = state.changed_locally(current, &effective, local_paths);
+            held.extend(state.overrides_changed_locally(current, &single, local_paths));
+            held
         };
-        let apply: BTreeSet<SyncScope> = effective.difference(&held).copied().collect();
+        let apply: BTreeSet<SyncScope> = effective
+            .union(&single)
+            .copied()
+            .filter(|scope| !held.contains(scope))
+            .collect();
 
         let mut changed = false;
         if !apply.is_empty() {
             let merged = crate::cluster::scopes::apply(
-                current, &pushed, &apply, &overrides, &mut state, source,
+                current, &pushed, &apply, &effective, &overrides, &mut state, source,
             )
             .map_err(Refusal::unprocessable)?;
             if config_fingerprint(&merged).map_err(Refusal::internal)?
@@ -260,8 +275,15 @@ impl ApiState {
         })
     }
 
-    /// A node that names the scopes it takes keeps its other files from being replaced or deleted.
-    fn takes_files(&self, kind: FileKind) -> Result<(), Refusal> {
+    /// A node that names the scopes it takes keeps its other files from being replaced or deleted,
+    /// and a promoted one all of them: files are not kept for review as a configuration is.
+    async fn takes_files(&self, kind: FileKind) -> Result<(), Refusal> {
+        if self.sync_state().await?.promoted {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                "this node was promoted and keeps its own files",
+            ));
+        }
         let config = self.context.engine.load();
         if config.cluster.accept.is_none()
             || crate::cluster::scopes::file_kinds(&crate::cluster::scopes::accepted(&config))
@@ -282,7 +304,7 @@ impl ApiState {
         req: Request<Incoming>,
     ) -> Result<Done, Refusal> {
         let (kind, name) = file_target(kind, name)?;
-        self.takes_files(kind)?;
+        self.takes_files(kind).await?;
         let gzipped = req
             .headers()
             .get(CONTENT_ENCODING)
@@ -311,7 +333,7 @@ impl ApiState {
 
     pub(super) async fn delete_file(&self, kind: &str, name: &str) -> Result<Done, Refusal> {
         let (kind, name) = file_target(kind, name)?;
-        self.takes_files(kind)?;
+        self.takes_files(kind).await?;
 
         let _serialized = self.mutations.lock().await;
         self.on_files(move |files| files.remove(kind, &name))
@@ -364,8 +386,7 @@ impl ApiState {
         let bytes = read_body(body, 1024).await?;
         let request: LeaveRequest = serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
         let _serialized = self.mutations.lock().await;
-        let path = self.context.layout.cluster_sync_file();
-        let state = crate::cluster::scopes::SyncState::load(&path);
+        let state = self.sync_state().await?;
         let edit = self.context.engine.edit().await;
         let mut next = (*edit.current()).clone();
         let left = crate::cluster::join::leave(
@@ -373,16 +394,24 @@ impl ApiState {
             self.context.layout.base_dir(),
             &state,
             request.remove_domains,
-        )
-        .map_err(Refusal::internal)?;
+        );
         validate_config(&next).map_err(Refusal::unprocessable)?;
         edit.save(next).await.map_err(Refusal::internal)?;
         drop(edit);
-        if let Err(err) = std::fs::remove_file(&path)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            warn!(%err, "Cannot delete the cluster sync state");
-        }
+        let path = self.context.layout.cluster_sync_file();
+        let left = tokio::task::spawn_blocking(move || {
+            if let Err(err) = left.delete_files() {
+                warn!(err, "Cannot delete the join certificate");
+            }
+            if let Err(err) = std::fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(%err, "Cannot delete the cluster sync state");
+            }
+            left
+        })
+        .await
+        .map_err(Refusal::internal)?;
         crate::cluster::scopes::set_certificate_handover(std::collections::BTreeSet::new());
         crate::feeds::set_fetched_for_source(false);
         info!(
@@ -401,7 +430,7 @@ impl ApiState {
         let _serialized = self.mutations.lock().await;
         let path = self.context.layout.cluster_sync_file();
         tokio::task::spawn_blocking(move || {
-            let mut state = crate::cluster::scopes::SyncState::load(&path);
+            let mut state = SyncState::load(&path);
             state.fetch_feeds = mode.fetch;
             state.save(&path)
         })
@@ -477,6 +506,7 @@ impl ApiState {
         let _serialized = self.mutations.lock().await;
         let edit = self.context.engine.edit().await;
         let mut next = (*edit.current()).clone();
+        crate::cluster::join::keep_worker_keys(&mut next.cluster);
         next.cluster.api_key = Some(change.api_key);
         edit.save(next).await.map_err(Refusal::internal)?;
         drop(edit);

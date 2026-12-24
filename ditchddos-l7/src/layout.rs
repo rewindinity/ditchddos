@@ -1,6 +1,7 @@
 use crate::error_pages::seed_template;
 use http::StatusCode;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::{debug, info};
@@ -35,19 +36,43 @@ pub enum LayoutError {
     },
 
     #[error(
-        "active XDP is required (pass `--no-xdp` to run L7-only), but eBPF pin directory `{pin_dir}` is missing or inaccessible"
+        "active XDP is required (pass `--no-xdp` to run L7-only), but eBPF pin directory `{}` is missing or inaccessible",
+        printable(pin_dir)
     )]
     MissingBpfPinDir { pin_dir: PathBuf },
 
     #[error(
-        "active XDP is required (pass `--no-xdp` to run L7-only), but pinned eBPF map `{map_path}` was not found"
+        "active XDP is required (pass `--no-xdp` to run L7-only), but pinned eBPF map `{}` was not found",
+        printable(map_path)
     )]
     MissingBpfMap { map_path: PathBuf },
 
     #[error(
-        "active XDP is required, but this account may not open `{path}`; `ditchddos-xdp attach` grants access to the `ditchddos` group, so attach again once that group exists, or pass `--no-xdp` to run L7-only"
+        "active XDP is required, but this account may not open `{}`; `ditchddos-xdp attach` grants access to the `ditchddos` group, so attach again once that group exists, or pass `--no-xdp` to run L7-only",
+        printable(path)
     )]
     BpfPinDenied { path: PathBuf },
+}
+
+/// A configured path for a message, where a line break in it would pass for the next line.
+fn printable(path: &Path) -> String {
+    without_controls(&path.to_string_lossy()).into_owned()
+}
+
+/// `text` with every control character escaped, so that a configured value cannot steer the
+/// terminal it is printed on.
+pub(crate) fn without_controls(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(char::is_control) {
+        return text.into();
+    }
+    text.chars()
+        .flat_map(|ch| {
+            let escaped = ch.is_control().then(|| ch.escape_default());
+            let plain = escaped.is_none().then_some(ch);
+            escaped.into_iter().flatten().chain(plain)
+        })
+        .collect::<String>()
+        .into()
 }
 
 pub const BANS_FILE: &str = "bans.json";
@@ -76,17 +101,7 @@ pub fn act_as_base_owner(base_dir: &Path) -> std::io::Result<Option<String>> {
     if meta.uid() == 0 {
         return Ok(None);
     }
-    // SAFETY: the process is still single-threaded, so the static entry is not overwritten while
-    // the name is copied out of it.
-    let name = unsafe {
-        let entry = libc::getpwuid(meta.uid());
-        (!entry.is_null()).then(|| {
-            std::ffi::CStr::from_ptr((*entry).pw_name)
-                .to_string_lossy()
-                .into_owned()
-        })
-    }
-    .unwrap_or_else(|| format!("uid {}", meta.uid()));
+    let name = account_name(meta.uid()).unwrap_or_else(|| format!("uid {}", meta.uid()));
     // SAFETY: plain system calls on integers; groups go first, while still root.
     let switched = unsafe {
         libc::setgroups(0, std::ptr::null()) == 0
@@ -98,6 +113,44 @@ pub fn act_as_base_owner(base_dir: &Path) -> std::io::Result<Option<String>> {
     }
     let _ = BASE_OWNER.set(meta.uid());
     Ok(Some(name))
+}
+
+/// The account of this system that owns `base_dir`, if this process runs as root for someone else.
+/// The node then writes, as root, into a directory where that account can plant links. Whoever used
+/// `sudo` on a directory of their own is left alone, and so is an owner without an account here, as
+/// a volume mounted into a container has.
+#[cfg(unix)]
+#[must_use]
+pub fn service_owner(base_dir: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    let owner = fs::metadata(base_dir).ok()?.uid();
+    let invoker = std::env::var("SUDO_UID")
+        .ok()
+        .and_then(|uid| uid.parse().ok());
+    if owner == 0 || invoker == Some(owner) {
+        return None;
+    }
+    account_name(owner)
+}
+
+/// Only for the start of the process, while it has one thread.
+#[cfg(unix)]
+fn account_name(uid: u32) -> Option<String> {
+    // SAFETY: the process is still single-threaded, so the static entry is not overwritten while
+    // the name is copied out of it.
+    unsafe {
+        let entry = libc::getpwuid(uid);
+        (!entry.is_null()).then(|| {
+            std::ffi::CStr::from_ptr((*entry).pw_name)
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
 }
 
 #[cfg(not(unix))]
@@ -358,8 +411,18 @@ impl DirectoryLayout {
                 .templates_errors_dir
                 .join(format!("{}.html", status.as_str()));
             if !path.exists() {
-                fs::write(&path, seed_template(status))
-                    .map_err(|source| LayoutError::WriteTemplate { path, source })?;
+                // `create_new` does not follow a dangling link, which `exists` reports as absent.
+                let written = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .and_then(|mut file| file.write_all(seed_template(status).as_bytes()));
+                match written {
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    written => {
+                        written.map_err(|source| LayoutError::WriteTemplate { path, source })?
+                    }
+                }
             }
         }
 
@@ -473,6 +536,49 @@ impl DirectoryLayout {
     #[must_use]
     pub fn cluster_sync_file(&self) -> PathBuf {
         self.state_dir.join("cluster-sync.json")
+    }
+
+    /// Everything this node keeps in the base directory itself and in `state/`, whose existence or
+    /// content steers it. A new state file belongs here, so that no exported event file can be
+    /// put in its place.
+    pub(crate) fn own_files(&self) -> Vec<PathBuf> {
+        let mut files = vec![
+            self.emergency_marker(),
+            self.base_dir.join(crate::setup::web::TOKEN_FILE),
+            self.base_dir.join(crate::panel::INITIAL_PASSWORD_FILE),
+            self.xdp_unavailable_file(),
+            self.bans_file(),
+            self.cluster_peers_file(),
+            self.threats_file(),
+            self.reports_dir(),
+            self.captures_dir(),
+            self.ipinfo_cache_file(),
+            self.under_attack_file(),
+            self.under_attack_local_file(),
+            self.detector_baselines_file(),
+            self.cluster_sync_file(),
+            self.cluster_joins_file(),
+            self.under_attack_announced_file(),
+            self.control_socket(),
+            self.feeds_state_file(),
+            self.feeds_held_dir(),
+            self.ban_snapshot_file(),
+        ];
+        files.extend(
+            [
+                crate::panel::ACTIVITY_FILE,
+                crate::panel::RESTORE_POINTS_DIR,
+                crate::panel::tls::SELF_SIGNED_DIR,
+            ]
+            .map(|name| self.state_dir.join(name)),
+        );
+        files
+    }
+
+    /// Join commands this node issued whose key was not replaced yet.
+    #[must_use]
+    pub fn cluster_joins_file(&self) -> PathBuf {
+        self.state_dir.join("cluster-joins.json")
     }
 
     /// The Under Attack switches the notifier has announced, so a restart does not repeat them.

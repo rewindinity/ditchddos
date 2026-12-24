@@ -4,7 +4,8 @@ use super::api::json_body;
 use super::api::query_param;
 use super::tokens::TokenGrant;
 use crate::agents::{
-    AgentFormat, AgentSyntax, BUILTIN, KeepWhere, NormalizeOptions, check_category, normalize,
+    AgentFormat, AgentSyntax, BUILTIN, KeepWhere, MAX_CATEGORIES, NormalizeOptions, check_category,
+    normalize,
 };
 use crate::cluster::FileKind;
 use crate::config::{AGENT_CATEGORIES_WITH_FIELDS, AgentsConfig, Condition, ExprField};
@@ -262,6 +263,25 @@ impl Panel {
         }
     }
 
+    /// The loader leaves out the sets of categories past the limit, so new ones are refused here.
+    fn check_category_count<'a>(
+        &self,
+        wanted: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), Refusal> {
+        let sets = self.context.ip_sets.load();
+        let held = sets.agents().categories();
+        let new: BTreeSet<&str> = wanted
+            .into_iter()
+            .filter(|category| !held.iter().any(|name| name == category))
+            .collect();
+        if !new.is_empty() && held.len() + new.len() > MAX_CATEGORIES {
+            return Err(Refusal::unprocessable(format!(
+                "a node holds at most {MAX_CATEGORIES} User-Agent categories"
+            )));
+        }
+        Ok(())
+    }
+
     /// With `dry_run=true`, only says what the file would become.
     pub(super) async fn upload_agent_set(
         &self,
@@ -278,6 +298,7 @@ impl Panel {
                 format!("{name} is written by the source {source}; remove the source first"),
             ));
         }
+        self.check_category_count([category])?;
         let dry_run = query_param(req.uri(), "dry_run").as_deref() == Some("true");
         let uri = req.uri().clone();
         let bytes = read_body(req.into_body(), FileKind::Agents.max_bytes()).await?;
@@ -321,9 +342,25 @@ impl Panel {
             format!("patterns: {}", normalized.entries),
         ]);
         let target = name.clone();
-        self.on_files(move |files| files.write(FileKind::Agents, &target, text.as_bytes()))
+        let previous = self
+            .on_files(move |files| {
+                let previous = files.read(FileKind::Agents, &target).ok();
+                files
+                    .write(FileKind::Agents, &target, text.as_bytes())
+                    .map(|()| previous)
+            })
             .await?;
-        self.reload_ip_sets().await?;
+        if let Err(refusal) = self.reload_ip_sets().await {
+            // A file the node cannot load would fail every later reload and the next start too.
+            let target = name.clone();
+            let _ = self
+                .on_files(move |files| match previous {
+                    Some(previous) => files.write(FileKind::Agents, &target, &previous),
+                    None => files.remove(FileKind::Agents, &target).map(drop),
+                })
+                .await;
+            return Err(refusal);
+        }
         self.activity.record(
             ActivityKind::Config,
             format!(
@@ -378,6 +415,8 @@ impl Panel {
         &self,
         settings: AgentsConfig,
     ) -> Result<AgentsView, Refusal> {
+        let sources = crate::feeds::resolved_agent_sources(&settings);
+        self.check_category_count(sources.iter().map(|source| source.category.as_str()))?;
         self.edit_config(move |config| {
             config.agents = settings;
             Ok(())

@@ -121,7 +121,9 @@ impl ApiState {
             (&Method::GET, ["simulation"]) => reply(Ok::<_, Refusal>(crate::simulation::status(
                 &self.context.engine.snapshot(),
             ))),
-            (&Method::POST, ["simulation"]) => reply(self.start_simulation(req.into_body()).await),
+            (&Method::POST, ["simulation"]) => {
+                reply(self.start_simulation(req.into_body(), peer).await)
+            }
             (&Method::POST, ["simulation", "abort"]) => {
                 reply(Ok::<_, Refusal>(crate::simulation::abort()))
             }

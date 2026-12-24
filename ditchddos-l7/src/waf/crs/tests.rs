@@ -36,7 +36,7 @@ fn score(uri: &str, body: Option<(&str, &str)>, paranoia: u8) -> Outcome {
         } else {
             BodyKind::Form
         };
-        push_body(&mut values, Some(kind), text.as_bytes());
+        push_body(&mut values, &kind, text.as_bytes(), true);
     }
     let config = CrsConfig {
         mode: CrsMode::Enforce,
@@ -250,7 +250,7 @@ fn values_keep_their_decoding_and_lossy_names() {
         &[("x-h", "1")],
     );
     let mut values = head_values(&req);
-    push_body(&mut values, Some(BodyKind::Form), b"f%20=1+2&g");
+    push_body(&mut values, &BodyKind::Form, b"f%20=1+2&g", true);
     let names = |name: &str| {
         (
             Variable::ArgsNames,
@@ -339,4 +339,159 @@ fn exclusions_remove_exactly_the_rules_they_cover() {
         removed += all.rules.len() - kept.rules.len();
     }
     assert!(removed > 0);
+}
+
+fn score_body(uri: &str, kind: &str, body: &[u8], whole: bool) -> Outcome {
+    let rules = Ruleset::compile(BUNDLED, BUNDLED_VERSION);
+    let req = request("POST", uri, &[("content-type", kind)]);
+    let kind = body_kind(&req).expect("an inspected type");
+    score_with_body(&rules, &CrsConfig::default(), &req, &kind, body, whole)
+}
+
+#[test]
+fn padding_nesting_and_odd_json_hide_no_argument() {
+    let json = "application/json";
+    let form = "application/x-www-form-urlencoded";
+    let attack = "' or 1=1-- -";
+    let padded_query = format!("/x?{}", "a&".repeat(600));
+    let deep = format!(r#"{}"{attack}"{}"#, r#"{"a":"#.repeat(200), "}".repeat(200));
+    let long = format!("q={}{attack}", "a".repeat(20_000));
+    let many = format!(r#"{{"l":[{}"x"],"q":"{attack}"}}"#, r#""x","#.repeat(5_000));
+    let cut = format!(r#"{{"q":"{attack}","pad":"aaaa"#);
+    let part =
+        format!("--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n{attack}\r\n--b--\r\n");
+    for (uri, kind, body, whole) in [
+        (padded_query.as_str(), form, "q=' or 1=1-- -", true),
+        ("/x", form, &long, true),
+        ("/x", json, &deep, true),
+        ("/x", json, &many, true),
+        ("/x", json, &cut, false),
+        ("/x", json, r#"{"n":1e999,"q":"' or 1=1-- -"}"#, true),
+        ("/x", json, r#"{"n":"\ud800","q":"' or 1=1-- -"}"#, true),
+        ("/x", json, r#"{"q":"' or 1=1-- -","q":"b"}"#, true),
+        ("/x", "multipart/form-data; boundary=b", &part, true),
+        ("/x", "application/json, x", r#"{"q":"' or 1=1-- -"}"#, true),
+    ] {
+        let outcome = score_body(uri, kind, body.as_bytes(), whole);
+        assert!(outcome.score >= 5, "{kind} {:.60}: {outcome:?}", body);
+        assert!(!outcome.rules.contains(&UNREADABLE_BODY_ID), "{body:.60}");
+    }
+}
+
+#[test]
+fn only_a_body_that_is_not_json_at_all_is_unreadable() {
+    let json = "application/json";
+    for body in ["{'q':'x'}", "q=1", r#"{"q":"x"#] {
+        let outcome = score_body("/x", json, body.as_bytes(), true);
+        assert_eq!(outcome.rules, [UNREADABLE_BODY_ID], "{body}");
+        assert_eq!(outcome.score, 5);
+    }
+    let rows = format!(
+        "[{}{{}}]",
+        r#"{"id":17,"name":"Anna O'Neil","ok":true},"#.repeat(3_000)
+    );
+    for body in [
+        "",
+        " \r\n",
+        "null",
+        "\u{feff}{\"a\":1}",
+        "{\"a\":\"line\nbreak\"}",
+        r#"{"index":{}}
+{"title":"Zażółć \ud83d"}
+"#,
+        &rows,
+    ] {
+        let outcome = score_body("/x", json, body.as_bytes(), true);
+        assert_eq!(outcome.score, 0, "{body:.60}: {outcome:?}");
+    }
+    let upload = "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.php\"\r\n\r\n<?php system('id'); ' or 1=1-- -\r\n--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nMy holiday\r\n--b--\r\n";
+    let outcome = score_body(
+        "/x",
+        "multipart/form-data; boundary=b",
+        upload.as_bytes(),
+        true,
+    );
+    assert_eq!(outcome.score, 0, "a file is data: {outcome:?}");
+
+    let rules = Ruleset::compile(BUNDLED, BUNDLED_VERSION);
+    let config = CrsConfig {
+        exclusions: vec![crate::config::CrsExclusion {
+            rules: "200002".into(),
+            path: Some("/x".into()),
+        }],
+        ..CrsConfig::default()
+    };
+    let refused = |uri: &str| {
+        let req = request("POST", uri, &[]);
+        score_with_body(&rules, &config, &req, &BodyKind::Json, b"q=1", true)
+            .rules
+            .contains(&UNREADABLE_BODY_ID)
+    };
+    assert!(!refused("/x"));
+    assert!(refused("/x/%2e%2e/y"), "an exclusion needs both paths");
+}
+
+#[test]
+fn a_long_name_over_a_long_list_is_not_copied_for_each_element() {
+    let body = format!(
+        r#"{{"{}":[{}"1"]}}"#,
+        "n".repeat(126_000),
+        r#""1","#.repeat(600)
+    );
+    let nested = format!(
+        r#"{{"{}":{{{}"z":1}}}}"#,
+        "n".repeat(60_000),
+        (0..5_000)
+            .map(|n| format!(r#""k{n}":"v","#))
+            .collect::<String>()
+    );
+    for body in [body, nested] {
+        let mut values = Vec::new();
+        assert!(push_json(&mut values, body.as_bytes(), true));
+        let held: usize = values
+            .iter()
+            .map(|value| value.bytes.len() + value.key.as_deref().map_or(0, str::len))
+            .sum();
+        assert!(held < 4 << 20, "{held}");
+        assert!(values.len() < 1_100, "{}", values.len());
+    }
+}
+
+#[test]
+fn a_comment_mark_hides_nothing_from_a_rule_that_reads_past_comments() {
+    for attack in [
+        "/x?q=%2F*%27%3Bsystem(%27id%27)%3B%2F%2F",
+        "/x?q=%2F*%27%3Bsystem(%27id%27)%3B%2F%2F*%2F",
+        "/x?q=system%2F**%2F(%27id%27)",
+    ] {
+        assert!(score(attack, None, 1).rules.contains(&933_160), "{attack}");
+    }
+    assert!(score("/x?q=%2F*+a+note+*%2F", None, 1).rules.is_empty());
+}
+
+#[test]
+fn padding_in_the_request_head_hides_nothing() {
+    let rules = Ruleset::compile(BUNDLED, BUNDLED_VERSION);
+    let hits = |uri: &str, header: &str| {
+        let req = request(
+            "GET",
+            uri,
+            &[
+                ("user-agent", BROWSER),
+                ("accept", "*/*"),
+                ("x-test", header),
+            ],
+        );
+        let config = CrsConfig {
+            mode: CrsMode::Enforce,
+            ..CrsConfig::default()
+        };
+        rules
+            .evaluate(&head_values(&req), &config, req.uri().path())
+            .rules
+    };
+    let padding = "a".repeat(17_000);
+    assert!(hits("/", &format!("{padding}${{jndi:ldap://x/a}}")).contains(&944_150));
+    assert!(!hits("/", &padding).contains(&944_150));
+    assert!(hits(&format!("/{padding}/.git/config"), "x").contains(&930_120));
 }

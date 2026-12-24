@@ -26,6 +26,7 @@ const BATCH: usize = 500;
 const LINGER: Duration = Duration::from_millis(500);
 const HTTP_ATTEMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) fn spawn(
     config: &ExportSinkConfig,
@@ -619,6 +620,12 @@ async fn connect_syslog(address: &str, transport: SyslogTransport) -> Result<Sys
 
 /// One datagram per event over UDP; octet counting (RFC 6587) over TCP and TLS.
 async fn send_syslog(stream: &mut SyslogStream, lines: &[String]) -> Result<(), String> {
+    tokio::time::timeout(SEND_TIMEOUT, write_syslog(stream, lines))
+        .await
+        .map_err(|_| "the syslog server stopped reading".to_string())?
+}
+
+async fn write_syslog(stream: &mut SyslogStream, lines: &[String]) -> Result<(), String> {
     match stream {
         SyslogStream::Udp(socket) => {
             for line in lines {

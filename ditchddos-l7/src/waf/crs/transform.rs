@@ -232,7 +232,19 @@ fn compress_whitespace(input: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The value without its comments and, on a line of its own, with only their marks taken out: a
+/// comment hides nothing inside a string of the backend's language, and one never closed would
+/// take the rest of the value with it.
 fn replace_comments(input: &[u8]) -> Vec<u8> {
+    let mut out = without_comments(input);
+    if let Some(uncommented) = crate::waf::inject::uncommented(input) {
+        out.push(b'\n');
+        out.extend_from_slice(&uncommented);
+    }
+    out
+}
+
+fn without_comments(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut index = 0;
     while index < input.len() {
@@ -329,7 +341,10 @@ mod tests {
         );
         assert_eq!(run(Transform::CompressWhitespace, "a \t\n b"), "a b");
         assert_eq!(run(Transform::RemoveNulls, "a\0b"), "ab");
-        assert_eq!(run(Transform::ReplaceComments, "un/**/ion/* x"), "un ion ");
+        assert_eq!(
+            run(Transform::ReplaceComments, "un/**/ion/* x"),
+            "un ion \nun ion x"
+        );
         assert_eq!(
             run(Transform::NormalizePath, "/a/./b/../../../etc//passwd"),
             "/etc/passwd"

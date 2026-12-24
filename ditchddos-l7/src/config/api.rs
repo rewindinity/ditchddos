@@ -194,13 +194,17 @@ impl ApiConfig {
         *self == Self::default()
     }
 
+    /// Whether the request belongs to the API, by its path as sent or as `normalized`
+    /// ([`crate::waf::RequestPath`]): backends differ in which of the two they serve, so an API
+    /// path must not lose its protection through another spelling.
     #[must_use]
-    pub fn covers(&self, path: &str) -> bool {
+    pub fn covers(&self, raw: &str, normalized: &str) -> bool {
         self.mode != ApiMode::Off
-            && self
-                .paths
-                .iter()
-                .any(|prefix| path.starts_with(prefix.as_str()))
+            && self.paths.iter().any(|prefix| {
+                let prefix = prefix.trim_end_matches('*');
+                crate::waf::prefix_matches(prefix, normalized)
+                    || crate::waf::prefix_matches(prefix, raw)
+            })
     }
 }
 

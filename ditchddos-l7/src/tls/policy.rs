@@ -344,7 +344,7 @@ pub struct TlsPolicyMatrix {
 }
 
 /// A configuration that asks for client certificates, and the authorities it was built for.
-type GatedConfig = (String, Arc<rustls::ServerConfig>);
+type GatedConfig = (Arc<str>, Arc<rustls::ServerConfig>);
 
 impl fmt::Debug for TlsPolicyMatrix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -515,7 +515,7 @@ impl TlsPolicyMatrix {
                     &domain_cfg.domain,
                     ca_pem,
                 );
-                (asking, Some(Arc::from(ca_pem.as_str())))
+                (asking.1, Some(asking.0))
             } else {
                 (Arc::clone(selected), None)
             };
@@ -531,18 +531,19 @@ impl TlsPolicyMatrix {
         alpn: EnabledAlpn,
         domain: &str,
         ca_pem: &str,
-    ) -> Arc<rustls::ServerConfig> {
+    ) -> GatedConfig {
         let key = (domain.to_owned(), ver.index(), alpn.index());
         if let Some(built) = self.gated.get(&key)
-            && built.0 == ca_pem
+            && *built.0 == *ca_pem
         {
-            return Arc::clone(&built.1);
+            return built.clone();
         }
+        let authorities: Arc<str> = Arc::from(ca_pem);
         let verifier = match crate::access::certificate::verifier(ca_pem) {
             Ok(verifier) => verifier,
             Err(err) => {
                 tracing::error!(domain, %err, "The client certificate authorities are unusable");
-                return Arc::clone(base);
+                return (authorities, Arc::clone(base));
             }
         };
         let builder = match rustls::ServerConfig::builder_with_provider(crypto_provider())
@@ -551,7 +552,7 @@ impl TlsPolicyMatrix {
             Ok(builder) => builder,
             Err(err) => {
                 tracing::error!(domain, %err, "Could not ask for client certificates");
-                return Arc::clone(base);
+                return (authorities, Arc::clone(base));
             }
         };
         let mut config = builder
@@ -561,10 +562,9 @@ impl TlsPolicyMatrix {
         // A resumed session would carry a certificate checked against older authorities.
         config.send_tls13_tickets = 0;
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-        let config = Arc::new(config);
-        self.gated
-            .insert(key, (ca_pem.to_owned(), Arc::clone(&config)));
-        config
+        let gated = (authorities, Arc::new(config));
+        self.gated.insert(key, gated.clone());
+        gated
     }
 
     #[must_use]

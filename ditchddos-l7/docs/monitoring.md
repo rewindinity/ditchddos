@@ -236,7 +236,7 @@ or a full `queue` are already waiting: those ship at once.
 | `target.type` | Sends |
 | --- | --- |
 | `syslog` | RFC 5424 to `address` over `udp` (one event per datagram), `tcp` or `tls` (octet counted), `facility` 16 by default |
-| `file` | JSON lines to `path` (relative to the base directory), renamed to `.1` … `.keep` past `max_bytes` |
+| `file` | JSON lines to `path` (relative to the base directory), renamed to `.1` … `.keep` past `max_bytes`. A file DitchDDoS keeps for itself (the configuration, certificates, `emergency-off`, its own files in `state/`) is refused, and that sink stays off |
 | `stdout` | JSON lines, for the journal |
 | `loki` | Loki's push API with `labels`, an optional `tenant` and Basic auth |
 | `otlp` | OpenTelemetry logs over OTLP/HTTP (JSON) with optional `headers` |

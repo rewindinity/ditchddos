@@ -37,6 +37,8 @@ pub const CIDR_ACTION_DROP: u8 = 1;
 pub const CIDR_ACTION_TRUST: u8 = 2;
 pub const CIDR_SET_MANAGED: u16 = 0x8000;
 pub const CIDR_SET_LOCAL: u16 = 0x7fff;
+/// The one managed `trust` set that also passes the host firewall.
+pub const CIDR_SET_TRUSTED: u16 = 0xf135;
 
 pub const STAT_PASSED: u32 = 0;
 pub const STAT_WHITELISTED: u32 = 4;

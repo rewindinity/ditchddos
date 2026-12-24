@@ -175,17 +175,28 @@ choose() {
 
 # --- what is there ----------------------------------------------------------------------------------
 
+# fetch CURL-OPTION... URL
 fetch() {
-	local extra=(--proto '=https')
+	local url="${!#}" extra=(--proto '=https')
 	# A mirror may be plain HTTP or a local directory.
-	[ -n "${DITCHDDOS_DOWNLOAD_BASE:-}" ] && extra=()
-	if [ -n "${GITHUB_TOKEN:-}" ]; then
-		# Not as an argument, which every account on the host can read in the process list.
+	if [ -n "${DITCHDDOS_DOWNLOAD_BASE:-}" ] && [[ "$url" == "$DITCHDDOS_DOWNLOAD_BASE"/* ]]; then
+		extra=()
+	fi
+	if [ -n "${GITHUB_TOKEN:-}" ] && [[ "$url" =~ ^https://(api\.)?github\.com/ ]]; then
+		# The token is for GitHub alone, never for a mirror. Not as an argument, which every account
+		# on the host can read in the process list.
 		curl -fsSL --retry 3 --connect-timeout 15 "${extra[@]}" \
 			-H @<(printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN") "$@"
 	else
 		curl -fsSL --retry 3 --connect-timeout 15 "${extra[@]}" "$@"
 	fi
+}
+
+# older_release A B: whether release A comes before B. A pre-release comes before its release, which
+# `sort -V` only knows with a tilde.
+older_release() {
+	[ "$1" != "$2" ] &&
+		[ "$(printf '%s\n%s\n' "${1/-/\~}" "${2/-/\~}" | sort -V | head -n1)" = "${1/-/\~}" ]
 }
 
 first_tag() {
@@ -276,7 +287,7 @@ show_status() {
 		echo "emergency bypass: ON (nothing is filtered; ditchddos-on ends it)"
 	fi
 	if [ -e "$CONFDIR/state/xdp-unavailable" ]; then
-		echo "L7 runs without XDP: $(head -n1 "$CONFDIR/state/xdp-unavailable")"
+		echo "L7 runs without XDP: $(head -n1 "$CONFDIR/state/xdp-unavailable" | tr -d '[:cntrl:]')"
 	fi
 }
 
@@ -449,8 +460,10 @@ backup_config() {
 	stamp="$(date -u +%Y%m%d-%H%M%S)"
 	install -d -m 700 "$BACKUP_DIR"
 	config_backup="$BACKUP_DIR/ditchddos-$current-$stamp.tar.gz"
+	# Status 1 means that a file changed or went away while it was read, which the state of a running
+	# node does; config.json is always replaced whole.
 	tar -czf "$config_backup" -C / --exclude="${CONFDIR#/}/ipsets" \
-		--exclude="${CONFDIR#/}/state/captures" --exclude='*.sock' "${CONFDIR#/}" ||
+		--exclude="${CONFDIR#/}/state/captures" --exclude='*.sock' "${CONFDIR#/}" || [ $? -eq 1 ] ||
 		die "could not save $CONFDIR to $config_backup; nothing was changed"
 	chmod 600 "$config_backup"
 	say "Saved $CONFDIR to $config_backup"
@@ -648,6 +661,14 @@ do_update() {
 		[ -n "$target" ] || die "could not find a release of $REPO"
 		if [ "$current" = "$target" ] && [ "$force" = 0 ]; then
 			say "DitchDDoS $current is installed and up to date"
+			return
+		fi
+		# A node on a pre-release is ahead of the newest stable release, and an older binary may
+		# refuse what the newer one wrote.
+		if [ -z "$version" ] && [ "$force" = 0 ] && [[ "$current" == v[0-9]* ]] &&
+			older_release "$target" "$current"; then
+			say "DitchDDoS $current is newer than $target, the newest release; nothing to do"
+			say "For newer pre-releases add --prerelease; to go back anyway, --version $target"
 			return
 		fi
 	fi

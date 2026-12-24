@@ -173,7 +173,9 @@ impl RemoteRequest {
     /// # Errors
     /// Another run is going on this node.
     pub fn start(self) -> Result<(), String> {
-        if self.host.is_empty() || self.host.len() > 253 {
+        // It goes into raw request lines.
+        if !(1..=253).contains(&self.host.len()) || !self.host.bytes().all(|b| b.is_ascii_graphic())
+        {
             return Err("a host name is needed".to_string());
         }
         start_remote(
@@ -200,6 +202,19 @@ pub fn start_remote(target: l7::Target, checks: Vec<l7::Check>) -> Result<(), St
         domain: domain.clone(),
     };
     start(request, Some(target), domain, None, Vec::new())
+}
+
+/// Lets the next run start however this one ended.
+struct Ended;
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let mut state = lock();
+        state.running = None;
+        if let Some(report) = state.report.as_mut() {
+            report.finished.get_or_insert_with(now);
+        }
+    }
 }
 
 fn start(
@@ -232,6 +247,7 @@ fn start(
     }
     tracing::warn!(l3 = request.l3, checks = ?request.checks, "A protection check started");
     tokio::spawn(async move {
+        let _ended = Ended;
         if request.l3 {
             let outcome = match l3 {
                 Some((pin_dir, targets)) => tokio::task::spawn_blocking(move || {
@@ -281,6 +297,7 @@ fn start(
             report.stopped = stopped;
         }
         state.running = None;
+        drop(state);
         tracing::warn!(stopped, "The protection check ended");
     });
     Ok(())
@@ -289,6 +306,23 @@ fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_that_would_add_request_lines_is_refused() {
+        for host in ["a.example\r\nX-Admin: 1", "a b", "", "zażółć.example"] {
+            let request = RemoteRequest {
+                http: "192.0.2.5:80".parse().unwrap(),
+                https: None,
+                host: host.to_string(),
+                checks: Vec::new(),
+            };
+            assert_eq!(
+                request.start(),
+                Err("a host name is needed".to_string()),
+                "{host:?}"
+            );
+        }
+    }
 
     #[test]
     fn listeners_are_reached_over_loopback() {

@@ -59,8 +59,8 @@ impl Panel {
         update: StreamsUpdate,
     ) -> Result<serde_json::Value, Refusal> {
         self.edit_config(move |config| {
-            config.streams = update.streams;
-            Ok(())
+            let before = std::mem::replace(&mut config.streams, update.streams);
+            crate::config::check_added_streams(config, &before).map_err(Refusal::unprocessable)
         })
         .await?;
         Ok(self.streams_view())

@@ -4,7 +4,7 @@ use ditchddos_l7::config::{
 };
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, crypto_provider, load_certified_key_from_pem_bytes};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink};
 use http::Request;
 use http::header::{CONNECTION, HOST};
@@ -542,6 +542,148 @@ async fn quic_offers_the_lowest_stream_count_and_raises_it_per_domain() {
 
     assert_eq!(open_bidi_streams(&edge, LIMITED, 4).await, 2);
     assert_eq!(open_bidi_streams(&edge, OPEN, 8).await, 8);
+}
+
+/// A client that keeps the QUIC connection alive by itself.
+async fn pinging_quic(edge: &Edge, window: Option<u32>) -> (quinn::Endpoint, quinn::Connection) {
+    let crypto =
+        QuicClientConfig::try_from((*tls_client(&edge.root, b"h3")).clone()).expect("quic config");
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    if let Some(window) = window {
+        transport.stream_receive_window(window.into());
+    }
+    let mut client = quinn::ClientConfig::new(Arc::new(crypto));
+    client.transport_config(Arc::new(transport));
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("endpoint");
+    let connection = endpoint
+        .connect_with(client, edge.server.https_udp_addr(), OPEN)
+        .expect("connect")
+        .await
+        .expect("quic");
+    (endpoint, connection)
+}
+
+#[tokio::test]
+async fn unread_streams_share_one_receive_window() {
+    let edge = start(|_| {}).await;
+    let (_endpoint, quic) = quic_connect(&edge, OPEN).await.expect("quic");
+
+    let mut accepted = 0;
+    let mut held = Vec::new();
+    // The QPACK encoder and decoder streams, which the server never reads.
+    for kind in [0x02u8, 0x03] {
+        let mut stream = quic.open_uni().await.expect("uni stream");
+        stream.write_all(&[kind]).await.expect("type");
+        let chunk = [0u8; 16 * 1024];
+        while let Ok(written) =
+            tokio::time::timeout(Duration::from_millis(500), stream.write(&chunk)).await
+        {
+            accepted += written.expect("still open");
+        }
+        held.push(stream);
+    }
+
+    assert!(accepted > 1024 * 1024, "{accepted} bytes");
+    assert!(accepted <= 2 * 1024 * 1024, "{accepted} bytes");
+    assert_eq!(quic.max_datagram_size(), None, "datagrams are never read");
+}
+
+#[tokio::test]
+async fn quic_has_a_total_cap_that_leaves_tcp_alone() {
+    let edge = start(|listeners| {
+        listeners.max_connections = Some(2);
+        listeners.max_connections_per_ip = 0;
+    })
+    .await;
+    let _first = quic_connect(&edge, OPEN).await.expect("first");
+    let _second = quic_connect(&edge, OPEN).await.expect("second");
+
+    eventually(
+        "a third QUIC connection to be refused",
+        async || match quic_connect(&edge, OPEN).await {
+            Err(_) => true,
+            Ok((_endpoint, quic)) => {
+                tokio::time::timeout(Duration::from_millis(300), quic.closed())
+                    .await
+                    .is_ok()
+            }
+        },
+    )
+    .await;
+    let _plain = hold_http(&edge, "127.0.0.1").await;
+}
+
+#[tokio::test]
+async fn an_http3_connection_without_a_request_closes_despite_its_pings() {
+    let edge = start(|listeners| listeners.http2.idle_timeout_secs = 1).await;
+
+    let started = Instant::now();
+    let (_endpoint, idle) = pinging_quic(&edge, None).await;
+    tokio::time::timeout(Duration::from_secs(4), idle.closed())
+        .await
+        .expect("closed for idling");
+    assert!(started.elapsed() >= Duration::from_millis(900));
+
+    let (_endpoint, busy) = pinging_quic(&edge, None).await;
+    let (mut send, _recv) = busy.open_bi().await.expect("stream");
+    // The first byte of a HEADERS frame: a request that is still arriving.
+    send.write_all(&[0x01]).await.expect("write");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), busy.closed())
+            .await
+            .is_err(),
+        "a request in flight keeps the connection"
+    );
+    send.reset(0u32.into()).expect("reset");
+    tokio::time::timeout(Duration::from_secs(4), busy.closed())
+        .await
+        .expect("closed once the request is gone");
+}
+
+#[tokio::test]
+async fn the_http3_idle_limit_does_not_cut_a_response_still_on_its_way() {
+    const SIZE: usize = 3 * 1024 * 1024;
+    let edge = start(|listeners| listeners.http2.idle_timeout_secs = 1).await;
+    fs::write(
+        edge._tmp.path().join(OPEN).join("big.bin"),
+        vec![b'x'; SIZE],
+    )
+    .expect("file");
+    let (_endpoint, quic) = pinging_quic(&edge, Some(256 * 1024)).await;
+    let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(quic))
+        .await
+        .expect("h3");
+    let driver = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    let head = http::Request::get(format!("https://{OPEN}/big.bin"))
+        .header("user-agent", "Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0")
+        .body(())
+        .expect("request");
+    let mut stream = sender.send_request(head).await.expect("send");
+    stream.finish().await.expect("finish");
+    assert_eq!(
+        stream.recv_response().await.expect("response").status(),
+        http::StatusCode::OK
+    );
+
+    let started = Instant::now();
+    let (mut received, mut paused_at) = (0, 0);
+    while let Some(chunk) = stream.recv_data().await.expect("the whole response") {
+        received += bytes::Buf::remaining(&chunk);
+        if received - paused_at >= 64 * 1024 {
+            paused_at = received;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+
+    assert_eq!(received, SIZE);
+    assert!(
+        started.elapsed() > Duration::from_millis(2000),
+        "slow enough"
+    );
+    driver.abort();
 }
 
 /// Stalls the client's half of the handshake, which keeps it in progress on the server.

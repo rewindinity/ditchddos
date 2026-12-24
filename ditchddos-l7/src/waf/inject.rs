@@ -157,15 +157,21 @@ fn decode_numeric_entities(input: &[u8]) -> Option<Vec<u8>> {
 /// Lower case, `/* … */` and control characters as one space, and runs of whitespace (including
 /// `+`, which form encoding uses for a space) as one space.
 fn normalize(decoded: &[u8]) -> Vec<u8> {
+    folded(decoded, true)
+}
+
+fn collapse_spaces(decoded: &[u8]) -> Vec<u8> {
+    folded(decoded, false)
+}
+
+fn folded(decoded: &[u8], drop_comments: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(decoded.len());
     let mut index = 0;
     let mut last_space = false;
     while index < decoded.len() {
         let byte = decoded[index];
-        if byte == b'/' && decoded.get(index + 1) == Some(&b'*') {
-            let end = decoded[index + 2..]
-                .windows(2)
-                .position(|pair| pair == b"*/")
+        if drop_comments && byte == b'/' && decoded.get(index + 1) == Some(&b'*') {
+            let end = memchr::memmem::find(&decoded[index + 2..], b"*/")
                 .map_or(decoded.len(), |at| index + 2 + at + 2);
             index = end;
             if !last_space {
@@ -199,6 +205,41 @@ pub fn scan(raw: &[u8], kind: InjectionKind) -> Option<&'static str> {
 pub(crate) struct Prepared<'a> {
     decoded: Cow<'a, [u8]>,
     normalized: Vec<u8>,
+    /// Only for a value with a comment.
+    uncommented: Option<Vec<u8>>,
+}
+
+/// The value with only the marks of its comments taken out. A comment hides nothing in HTML or
+/// inside an SQL string, and MySQL runs what `/*! … */` holds.
+pub(super) fn uncommented(decoded: &[u8]) -> Option<Vec<u8>> {
+    memchr::memmem::find(decoded, b"/*")?;
+    let mut out = Vec::with_capacity(decoded.len());
+    let mut rest = decoded;
+    while let Some((&byte, tail)) = rest.split_first() {
+        if let Some(inner) = rest.strip_prefix(b"/*") {
+            out.push(b' ');
+            rest = inner;
+            if let Some(version) = inner.strip_prefix(b"!").or_else(|| {
+                inner
+                    .strip_prefix(b"M!")
+                    .or_else(|| inner.strip_prefix(b"m!"))
+            }) {
+                let digits = version
+                    .iter()
+                    .take(6)
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                rest = &version[digits..];
+            }
+        } else if let Some(after) = rest.strip_prefix(b"*/") {
+            out.push(b' ');
+            rest = after;
+        } else {
+            out.push(byte);
+            rest = tail;
+        }
+    }
+    Some(collapse_spaces(&out))
 }
 
 /// `None` for a value no rule can match.
@@ -208,9 +249,11 @@ pub(crate) fn prepare(raw: &[u8]) -> Option<Prepared<'_>> {
     }
     let decoded = fully_decoded(raw, Leniency::Lenient);
     let normalized = normalize(&decoded);
+    let uncommented = uncommented(&decoded);
     Some(Prepared {
         decoded,
         normalized,
+        uncommented,
     })
 }
 
@@ -220,13 +263,18 @@ impl Prepared<'_> {
             InjectionKind::Sqli => &*SQLI,
             InjectionKind::Xss => &*XSS,
         };
-        if let Some(rule) = matcher.first(&self.normalized) {
+        let forms = |normalized: &[u8], uncommented: Option<&Vec<u8>>| {
+            matcher
+                .first(normalized)
+                .or_else(|| uncommented.and_then(|text| matcher.first(text)))
+        };
+        if let Some(rule) = forms(&self.normalized, self.uncommented.as_ref()) {
             return Some(rule);
         }
         if kind == InjectionKind::Xss
             && let Some(entities) = decode_numeric_entities(&self.decoded)
         {
-            return matcher.first(&normalize(&entities));
+            return forms(&normalize(&entities), uncommented(&entities).as_ref());
         }
         None
     }
@@ -267,6 +315,13 @@ mod tests {
             ),
             ("1 from information_schema.tables", "sqli-schema"),
             ("%2527%2520or%25201%253D1", "sqli-tautology"),
+            ("/*' or 1=1-- -", "sqli-tautology"),
+            ("1 /*!union*/ /*!select*/ 1,2", "sqli-union"),
+            (
+                "1/*!50000union*//*!50000all*//*M!100201select*/1,2",
+                "sqli-union",
+            ),
+            ("/*x*/' or 1=1/*", "sqli-tautology"),
         ] {
             assert_eq!(sqli(value), Some(rule), "{value}");
         }
@@ -287,6 +342,10 @@ mod tests {
             "email%40example.com",
             "\"quoted\" title",
             "a-b_c.d/e",
+            "image/*,*/*;q=0.8",
+            "cp src/* 'my docs'/*",
+            "/* union rules: select a size, or 2 */ see page 3",
+            "/* TODO: don't drop; tables */ int x = 1;",
         ] {
             assert_eq!(sqli(value), None, "{value}");
         }
@@ -310,6 +369,9 @@ mod tests {
             ("x\" autofocus onfocus=alert`1`", "xss-dom"),
             ("data:text/html,<b>hi</b>", "xss-uri"),
             ("%253Cscript%253E", "xss-script"),
+            ("/*<script>alert(1)</script>", "xss-script"),
+            ("/* a */<img src=x/*onerror=alert(1)>", "xss-handler"),
+            ("/*&#x6a;avascript:void(0)", "xss-uri"),
         ] {
             assert_eq!(xss(value), Some(rule), "{value}");
         }
@@ -327,6 +389,8 @@ mod tests {
             "price: 10",
             "the scripture",
             "<b>bold</b>",
+            "/* width: 10px */ .a > .b { color: red }",
+            "text/*;q=0.5, */*",
             "R&D department",
         ] {
             assert_eq!(xss(value), None, "{value}");

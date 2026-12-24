@@ -1,10 +1,13 @@
-use crate::config::{DitchConfig, DomainConfig, DomainIndex, OfferedChallenges};
+use crate::config::{ConfigEngine, DitchConfig, DomainConfig, DomainIndex, OfferedChallenges};
 use crate::metrics::{DomainMetrics, metrics};
 use crate::optimization::CacheRules;
+use crate::under_attack::UnderAttack;
 use arc_swap::ArcSwapOption;
 use ip_network::IpNetwork;
+use std::cell::RefCell;
 use std::fmt;
 use std::net::IpAddr;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// A per-domain handle that one component keeps here, so a request reaches it without a lookup by
@@ -33,6 +36,70 @@ impl<O, T> Slot<O, T> {
     pub(crate) fn set(&self, owner: &Arc<O>, value: T) {
         let _ = self.cell.set((Arc::downgrade(owner), value));
     }
+
+    fn value(&self) -> Option<&T> {
+        self.cell.get().map(|(_, value)| value)
+    }
+}
+
+/// A slot's value for as long as a request needs it, reached through the request's own runtime
+/// handle, so that taking it writes no reference count that every worker shares.
+pub(crate) enum Held<O: 'static, T: 'static> {
+    InSlot {
+        runtime: RuntimeHandle,
+        domain: usize,
+        slot: fn(&DomainRuntime) -> &Slot<O, Arc<T>>,
+    },
+    Own(Arc<T>),
+}
+
+impl<O, T> Held<O, T> {
+    /// `find` looks the value up by name when the slot is empty; one another instance filled is
+    /// left alone.
+    pub(crate) fn new(
+        runtime: &RuntimeHandle,
+        domain: usize,
+        owner: &Arc<O>,
+        slot: fn(&DomainRuntime) -> &Slot<O, Arc<T>>,
+        find: impl FnOnce(&DomainConfig) -> Arc<T>,
+    ) -> Option<Self> {
+        let (config, domain_runtime) = runtime.domain(domain)?;
+        let cell = slot(domain_runtime);
+        if cell.get(owner).is_none() {
+            let found = find(config);
+            cell.set(owner, Arc::clone(&found));
+            if cell.get(owner).is_none() {
+                return Some(Self::Own(found));
+            }
+        }
+        Some(Self::InSlot {
+            runtime: runtime.clone(),
+            domain,
+            slot,
+        })
+    }
+
+    pub(crate) fn arc(&self) -> &Arc<T> {
+        match self {
+            Self::InSlot {
+                runtime,
+                domain,
+                slot,
+            } => runtime
+                .domain(*domain)
+                .and_then(|(_, runtime)| slot(runtime).value())
+                .expect("a slot is never emptied"),
+            Self::Own(value) => value,
+        }
+    }
+}
+
+impl<O, T> Deref for Held<O, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.arc()
+    }
 }
 
 /// What a domain needs on every request, resolved once per configuration and on first use.
@@ -44,6 +111,7 @@ pub(crate) struct DomainRuntime {
     offered_challenges: OnceLock<OfferedChallenges>,
     redirects: OnceLock<crate::edge::Redirects>,
     adaptive: OnceLock<crate::adaptive::DomainGuard>,
+    signatures: OnceLock<Arc<crate::waf::signatures::DomainState>>,
     pub(crate) detector: crate::notify::DetectorSlot,
     pub(crate) telemetry: crate::telemetry::TallySlot,
     pub(crate) upstreams: crate::proxy::UpstreamSlot,
@@ -76,6 +144,15 @@ impl DomainRuntime {
     ) -> &crate::adaptive::DomainGuard {
         self.adaptive
             .get_or_init(|| crate::adaptive::DomainGuard::new(config, domain))
+    }
+
+    /// Kept by name in the process-wide signatures, which drop a domain only with the setting that
+    /// brings another configuration.
+    pub(crate) fn signatures(
+        &self,
+        find: impl FnOnce() -> Arc<crate::waf::signatures::DomainState>,
+    ) -> &crate::waf::signatures::DomainState {
+        self.signatures.get_or_init(find)
     }
 
     pub(crate) fn offered_challenges(&self, domain: &DomainConfig) -> OfferedChallenges {
@@ -139,15 +216,92 @@ impl ConfigRuntime {
     }
 }
 
+/// The runtime a request runs under. Each worker thread keeps its own, so that taking one for a
+/// request does not make every core write the same reference count.
+#[derive(Clone, Debug)]
+pub(crate) struct RuntimeHandle(Arc<Resolved>);
+
+#[derive(Debug)]
+struct Resolved {
+    runtime: Arc<ConfigRuntime>,
+    /// The snapshot `runtime` was derived from.
+    base: Arc<DitchConfig>,
+    generation: u64,
+    /// `None` outside the request path, where nothing looks a handle up again.
+    cache: Option<Arc<RuntimeCache>>,
+}
+
+impl RuntimeHandle {
+    pub(crate) fn detached(runtime: ConfigRuntime) -> Self {
+        Self(Arc::new(Resolved {
+            base: Arc::clone(runtime.config()),
+            runtime: Arc::new(runtime),
+            generation: 0,
+            cache: None,
+        }))
+    }
+
+    /// The configuration before Under Attack tightened it.
+    pub(crate) fn base(&self) -> &Arc<DitchConfig> {
+        &self.0.base
+    }
+}
+
+impl Deref for RuntimeHandle {
+    type Target = ConfigRuntime;
+
+    fn deref(&self) -> &ConfigRuntime {
+        &self.0.runtime
+    }
+}
+
+thread_local! {
+    static LAST: RefCell<Option<RuntimeHandle>> = const { RefCell::new(None) };
+}
+
 /// One runtime per configuration snapshot, built once however many workers miss at the same time.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct RuntimeCache {
     current: ArcSwapOption<ConfigRuntime>,
     building: Mutex<()>,
 }
 
 impl RuntimeCache {
-    pub(crate) fn for_config(
+    pub(crate) fn current(
+        self: &Arc<Self>,
+        engine: &ConfigEngine,
+        under_attack: &UnderAttack,
+    ) -> RuntimeHandle {
+        let base = engine.load();
+        // Read before the derivation, so a handle is never older than its tag.
+        let generation = under_attack.generation();
+        LAST.with_borrow_mut(|last| {
+            if let Some(handle) = last
+                && Arc::ptr_eq(&handle.0.base, &base)
+                && handle.0.generation == generation
+                && handle
+                    .0
+                    .cache
+                    .as_ref()
+                    .is_some_and(|cache| Arc::ptr_eq(cache, self))
+            {
+                return handle.clone();
+            }
+            let config = under_attack.derive(&base);
+            // Under Attack only tightens domains, so the base snapshot's index fits.
+            let runtime = self.for_config(&config, || engine.domain_index(&base));
+            let handle = RuntimeHandle(Arc::new(Resolved {
+                runtime,
+                base: Arc::clone(&base),
+                generation,
+                cache: Some(Arc::clone(self)),
+            }));
+            *last = Some(handle.clone());
+            handle
+        })
+    }
+
+    fn for_config(
         &self,
         config: &Arc<DitchConfig>,
         index: impl FnOnce() -> Arc<DomainIndex>,

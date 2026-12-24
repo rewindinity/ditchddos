@@ -61,6 +61,11 @@ bytes in the path, the query (`inspect_query`), cookies (`inspect_cookies`) and 
 `extra_targets` adds files of your own to the built-in list. Each finding has its own rule ID
 (`lfi-traversal`, `lfi-target`, `lfi-wrapper`, `lfi-nul`) in logs and metrics.
 
+With body inspection on, here or in the SQL injection and XSS filters below, a form body that cannot
+be inspected is refused: a compressed one with `415` (`body:encoded`), and one that stops before the
+filters have seen their share with `408` (`body:slow`). The client has `limits.read_timeout_ms` (30
+seconds if that is `0`) and a second more for every 4 KiB that arrive.
+
 ## SQL injection, XSS and User-Agent rules
 
 `waf.path_filter.sqli` and `waf.path_filter.xss` are off by default, since their patterns can appear

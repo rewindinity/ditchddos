@@ -31,7 +31,7 @@ const INCIDENT_ONE_IN: u32 = 4;
 const INCIDENT_MAX_PPS: u64 = 2_000;
 
 const RESERVOIR: usize = 2_000;
-/// The kinds of packet kept apart, past which new ones are left out.
+/// The kinds of packet kept apart, past which a new one takes the place of the rarest.
 const MAX_CLASSES: usize = 256;
 const MIN_INCIDENT_SAMPLES: usize = 500;
 /// Fewer normal packets of a kind than this say nothing about what a signature would hit.
@@ -247,6 +247,8 @@ struct Reservoir {
     items: Vec<Sample>,
     seen: u64,
     state: u64,
+    /// The samples of this kind, and those of the kinds it took the place of.
+    rank: u64,
 }
 
 impl Reservoir {
@@ -272,10 +274,22 @@ type Classes = BTreeMap<(u32, Class), Reservoir>;
 
 fn add(classes: &mut Classes, sample: Sample) {
     let key = (sample.profile, sample.class());
+    let mut inherited = 0;
     if classes.len() >= MAX_CLASSES && !classes.contains_key(&key) {
-        return;
+        // A flood of made-up protocols and flags must not keep out the kind that matters. With the
+        // rank handed on, one that holds more than 1/MAX_CLASSES of the samples stays for good.
+        let rarest = classes.iter().min_by_key(|(_, held)| held.rank);
+        if let Some((rarest, rank)) = rarest.map(|(key, held)| (*key, held.rank)) {
+            classes.remove(&rarest);
+            inherited = rank;
+        }
     }
-    classes.entry(key).or_default().add(sample);
+    let class = classes.entry(key).or_insert_with(|| Reservoir {
+        rank: inherited,
+        ..Reservoir::default()
+    });
+    class.rank += 1;
+    class.add(sample);
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -307,18 +321,38 @@ fn combinations(usable: &[usize], size: usize) -> Vec<Vec<usize>> {
     out
 }
 
+/// The most common values of up to [`MAX_FIELDS`] fields taken together, and how often they occur.
+fn most_common(samples: &[Sample], fields: &[usize]) -> ([u64; MAX_FIELDS], usize) {
+    let mut counts: HashMap<[u64; MAX_FIELDS], usize> = HashMap::new();
+    for sample in samples {
+        let mut values = [0; MAX_FIELDS];
+        for (value, index) in values.iter_mut().zip(fields) {
+            *value = field(&sample.words, *index);
+        }
+        *counts.entry(values).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, count)| *count)
+        .unwrap_or_default()
+}
+
 /// The fewest fields whose most common value covers 80 % of the attack's packets of a class, from
 /// many sources, and at most 1 % of the normal ones.
 fn find(class: Class, incident: &[Sample], normal: &[&Sample]) -> Option<Found> {
     if incident.len() < MIN_INCIDENT_SAMPLES {
         return None;
     }
+    #[allow(clippy::cast_precision_loss)]
+    let coverage_of = |count: usize| count as f64 / incident.len() as f64;
     let usable: Vec<usize> = (0..FIELDS.len())
         .filter(|index| match *index {
             FIELD_WINDOW => class.proto == IPPROTO_TCP,
             3 | FIELD_DEST_PORT => matches!(class.proto, IPPROTO_TCP | IPPROTO_UDP),
             _ => true,
         })
+        // Fields that vary by themselves vary in every combination too.
+        .filter(|index| coverage_of(most_common(incident, &[*index]).1) >= MIN_COVERAGE)
         .collect();
     for size in 1..=MAX_FIELDS {
         let mut best: Option<Found> = None;
@@ -327,22 +361,8 @@ fn find(class: Class, incident: &[Sample], normal: &[&Sample]) -> Option<Found> 
             if combo == [FIELD_DEST_PORT] || (combo.contains(&5) && combo.contains(&6)) {
                 continue;
             }
-            let mut counts: HashMap<Vec<u64>, usize> = HashMap::new();
-            for sample in incident {
-                *counts
-                    .entry(
-                        combo
-                            .iter()
-                            .map(|index| field(&sample.words, *index))
-                            .collect(),
-                    )
-                    .or_default() += 1;
-            }
-            let Some((values, count)) = counts.into_iter().max_by_key(|(_, count)| *count) else {
-                continue;
-            };
-            #[allow(clippy::cast_precision_loss)]
-            let coverage = count as f64 / incident.len() as f64;
+            let (values, count) = most_common(incident, &combo);
+            let coverage = coverage_of(count);
             if coverage < MIN_COVERAGE
                 || best.as_ref().is_some_and(|best| best.coverage >= coverage)
             {
@@ -469,11 +489,8 @@ pub(super) fn status(maps: &StageMaps) -> Result<Vec<SignatureStatus>, XdpError>
 }
 
 /// Looks for one signature in each class of the incident's samples that has none yet.
-fn mine(state: &State) -> Vec<(SignatureCell, Found)> {
+fn mine(normal: &Classes, incident: &Classes) -> Vec<(SignatureCell, Found)> {
     let mut found = Vec::new();
-    let State {
-        normal, incident, ..
-    } = state;
     for ((profile, class), samples) in incident {
         // A signature for the host applies to every target as well, so all their traffic counts.
         let baseline: Vec<&Sample> = normal
@@ -613,7 +630,14 @@ impl Miner {
         }
         if hot && now_ns.saturating_sub(self.mined_ns) >= MINE_EVERY_NS {
             self.mined_ns = now_ns;
-            for (cell, found) in mine(&state) {
+            // Only this task touches the samples, and the panel must not wait for the search.
+            let normal = std::mem::take(&mut state.normal);
+            let incident = std::mem::take(&mut state.incident);
+            drop(state);
+            let signatures = mine(&normal, &incident);
+            state = self::state();
+            (state.normal, state.incident) = (normal, incident);
+            for (cell, found) in signatures {
                 Self::add_signature(maps, &mut state, config, cell, &found, now, until_ns)?;
             }
         }
@@ -796,6 +820,28 @@ mod tests {
         assert!(hits(&flood(3)));
         assert!(!usual.iter().any(|sample| hits(sample)));
         assert_eq!(SignatureCell::from_bytes(&cell.to_bytes()), cell);
+    }
+
+    #[test]
+    fn made_up_protocols_do_not_keep_the_flood_out_of_the_samples() {
+        let mut classes = Classes::new();
+        let noise = |n: usize| {
+            let mut sample = normal(n);
+            sample.words[0][0] = (n % 256) as u8;
+            sample.words[0][1] = 0;
+            sample.profile = (n / 256 % 4) as u32;
+            sample
+        };
+        for n in 0..MAX_CLASSES * 4 {
+            add(&mut classes, noise(n));
+        }
+        for n in 0..4_000 {
+            add(&mut classes, noise(n));
+            add(&mut classes, flood(n));
+        }
+        assert_eq!(classes.len(), MAX_CLASSES);
+        let kept = classes.get(&(0, SYN)).map_or(0, |held| held.items.len());
+        assert!(kept >= MIN_INCIDENT_SAMPLES, "{kept}");
     }
 
     #[test]

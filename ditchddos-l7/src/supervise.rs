@@ -135,6 +135,30 @@ pub fn spawn_watchdog() -> Option<JoinHandle<()>> {
     }))
 }
 
+/// Bumped every half a minute; each worker thread collects its own heap when it next has nothing to
+/// do, as no other thread can.
+static TRIMS: AtomicU64 = AtomicU64::new(0);
+
+/// Kernels that back every large mapping with huge pages would nearly double the node's memory.
+#[cfg(target_os = "linux")]
+pub fn avoid_huge_pages() {
+    // SAFETY: prctl with these arguments only sets a flag of this process.
+    unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn avoid_huge_pages() {}
+
+/// Whether this thread should collect its heap: once after each bump.
+pub fn collect_is_due() -> bool {
+    thread_local! {
+        static SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let trims = TRIMS.load(Ordering::Relaxed);
+    SEEN.replace(trims) != trims
+}
+
+/// For the C libraries, which allocate with glibc; Rust code uses mimalloc.
 /// glibc gives each new thread an arena of its own, up to eight per core, and a flood brings
 /// many blocking-pool threads; what their arenas free stays scattered in them, out of reach of
 /// a trim. One arena per core measured no slower than the default. An operator's
@@ -167,6 +191,7 @@ pub fn spawn_memory_trim() {
         .spawn(|| {
             loop {
                 std::thread::sleep(EVERY);
+                TRIMS.fetch_add(1, Ordering::Relaxed);
                 // SAFETY: both only read the allocator's statistics or release its free pages.
                 let free = unsafe { libc::mallinfo2() }.fordblks;
                 if free > FREE_ABOVE {

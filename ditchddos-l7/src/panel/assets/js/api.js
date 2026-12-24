@@ -80,6 +80,7 @@ export const api = {
   logs: (filters) => request("GET", `logs?${new URLSearchParams(filters)}`),
 
   domains: () => request("GET", "domains"),
+  domain: (name) => request("GET", `domains/${segment(name)}`),
   createDomain: (domain, certificate) =>
     request("POST", "domains", { json: certificate ? { domain, certificate } : { domain } }),
   updateDomain: (name, domain, revision) =>

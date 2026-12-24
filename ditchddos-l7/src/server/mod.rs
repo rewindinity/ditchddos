@@ -10,7 +10,7 @@ pub(crate) mod live;
 pub(crate) use limits::{ClientDescriptor, client_descriptor, descriptors};
 pub mod metadata;
 mod proxy_protocol;
-mod quic;
+pub(crate) mod quic;
 pub(crate) mod runtime;
 mod tcp;
 

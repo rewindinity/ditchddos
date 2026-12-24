@@ -438,22 +438,24 @@ impl DefaultL7Handler {
             return (response, enforcement.decision, Source::Challenge);
         }
 
+        // What few requests need is boxed below: its room would otherwise be part of every request.
         // Answers to challenges never reach the backend, so they do not count as allowed traffic.
         let verifying = WafDecision::new(CHALLENGE_VERIFY_RULE_ID, WafVerdict::Challenge(None));
         match req.uri().path() {
             VERIFY_POW_PATH => {
-                let response = self.waf.verify_pow(req, &ctx).await;
+                let response = Box::pin(self.waf.verify_pow(req, &ctx)).await;
                 return (response, Some(verifying), Source::Challenge);
             }
             VERIFY_CAPTCHA_PATH => {
-                let response = self.waf.verify_captcha(&self.turnstile, req, &ctx).await;
+                let response = Box::pin(self.waf.verify_captcha(&self.turnstile, req, &ctx)).await;
                 return (response, Some(verifying), Source::Challenge);
             }
             _ => {}
         }
 
         if let Some(domain) = ctx.domain()
-            && let Err(refused) = crate::access::check(&mut req, &ctx, domain).await
+            && domain.access.mode != crate::config::AccessMode::Off
+            && let Err(refused) = Box::pin(crate::access::check(&mut req, &ctx, domain)).await
         {
             let (response, decision) = *refused;
             return (response, Some(decision), Source::Challenge);
@@ -510,13 +512,14 @@ impl DefaultL7Handler {
             }
         };
 
-        let mut req = match crate::apiguard::inspect_body(req, &ctx).await {
-            Ok(req) => req,
-            Err(refused) => {
-                let (response, decision) = *refused;
-                return (response, Some(decision), Source::Error);
-            }
-        };
+        let mut req =
+            match crate::apiguard::inspect_body(req, &ctx, enforcement.decision.as_ref()).await {
+                Ok(req) => req,
+                Err(refused) => {
+                    let (response, decision) = *refused;
+                    return (response, Some(decision), Source::Error);
+                }
+            };
 
         if let Some(edge) = edge {
             if let Some(answer) = edge.answer(&req) {
@@ -554,7 +557,7 @@ impl DefaultL7Handler {
                 let check = self.tunnel_check(live, &req, &ctx);
                 req.extensions_mut().insert(check);
             }
-            self.proxy.forward(req, &ctx).await
+            Box::pin(self.proxy.forward(req, &ctx)).await
         } else {
             execute_optimized_request(req, &ctx, &self.proxy, &self.static_host, &self.cache).await
         };
@@ -645,15 +648,10 @@ async fn dispatch(
         return acme_response;
     }
 
-    let base = config_engine.snapshot();
-    let config = under_attack.derive(&base);
-    // Under Attack only tightens domains, so the base snapshot's index fits the derived one.
-    let runtime = shared
-        .runtimes
-        .for_config(&config, || config_engine.domain_index(&base));
+    let runtime = shared.runtimes.current(config_engine, under_attack);
     let domain_index = runtime.domain_index(&host);
     // Under Attack never changes the listeners, and the resolver caches by the base snapshot.
-    let Ok(client) = resolver.resolve(&connection, req.headers(), &base) else {
+    let Ok(client) = resolver.resolve(&connection, req.headers(), runtime.base()) else {
         return plain_status_response(StatusCode::BAD_REQUEST, "Unreadable forwarding header\n");
     };
 

@@ -3,7 +3,7 @@ use crate::config::{ConfigEngine, DitchConfig, QuicLimits};
 use crate::metrics::{KeyExchange, Protocol, metrics};
 use crate::server::connection::{MAX_SEND_PIECE, PaceMeter, SendLimits};
 use crate::server::handler::{BodyError, ReqBody, dispatch_request};
-use crate::server::limits::HandshakeGuard;
+use crate::server::limits::{HandshakeGuard, Pressure};
 use crate::server::metadata::ConnectionMetadata;
 use crate::server::tcp::{Listening, wait_for_shutdown};
 use crate::tls::{NegotiatedAlpn, QuicHandshakeMetadata};
@@ -16,9 +16,11 @@ use http_body_util::BodyExt;
 use quinn::VarInt;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tracing::{debug, trace};
 
 const KEEP_ALIVE_HEADER: HeaderName = HeaderName::from_static("keep-alive");
@@ -26,6 +28,110 @@ const PROXY_CONNECTION_HEADER: HeaderName = HeaderName::from_static("proxy-conne
 
 const MIN_UNI_STREAMS: u32 = 3;
 const H3_EXCESSIVE_LOAD: u32 = 0x107;
+
+/// What a client may have sent on one connection that nothing has read yet. h3 never reads the
+/// QPACK streams, so without this each of them could hold a whole stream window. One stream keeps
+/// quinn's own 1.25 MB, and twice HTTP/2's window fits two such uploads.
+const RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+/// What one connection may hold for a client until it is acknowledged, so also the most one round
+/// trip carries: a large download at 100 ms measured 226 Mbit/s. Linux lets a TCP socket's send
+/// buffer grow as far.
+const SEND_WINDOW: u64 = 4 * 1024 * 1024;
+
+/// Bounds the memory one connection can take; quinn's receive window is unlimited by default.
+/// HTTP/3 has no use for datagrams here, and nothing would ever read them.
+pub(crate) fn bound_memory(transport: &mut quinn::TransportConfig) {
+    transport
+        .receive_window(VarInt::from_u32(RECEIVE_WINDOW))
+        .send_window(SEND_WINDOW)
+        .datagram_receive_buffer_size(None);
+}
+
+/// How long the last frames to a client that takes nothing may hold up a close.
+const GRACEFUL_CLOSE: Duration = Duration::from_secs(1);
+
+/// The requests in flight on one connection and when the last one ended.
+struct Requests {
+    opened: Instant,
+    in_flight: AtomicUsize,
+    /// Milliseconds after `opened`.
+    last_ended: AtomicU64,
+}
+
+impl Requests {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            opened: Instant::now(),
+            in_flight: AtomicUsize::new(0),
+            last_ended: AtomicU64::new(0),
+        })
+    }
+
+    fn begin(self: &Arc<Self>) -> InFlight {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        InFlight(Arc::clone(self))
+    }
+
+    /// Since when no request has been in flight, or `None` while one is.
+    fn idle_since(&self) -> Option<Instant> {
+        (self.in_flight.load(Ordering::Acquire) == 0)
+            .then(|| self.opened + Duration::from_millis(self.last_ended.load(Ordering::Acquire)))
+    }
+}
+
+struct InFlight(Arc<Requests>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        // At least 1: 0 means that no request has ended.
+        let ended = u64::try_from(self.0.opened.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.0.last_ended.fetch_max(ended, Ordering::AcqRel);
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Resolves once the connection has had no request in flight for `limit`, or for half of it while
+/// open connections are near the budget. A response ends for us when quinn has taken it, so a
+/// client still receiving one is given until no part of it has been sent for a quarter of `limit`.
+async fn idle_too_long(
+    connection: quinn::Connection,
+    requests: Arc<Requests>,
+    pressure: Arc<Pressure>,
+    limit: Duration,
+) {
+    if limit.is_zero() {
+        return std::future::pending().await;
+    }
+    let mut sent = None;
+    loop {
+        let Some(since) = requests.idle_since() else {
+            sent = None;
+            tokio::time::sleep(limit / 2).await;
+            continue;
+        };
+        let allowed = if pressure.is_on() { limit / 2 } else { limit };
+        if since.elapsed() < allowed {
+            // Woken halfway too, to notice pressure that has begun since.
+            let half = since + limit / 2;
+            let next = if half > Instant::now() {
+                half
+            } else {
+                since + allowed
+            };
+            sent = None;
+            tokio::time::sleep_until(next).await;
+            continue;
+        }
+        let now_sent = connection.stats().frame_tx.stream;
+        if since == requests.opened || sent == Some(now_sent) {
+            return;
+        }
+        sent = Some(now_sent);
+        tokio::time::sleep(limit / 4).await;
+    }
+}
 
 /// `MAX_STREAMS` can only grow, so the handshake offers the lowest count any domain allows and
 /// [`serve_quic_connection`] raises it once SNI names the domain.
@@ -45,6 +151,7 @@ fn bidi_streams_for(engine: &ConfigEngine, config: &Arc<DitchConfig>, sni: Optio
 
 fn transport_config(limits: &QuicLimits, bidi_streams: u32) -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
+    bound_memory(&mut transport);
     transport
         .max_concurrent_bidi_streams(VarInt::from_u32(bidi_streams))
         .max_concurrent_uni_streams(VarInt::from_u32(
@@ -110,8 +217,10 @@ pub(crate) async fn run_h3_udp_listener(
                 let config = shared.config_engine.snapshot();
                 let limits = &config.listeners;
                 let trusted = shared.resolver.is_trusted(&config, peer_addr.ip());
-                if !trusted && !shared.limiter.has_room(peer_addr.ip(), limits) {
-                    trace!(%peer_addr, "Refusing a QUIC connection over the per-IP limit");
+                if shared.limiter.quic_is_full(limits)
+                    || (!trusted && !shared.limiter.has_room(peer_addr.ip(), limits))
+                {
+                    trace!(%peer_addr, "Refusing a QUIC connection over the connection limits");
                     incoming.refuse();
                     continue;
                 }
@@ -172,7 +281,7 @@ async fn serve_quic_connection(
     ) {
         Ok(slot) => slot,
         Err(refusal) => {
-            trace!(%peer_addr, ?refusal, "Closing a QUIC connection over the per-IP limit");
+            trace!(%peer_addr, ?refusal, "Closing a QUIC connection over the connection limits");
             quic_conn.close(VarInt::from_u32(H3_EXCESSIVE_LOAD), b"too many connections");
             return;
         }
@@ -200,6 +309,7 @@ async fn serve_quic_connection(
     };
 
     let head_limit = config.listeners.http2.max_header_list_size;
+    let idle_limit = Duration::from_secs(config.listeners.http2.idle_timeout_secs);
     let streams = bidi_streams_for(&shared.config_engine, &config, sni.as_deref());
     if streams > initial_bidi_streams(&config) {
         quic_conn.set_max_concurrent_bi_streams(VarInt::from_u32(streams));
@@ -227,24 +337,43 @@ async fn serve_quic_connection(
 
     // The same head limit as HTTP/2: decoded by h3 itself, and on the encoded frame, with room
     // for QPACK's overhead, before h3 buffers it.
-    let limited = LimitedConnection::new(quic_conn, u64::from(head_limit) * 2);
-    let mut h3_conn: h3::server::Connection<LimitedConnection, Bytes> = match h3::server::builder()
-        .max_field_section_size(u64::from(head_limit))
-        .build(limited)
-        .await
-    {
-        Ok(conn) => conn,
-        Err(err) => {
+    let limited = LimitedConnection::new(quic_conn.clone(), u64::from(head_limit) * 2);
+    let mut builder = h3::server::builder();
+    builder.max_field_section_size(u64::from(head_limit));
+    // h3 opens its own streams first, which waits for as long as the client allows it none.
+    let built = tokio::time::timeout(shared.handshake_timeout, builder.build(limited)).await;
+    let mut h3_conn: h3::server::Connection<LimitedConnection, Bytes> = match built {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(err)) => {
             debug!(%peer_addr, error = ?err, "Failed to initialize HTTP/3 connection");
             return;
         }
+        Err(_) => {
+            debug!(%peer_addr, "Timed out opening the HTTP/3 control streams");
+            quic_conn.close(VarInt::from_u32(H3_EXCESSIVE_LOAD), b"no streams allowed");
+            return;
+        }
     };
+
+    let requests = Requests::new();
+    let idle = idle_too_long(
+        quic_conn,
+        Arc::clone(&requests),
+        slot.pressure(),
+        idle_limit,
+    );
+    tokio::pin!(idle);
 
     loop {
         tokio::select! {
             biased;
             _ = wait_for_shutdown(conn_shutdown) => {
-                let _ = h3_conn.shutdown(0).await;
+                let _ = tokio::time::timeout(GRACEFUL_CLOSE, h3_conn.shutdown(0)).await;
+                break;
+            }
+            () = &mut idle => {
+                trace!(%peer_addr, "Closing an idle HTTP/3 connection");
+                let _ = tokio::time::timeout(GRACEFUL_CLOSE, h3_conn.shutdown(0)).await;
                 break;
             }
             accepted = h3_conn.accept() => {
@@ -253,8 +382,10 @@ async fn serve_quic_connection(
                         let meta = Arc::clone(&conn_meta);
                         let shared = shared.clone();
                         let live = Arc::clone(&live);
+                        let in_flight = requests.begin();
 
                         tokio::spawn(async move {
+                            let _in_flight = in_flight;
                             if let Err(err) = handle_h3_request(resolver, meta, live, shared).await {
                                 trace!(%peer_addr, error = ?err, "HTTP/3 request stream ended with error");
                             }

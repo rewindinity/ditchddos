@@ -37,7 +37,7 @@ impl Panel {
             },
             (&Method::GET, ["simulation"]) => reply(self.simulation_view(req.uri()).await),
             (&Method::POST, ["simulation"]) => match json_body(req).await {
-                Ok(start) => reply(self.start_simulation(start).await),
+                Ok(start) => reply(self.start_simulation(start, grant.is_some()).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
             (&Method::POST, ["simulation", "abort"]) => match json_body(req).await {
@@ -75,16 +75,16 @@ impl Panel {
                 let node = query_param(req.uri(), "node").unwrap_or_default();
                 reply(self.sync_preview(&node))
             }
-            (&Method::GET, ["xdp", "captures"]) => reply(Ok::<_, Refusal>(self.capture_view())),
+            (&Method::GET, ["xdp", "captures"]) => reply(self.capture_view().await),
             (&Method::POST, ["xdp", "captures"]) => match json_body(req).await {
-                Ok(request) => reply(self.start_capture(request)),
+                Ok(request) => reply(self.start_capture(request).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
             (&Method::GET, ["xdp", "captures", name]) => match self.capture_file(name).await {
                 Ok(bytes) => download(bytes, "application/vnd.tcpdump.pcap", name),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
-            (&Method::DELETE, ["xdp", "captures", name]) => reply(self.delete_capture(name)),
+            (&Method::DELETE, ["xdp", "captures", name]) => reply(self.delete_capture(name).await),
             (&Method::GET, ["xdp", "firewall"]) => reply(self.firewall_view().await),
             (&Method::PUT, ["xdp", "firewall"]) => match json_body(req).await {
                 Ok(update) => reply(self.update_firewall(update, peer.ip()).await),
@@ -112,7 +112,11 @@ impl Panel {
             ));
         }
         let bytes = serde_json::to_vec(document).map_err(Refusal::internal)?;
-        let endpoints = crate::apiguard::openapi::import(&bytes).map_err(Refusal::unprocessable)?;
+        let endpoints =
+            tokio::task::spawn_blocking(move || crate::apiguard::openapi::import(&bytes))
+                .await
+                .map_err(Refusal::internal)?
+                .map_err(Refusal::unprocessable)?;
         let count = endpoints.len();
         let name = name.to_owned();
         self.edit_config_noted(

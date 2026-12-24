@@ -148,14 +148,29 @@ let currentHash = "";
 let frame = null;
 let domainNames = [];
 let lastDomain = null;
+// Counts the views opened, so that one whose loading outlasts it knows it was left.
+let opened = 0;
+let hadSession = false;
+let redrawThemes = null;
 
 window.addEventListener("dirty", (event) => {
   unsaved = event.detail;
 });
 
+window.addEventListener("appearance-changed", () => redrawThemes?.());
+
+// An address typed or cut off by hand may hold a `%` that starts no valid sequence.
+function decoded(part) {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return part;
+  }
+}
+
 function parseHash() {
   const [first = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/");
-  const parts = rest.map(decodeURIComponent);
+  const parts = rest.map(decoded);
   if (first === "d" && parts[0]) {
     return { context: "domain", domain: parts[0], name: parts[1] || "overview", params: parts.slice(2) };
   }
@@ -187,7 +202,9 @@ function languagePicker({ save }) {
 function showLogin(message) {
   leaveView?.();
   leaveView = null;
+  opened += 1;
   frame = null;
+  for (const dialog of document.querySelectorAll("dialog")) dialog.remove();
   const values = { username: "", password: "", code: "" };
   const error = el("p.form-error", { role: "alert", hidden: !message }, message ?? "");
   const user = input("", (value) => { values.username = value; }, {
@@ -217,7 +234,7 @@ function showLogin(message) {
     try {
       const assertion = await getPasskey(await api.passkeySignInOptions());
       await sign(assertion);
-      await start();
+      await signedIn();
     } catch (err) {
       fail(err instanceof ApiError ? err.message : passkeyError(err));
     }
@@ -249,7 +266,7 @@ function showLogin(message) {
             error.hidden = true;
             try {
               await api.login(values.username, values.password, values.code);
-              await start();
+              await signedIn();
             } catch (err) {
               error.textContent = err.message;
               error.hidden = false;
@@ -349,7 +366,7 @@ function accountMenu(session) {
     choose({ theme }).catch(failure);
   }, t("Theme")));
   drawThemes();
-  window.addEventListener("appearance-changed", drawThemes);
+  redrawThemes = drawThemes;
   const name = session.user?.username ?? session.username ?? t("Account");
   const menu = el(
     "div.account-menu",
@@ -364,7 +381,9 @@ function accountMenu(session) {
         type: "button",
         onclick: async () => {
           await api.logout().catch(() => {});
-          showLogin();
+          // Nothing the pages kept in memory is left for whoever signs in next.
+          unsaved = false;
+          location.reload();
         },
       }, icon("bx-log-out"), el("span", t("Sign out"))),
     ),
@@ -522,7 +541,7 @@ function drawUnderAttack() {
 
 async function drawDomainState(frame, name) {
   try {
-    const view = (await api.domains()).find(({ domain }) => domain.domain === name);
+    const view = await api.domain(name);
     frame.paused = Boolean(view?.domain.waf?.paused);
   } catch {
     frame.paused = false;
@@ -579,6 +598,8 @@ function markCurrent(frame, name) {
 }
 
 async function route() {
+  opened += 1;
+  const generation = opened;
   let parsed = parseHash();
   const legacy = parsed.context === "global" ? LEGACY[parsed.name] : null;
   const redirect = legacy?.(parsed.params[0]);
@@ -606,6 +627,7 @@ async function route() {
     if (parsed.context === "domain") {
       lastDomain = parsed.domain;
       if (domainNames.length === 0) await loadDomainNames();
+      if (generation !== opened) return;
       drawDomainSidebar(frame, parsed.domain);
       drawDomainState(frame, parsed.domain);
     } else {
@@ -619,8 +641,10 @@ async function route() {
   drawCrumbs(frame, parsed, view[0]);
   drawUnderAttack();
 
-  const page = frame.page;
-  clear(page);
+  // Each view gets its own element: one still loading when it is left writes into nothing shown.
+  const page = el("div.page");
+  frame.page.replaceWith(page);
+  frame.page = page;
   document.title = parsed.context === "domain"
     ? `${view[1]} - ${parsed.domain} - DitchDDoS`
     : `${view[1]} - DitchDDoS`;
@@ -628,8 +652,14 @@ async function route() {
     ? { domain: parsed.domain, params: parsed.params }
     : parsed.params;
   try {
-    leaveView = (await view[3].render(page, argument)) ?? null;
+    const leave = (await view[3].render(page, argument)) ?? null;
+    if (generation !== opened) {
+      leave?.();
+      return;
+    }
+    leaveView = leave;
   } catch (err) {
+    if (generation !== opened) return;
     failure(err);
   }
   document.getElementById("content")?.focus({ preventScroll: true });
@@ -654,17 +684,25 @@ async function onHashChange() {
   await route();
 }
 
+// After a session ended in this tab, the pages may still hold what the last person saw.
+async function signedIn() {
+  if (hadSession) location.reload();
+  else await start();
+}
+
 async function start() {
   const session = await api.session();
   if (!session.signed_in) {
     showLogin();
     return;
   }
+  hadSession = true;
   frame = shell(session);
   currentHash = location.hash;
   if (session.user) keepInBrowser();
   else api.account().then((info) => adopt(info.appearance)).catch(() => {});
   await Promise.all([loadDomainNames(), loadNodeNames()]);
+  if (!frame) return;
   refreshUnderAttack();
   await route();
 }

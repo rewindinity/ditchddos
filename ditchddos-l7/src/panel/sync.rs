@@ -43,17 +43,15 @@ impl Panel {
         let state = self.load_sync().await?;
         let accepted = scopes::accepted(&config);
         let changed = state.changed_locally(&config, &accepted, &config.cluster.local_paths);
-        let current = serde_json::to_value(&*config).map_err(Refusal::internal)?;
         let held = match &state.held {
             Some(held) => {
-                let incoming = serde_json::to_value(&held.config).map_err(Refusal::internal)?;
                 let diff: Vec<serde_json::Value> = held
                     .scopes
                     .iter()
                     .map(|scope| {
                         json!({
                             "scope": scope,
-                            "changes": scopes::diff(&current, &incoming, *scope),
+                            "changes": scopes::held_changes(&config, held, &state, *scope),
                         })
                     })
                     .collect();
@@ -158,15 +156,8 @@ impl Panel {
         }
         let edit = self.context.engine.edit().await;
         let before = edit.current();
-        let merged = scopes::apply(
-            &before,
-            &held.config,
-            &taking,
-            &held.domain_scopes,
-            &mut state,
-            &held.source,
-        )
-        .map_err(Refusal::unprocessable)?;
+        let merged = scopes::apply_held(&before, &held, &taking, &mut state)
+            .map_err(Refusal::unprocessable)?;
         let rest: Vec<SyncScope> = held
             .scopes
             .iter()
@@ -224,7 +215,7 @@ impl Panel {
     }
 
     /// Refuses an edit of what this node takes from its sync source, unless it was promoted.
-    pub(super) fn check_managed(
+    pub(super) async fn check_managed(
         &self,
         before: &crate::config::DitchConfig,
         next: &crate::config::DitchConfig,
@@ -232,7 +223,7 @@ impl Panel {
         if before.cluster.accept.is_none() {
             return Ok(());
         }
-        let state = SyncState::load(&self.sync_file());
+        let state = self.load_sync().await?;
         match scopes::managed_change(before, next, &state) {
             Some(scope) => Err(Refusal::new(
                 StatusCode::CONFLICT,

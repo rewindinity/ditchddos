@@ -215,7 +215,7 @@ impl Panel {
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
             (&Method::POST, ["domains", name, "under-attack"]) => match json_body(req).await {
-                Ok(switch) => reply(self.switch_under_attack(Some(name), switch).await),
+                Ok(switch) => reply(self.switch_under_attack(Some(name), switch, grant).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
             (&Method::PUT, ["domains", name, "certificate"]) => {
@@ -254,7 +254,7 @@ impl Panel {
             }
             (&Method::GET, ["upstreams"]) => reply(Ok::<_, Refusal>(self.upstreams().await)),
             (&Method::PUT, ["domains", name, "tls"]) => match json_body(req).await {
-                Ok(update) => reply(self.update_tls_policy(name, update).await),
+                Ok(update) => reply(self.update_tls_policy(name, update, grant).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
             _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),

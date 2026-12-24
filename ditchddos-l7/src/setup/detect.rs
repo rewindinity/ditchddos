@@ -60,8 +60,19 @@ pub fn attach_command(pin_dir: &Path, interface: &str) -> String {
     if pin_dir == Path::new(DEFAULT_BPF_PIN_DIR) {
         format!("systemctl enable --now ditchddos-xdp@{interface}")
     } else {
-        format!("ditchddos-xdp -d {} attach {interface}", pin_dir.display())
+        let pin_dir = shell_word(&pin_dir.to_string_lossy());
+        format!("ditchddos-xdp -d {pin_dir} attach {interface}")
     }
+}
+
+/// The command is pasted into a root shell, while the service account can write the path.
+fn shell_word(raw: &str) -> String {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-+:@".contains(&byte);
+    if !raw.is_empty() && raw.bytes().all(plain) {
+        return raw.to_owned();
+    }
+    let quoted = crate::layout::without_controls(raw).replace('\'', r"'\''");
+    format!("'{quoted}'")
 }
 
 #[cfg(unix)]
@@ -174,6 +185,10 @@ mod tests {
         assert_eq!(
             attach_command(Path::new("/sys/fs/bpf/other"), "ens3"),
             "ditchddos-xdp -d /sys/fs/bpf/other attach ens3"
+        );
+        assert_eq!(
+            attach_command(Path::new("/x; reboot '\n#\x1b"), "ens3"),
+            r"ditchddos-xdp -d '/x; reboot '\''\n#\u{1b}' attach ens3"
         );
     }
 

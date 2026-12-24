@@ -29,7 +29,8 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
 The switch reaches every node at the next sync. It takes precedence over the global switch for this
 domain. The activity log records it as `Under Attack mode for shop.example: on for 1 h`.
 
-Reply: the body of `GET /api/under-attack`. Errors: `404` no such domain; `422` `for_secs` out of
+Reply: the body of `GET /api/under-attack`. A caller limited to some domains gets only `now` and
+`domains` with this domain's entry, without `active_on`. Errors: `404` no such domain; `422` `for_secs` out of
 range.
 
 ## Per-domain overrides

@@ -12,6 +12,12 @@ use std::time::{Duration, Instant};
 const MAX_TOKEN_BYTES: usize = 8 * 1024;
 const MAX_JWKS_BYTES: u64 = 256 * 1024;
 const JWKS_FRESH: Duration = Duration::from_secs(600);
+/// Keys whose set could not be fetched again for this long are no longer trusted, as the provider
+/// may have withdrawn them.
+const JWKS_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+/// Each key tried for a token without `kid` costs a signature check, and the client chooses to
+/// leave the `kid` out.
+const MAX_KEYS_TRIED: usize = 16;
 /// A token naming an unknown key fetches the set again, but not more often than this.
 const JWKS_RETRY: Duration = Duration::from_secs(30);
 
@@ -145,23 +151,58 @@ fn refresh_soon(url: &str) {
     }
 }
 
-fn find_key(url: &str, kid: Option<&str>) -> Option<PublicKey> {
+impl PublicKey {
+    fn fits(&self, alg: &str) -> bool {
+        matches!(
+            (alg, self),
+            ("RS256", Self::Rsa { .. }) | ("ES256", Self::P256(_))
+        )
+    }
+
+    fn verifies(&self, signed: &[u8], tag: &[u8]) -> bool {
+        match self {
+            Self::Rsa { n, e } => signature::RsaPublicKeyComponents { n, e }
+                .verify(&signature::RSA_PKCS1_2048_8192_SHA256, signed, tag)
+                .is_ok(),
+            Self::P256(point) => {
+                signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, point)
+                    .verify(signed, tag)
+                    .is_ok()
+            }
+        }
+    }
+}
+
+/// The key `kid` names, or without one every key that fits `alg`.
+fn find_keys(url: &str, kid: Option<&str>, alg: &str) -> Vec<PublicKey> {
     let fetched = JWKS.get(url);
     let stale = fetched
         .as_ref()
         .is_none_or(|fetched| fetched.at.elapsed() > JWKS_FRESH);
-    let key = fetched.as_ref().and_then(|fetched| {
-        fetched
-            .keys
-            .iter()
-            .find(|(id, _)| kid.is_none() || id.as_deref() == kid)
-            .map(|(_, key)| key.clone())
-    });
+    let keys: Vec<PublicKey> = fetched
+        .as_ref()
+        .filter(|fetched| fetched.at.elapsed() <= JWKS_MAX_AGE)
+        .map(|fetched| {
+            let keys = fetched.keys.iter();
+            match kid {
+                Some(_) => keys
+                    .filter(|(id, _)| id.as_deref() == kid)
+                    .take(1)
+                    .map(|(_, key)| key.clone())
+                    .collect(),
+                None => keys
+                    .filter(|(_, key)| key.fits(alg))
+                    .take(MAX_KEYS_TRIED)
+                    .map(|(_, key)| key.clone())
+                    .collect(),
+            }
+        })
+        .unwrap_or_default();
     drop(fetched);
-    if stale || key.is_none() {
+    if stale || keys.is_empty() {
         refresh_soon(url);
     }
-    key
+    keys
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,8 +222,17 @@ pub struct Expect<'a> {
     pub require_exp: bool,
 }
 
-fn claim_secs(claims: &Value, name: &str) -> Option<u64> {
-    claims.get(name).and_then(Value::as_u64)
+/// A NumericDate, which RFC 7519 lets hold a fraction. `None` when the claim is absent.
+fn claim_secs(claims: &Value, name: &str) -> Result<Option<u64>, String> {
+    let Some(value) = claims.get(name).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    value
+        .as_u64()
+        .or_else(|| value.as_f64().map(|secs| secs as u64))
+        .map(Some)
+        .ok_or_else(|| format!("bad {name}"))
 }
 
 /// Checks `token` and returns its subject, `sub` or the empty string without one.
@@ -240,23 +290,15 @@ fn verify_claims(token: &str, expect: &Expect<'_>, now: u64) -> Result<Value, St
         }
         "RS256" | "ES256" => {
             let url = expect.jwks_url.ok_or("no key set for this algorithm")?;
-            let key = find_key(url, header.kid.as_deref()).ok_or(UNKNOWN_KEY)?;
-            let valid = match (header.alg.as_str(), &key) {
-                ("RS256", PublicKey::Rsa { n, e }) => signature::RsaPublicKeyComponents { n, e }
-                    .verify(
-                        &signature::RSA_PKCS1_2048_8192_SHA256,
-                        signed.as_bytes(),
-                        &signature_bytes,
-                    )
-                    .is_ok(),
-                ("ES256", PublicKey::P256(point)) => {
-                    signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, point)
-                        .verify(signed.as_bytes(), &signature_bytes)
-                        .is_ok()
-                }
-                _ => false,
-            };
-            if !valid {
+            let alg = header.alg.as_str();
+            let keys = find_keys(url, header.kid.as_deref(), alg);
+            if keys.is_empty() {
+                return Err(UNKNOWN_KEY.to_string());
+            }
+            if !keys
+                .iter()
+                .any(|key| key.fits(alg) && key.verifies(signed.as_bytes(), &signature_bytes))
+            {
                 return Err("bad signature".to_string());
             }
         }
@@ -266,14 +308,14 @@ fn verify_claims(token: &str, expect: &Expect<'_>, now: u64) -> Result<Value, St
     let claims: Value = decode(payload)
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or("bad claims")?;
-    match claim_secs(&claims, "exp") {
+    match claim_secs(&claims, "exp")? {
         Some(exp) if exp.saturating_add(expect.leeway_secs) < now => {
             return Err("expired".to_string());
         }
         None if expect.require_exp => return Err("no expiry".to_string()),
         _ => {}
     }
-    if claim_secs(&claims, "nbf").is_some_and(|nbf| nbf > now.saturating_add(expect.leeway_secs)) {
+    if claim_secs(&claims, "nbf")?.is_some_and(|nbf| nbf > now.saturating_add(expect.leeway_secs)) {
         return Err("not yet valid".to_string());
     }
     if let Some(issuer) = expect.issuer
@@ -345,8 +387,8 @@ mod tests {
         assert!(verify(RS256_TOKEN, &other, 1_763_000_000).is_err());
     }
 
-    fn es256(pair: &EcdsaKeyPair, kid: &str, claims: &Value) -> String {
-        let header = b64(serde_json::json!({ "alg": "ES256", "kid": kid })
+    fn es256<'a>(pair: &EcdsaKeyPair, kid: impl Into<Option<&'a str>>, claims: &Value) -> String {
+        let header = b64(serde_json::json!({ "alg": "ES256", "kid": kid.into() })
             .to_string()
             .as_bytes());
         let payload = b64(claims.to_string().as_bytes());
@@ -397,6 +439,50 @@ mod tests {
         );
         assert!(verify(&new_token, &expect(Some(url), None), 1_763_000_000).is_ok());
         assert!(verify(&old_token, &expect(Some(url), None), 1_763_000_000).is_err());
+    }
+
+    #[test]
+    fn a_token_without_a_kid_is_checked_against_every_key_that_fits() {
+        let url = "https://keys.example/no-kid";
+        let claims = serde_json::json!({ "sub": "u", "iss": "https://issuer.example", "aud": "shop", "exp": 4_102_444_800u64 });
+        let ((_, first), (second, second_jwk), (stranger, _)) = (p256("a"), p256("b"), p256("c"));
+        let rsa = format!(r#"{{"kty":"RSA","kid":"r1","n":"{RS256_N}","e":"AQAB"}}"#);
+        let set = format!(r#"{{"keys":[{rsa},{first},{second_jwk}]}}"#);
+        store_jwks(url, parse_jwks(set.as_bytes()));
+        let check = |pair| {
+            verify(
+                &es256(pair, None, &claims),
+                &expect(Some(url), None),
+                1_763_000_000,
+            )
+        };
+        assert_eq!(check(&second), Ok("u".to_string()));
+        assert_eq!(check(&stranger), Err("bad signature".to_string()));
+    }
+
+    #[test]
+    fn dates_with_a_fraction_hold_and_other_values_are_refused() {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"an-hs256-secret-of-thirty-two-bytes!");
+        let check = |dates: &str| {
+            let payload =
+                format!(r#"{{"sub":"k","iss":"https://issuer.example","aud":"shop",{dates}}}"#);
+            let signed = format!("{}.{}", b64(br#"{"alg":"HS256"}"#), b64(payload.as_bytes()));
+            let tag = hmac::sign(&key, signed.as_bytes());
+            let lenient = Expect {
+                require_exp: false,
+                ..expect(None, Some(&key))
+            };
+            verify(&format!("{signed}.{}", b64(tag.as_ref())), &lenient, 1_000).err()
+        };
+        assert_eq!(check(r#""exp":10.5"#).as_deref(), Some("expired"));
+        assert_eq!(
+            check(r#""nbf":9999999999.5"#).as_deref(),
+            Some("not yet valid")
+        );
+        assert_eq!(check(r#""exp":"never""#).as_deref(), Some("bad exp"));
+        assert_eq!(check(r#""nbf":true"#).as_deref(), Some("bad nbf"));
+        assert_eq!(check(r#""exp":2000.25,"nbf":999.75"#), None);
+        assert_eq!(check(r#""exp":null"#), None);
     }
 
     #[test]

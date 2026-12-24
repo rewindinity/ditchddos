@@ -45,7 +45,8 @@ overrides are in [domain/under-attack.md](../domain/under-attack.md).
 - `active_on` lists the other nodes where the mode is on.
 - `auto`, `auto_on_l3`, `cluster_wide` and `challenge` are the settings in force for the domain,
   after its overrides.
-- `global` is the switch for every domain at once, or `null` when there is none.
+- `global` is the switch for every domain at once, or `null` when there is none. `by` is `panel` for
+  the administrator, otherwise `user <name>` or `API token <name>`.
 
 ## `POST /api/under-attack`
 

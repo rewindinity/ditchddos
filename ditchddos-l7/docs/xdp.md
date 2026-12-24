@@ -39,8 +39,11 @@ node setting, edited under Firewall, Interfaces.
 `sources`, `comment`, `action` `pass` or `drop`, and `enabled`, true by default), `admin_networks`, `icmp` (`allow`, `limit`, `deny`), `confirm_secs` (120)
 and `flow_ttl_secs` (300). Nothing is filtered until `ssh_port` is set, and `check-config` warns
 when nothing listens on it. This node's listeners, HTTP/3, the SSH port and declared services stay
-open in every mode; the trusted networks, `panel.allowed_networks` and `admin_networks` pass every
-rule. A stricter change from the panel is undone after `confirm_secs` unless it is confirmed.
+open in every mode; the trusted networks, `panel.allowed_networks`, `admin_networks`, the cluster's
+nodes and backends given as addresses pass every rule. Pass sets, uptime monitors and
+`listeners.trusted_proxies` do not: they are exempt from lists and bans, not from the firewall, the
+service filters or a target's `allow_only`. Add a network to `admin_networks` or to a rule's `sources`
+if it needs a closed port. A stricter change from the panel is undone after `confirm_secs` unless it is confirmed.
 
 A rule without `action`, as every rule saved before v0.0.5, does what its mode did with a listed
 port: it passes in `allow_selected` and drops in `deny_selected`. With actions, one port can mix
@@ -72,7 +75,8 @@ object of the same release; without one L7 keeps the settings and the panel says
 - `xdp.targets` holds up to 63 protected targets: `name`, `matches` (`network`, optional `proto` and
   `ports`), `limits` (departures from `xdp.limits`), `presets`, `deny` and `allow` (`networks`,
   `countries`, `asns`; the most specific entry decides and `allow` wins a tie), `allow_only`,
-  `ignore_host_lists`, `observe`, `syn_reset` and `skip_tcp_state`.
+  `ignore_host_lists`, `observe`, `syn_reset` and `skip_tcp_state`. The narrowest network that
+  matches decides, and what its rules do not name goes to the target of the next wider network.
 - `xdp.services` holds `entries` of `service` and `ports`, and `rates` (`fivem_tcp` for FiveM's TCP
   side) to replace the published ones. It opens the ports in the firewall. Presets: `cs2`,
   `csgo`, `source` (other A2S games), `scpsl`, `fivem`, `minecraft` (Java), `raknet` (Bedrock before

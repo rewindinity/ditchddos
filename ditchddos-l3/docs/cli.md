@@ -37,12 +37,16 @@ A CIDR entry decides by its longest prefix. `pass` skips every check, including 
 the per-source buckets, so keep it for sources that cannot be spoofed and need no limit, such as a
 load balancer that forwards many clients from one address. `trust` skips only the drop lists and
 the bans: the stateless checks, the buckets and the SYN proxy still apply, so a flood spoofed from a
-trusted range is metered like any other. The pass sets L7 mirrors (uptime monitors, ASN, GeoIP and
-malicious pass sets) are written as `trust`.
+trusted range is metered like any other. A `trust` entry added here also passes the [host
+firewall](firewall.md#host-firewall). The pass sets L7 mirrors (uptime monitors, ASN, GeoIP and
+malicious pass sets) are written as `trust` too, but the host firewall applies to them.
 
-`attach` trusts loopback, link-local and the private prefixes (RFC 1918, CGNAT, ULA) configured on
-this host's interfaces, and prints each one, because a list or ban that catches them cuts off the
-host's own infrastructure. Private space that no interface uses is not trusted, since an upstream
+`attach` trusts IPv6 link-local and the private prefixes (RFC 1918, CGNAT, ULA) configured on the
+interfaces it filters, and prints each one, because a list or ban that catches them cuts off the
+host's own infrastructure. An interface counts as filtered when the filter is on it or on a card under
+it (VLAN, bridge, bond). Loopback, IPv4 link-local and the private prefixes of other interfaces, such
+as a container bridge, are printed with `(lists and bans only)`: a packet that arrives with such a
+source is spoofed or routed, so the host firewall still applies to it. Private space that no interface uses is not trusted, since an upstream
 that does not filter bogons lets anyone spoof it, and neither is a public interface prefix, since a
 hosting subnet holds other tenants. Attach records what it trusted and removes a prefix once no
 interface has it; an entry an operator put at the same prefix is kept. It also removes the full
@@ -69,8 +73,8 @@ other commands only open the map pins, which root and members of the pin group c
 | `amp add\|del PORT` | Edits the reflector port list used by `anti_amp`. |
 | `preset NAME on\|off\|observe` | Switches a preset; `observe` counts what it would drop and lets it pass. |
 | `ban IP [SECONDS] [ditchddos\|ratelimit\|manual]` | Bans an address; no or `0` seconds is permanent. |
-| `unban IP`, `bans`, `flush ditchddos\|ratelimit\|manual` | Removes one ban, lists bans, removes the bans of one kind. |
-| `cidr add pass\|trust\|geoblock\|malicious\|asn\|manual PREFIX [SET_ID]` | Adds one prefix. |
+| `unban IP\|IPV6_PREFIX`, `bans`, `flush ditchddos\|ratelimit\|manual` | Removes one ban, also the one of the IPv6 network an address lies in, lists bans, removes the bans of one kind. |
+| `cidr add pass\|trust\|geoblock\|malicious\|asn\|manual PREFIX [SET_ID]` | Adds one prefix. `/0` is refused here and skipped in a file: it would take every address. |
 | `cidr del PREFIX` | Removes one prefix. |
 | `cidr load KIND SET_ID FILE` | Loads a `.cidr` file, one prefix per line, under a set id. |
 | `synproxy on\|off\|auto\|status`, `budget PPS [BURST]`, `validated PPS [BURST]`, `port add\|del PORT` | See [SYN proxy](synproxy-quic.md#syn-proxy). |
@@ -78,7 +82,7 @@ other commands only open the map pins, which root and members of the pin group c
 | `capture -w FILE\|- [-s SECONDS] [-d drop\|pass\|both] [-P preset] [-p port] [-r proto] [-n one_in] [-m max_pps]` | Writes a pcap of the first 128 bytes of chosen packets from the `xdp_capture` ring, 10 s of dropped packets at most 2000 a second by default. One reader at a time: not while L7 captures. |
 | `firewall status\|list\|confirm`, `mode MODE`, `ssh PORT [-f]`, `icmp allow\|limit\|deny`, `allow\|deny\|del PROTO PORTS [SOURCE]`, `admin add\|del PREFIX` | See [Host firewall](firewall.md#host-firewall). |
 | `target list`, `target add PROFILE PREFIX [tcp\|udp\|tcp_udp [PORT[-PORT]]]`, `target del PREFIX`, `target profile PROFILE [SETTING VALUE]…`, `target allow\|deny\|unlist PROFILE PREFIX` | See [Protected targets](services.md#protected-targets). |
-| `service list`, `service port add NAME PORT[-PORT]`, `service port del tcp\|udp PORT[-PORT]`, `service NAME rate\|packets\|total PER_SECOND [BURST]` | See [Service filters](services.md#service-filters). |
+| `service list`, `service port add NAME PORT[-PORT]`, `service port del tcp\|udp\|tcp_udp PORT[-PORT]`, `service NAME rate\|packets\|total PER_SECOND [BURST]` | See [Service filters](services.md#service-filters). |
 | `tcpstate on\|off\|observe\|status`, `tcpstate budget PPS [BURST]` | See [TCP state](services.md#tcp-state). |
 | `signature list\|clear` | See [Packet signatures](services.md#packet-signatures). |
 

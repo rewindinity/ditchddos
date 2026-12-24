@@ -143,6 +143,24 @@ pub fn certificate_fingerprint(raw: &str) -> Option<String> {
     (hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(hex)
 }
 
+/// Settings that load but cannot do what they say.
+#[must_use]
+pub fn access_warnings(config: &super::DitchConfig) -> Vec<String> {
+    config
+        .domains
+        .iter()
+        .filter(|domain| domain.access.mode != AccessMode::Off)
+        .filter(|domain| crate::proxy::sets_or_removes(&domain.access.user_header))
+        .map(|domain| {
+            format!(
+                "{}: access.user_header: `{}` is replaced or removed on the way to the backend, \
+                 which so never learns who signed in; use another name",
+                domain.domain, domain.access.user_header
+            )
+        })
+        .collect()
+}
+
 /// # Errors
 /// A mode without the settings it needs, or a value that could never work.
 pub fn validate_access(
@@ -242,4 +260,34 @@ pub fn validate_access(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_user_header_the_proxy_overwrites_is_reported() {
+        let mut config: super::super::DitchConfig = serde_json::from_value(serde_json::json!({
+            "domains": [{
+                "domain": "example.com",
+                "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" },
+                "access": { "mode": "client_certificate" }
+            }]
+        }))
+        .expect("config");
+        assert!(access_warnings(&config).is_empty());
+        for name in [
+            "X-Forwarded-For",
+            "x-real-ip",
+            "X-Client-IP",
+            "TE",
+            "Forwarded",
+        ] {
+            config.domains[0].access.user_header = name.to_owned();
+            assert_eq!(access_warnings(&config).len(), 1, "{name}");
+        }
+        config.domains[0].access.mode = AccessMode::Off;
+        assert!(access_warnings(&config).is_empty());
+    }
 }

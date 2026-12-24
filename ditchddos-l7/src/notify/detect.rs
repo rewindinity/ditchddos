@@ -7,12 +7,13 @@ use crate::ipset::IpSetManager;
 use crate::metrics::XDP_DROP_SLOTS;
 use crate::server::handler::ReqBody;
 use crate::server::metadata::RequestContext;
+use crate::server::runtime::{Held, Slot};
 use crate::striped::Striped;
 use crate::waf::{WafDecision, WafVerdict};
 use dashmap::DashMap;
 use http::Request;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -279,7 +280,7 @@ impl DomainCounters {
     }
 }
 
-pub(crate) type DetectorSlot = crate::server::runtime::Slot<Inner, Arc<DomainCounters>>;
+pub(crate) type DetectorSlot = Slot<Inner, Arc<DomainCounters>>;
 
 struct Sample {
     weight: u64,
@@ -292,7 +293,7 @@ struct Sample {
 /// unfinished, the client left mid-request, which is what HTTP/2 rapid reset looks like, so it
 /// still counts.
 pub struct Observation {
-    counters: Arc<DomainCounters>,
+    counters: Held<Inner, DomainCounters>,
     sample: Option<Sample>,
     hot: bool,
     trusted_proxy: bool,
@@ -520,15 +521,13 @@ impl AttackDetector {
     /// entry.
     #[must_use]
     pub fn begin(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Observation> {
-        let slot = &ctx.domain_runtime()?.detector;
-        let counters = match slot.get(&self.inner) {
-            Some(counters) => Arc::clone(counters),
-            None => {
-                let counters = self.counters(&ctx.domain()?.domain);
-                slot.set(&self.inner, Arc::clone(&counters));
-                counters
-            }
-        };
+        let counters = Held::new(
+            ctx.runtime(),
+            ctx.domain_index()?,
+            &self.inner,
+            |runtime| &runtime.detector,
+            |domain| self.counters(&domain.domain),
+        )?;
         let hot = counters.sampling.hot.load(Ordering::Relaxed);
         let sample = hot.then(|| {
             let stride = counters.sampling.stride.load(Ordering::Relaxed).max(1);
@@ -632,7 +631,7 @@ impl AttackDetector {
             }
         }
 
-        let strained: Vec<&str> = config
+        let strained: HashSet<&str> = config
             .domains
             .iter()
             .filter(|domain| crate::adaptive::is_strained(config, domain))
@@ -662,7 +661,7 @@ impl AttackDetector {
             if let Some(ended) = track.step(
                 entry.key(),
                 &thresholds,
-                strained.contains(&entry.key().as_str()),
+                strained.contains(entry.key().as_str()),
                 detection,
                 now,
                 &mut state.sequence,
@@ -677,13 +676,13 @@ impl AttackDetector {
             state.ended.push_back(ended);
         }
 
-        let configured: Vec<&str> = config
+        let configured: HashSet<&str> = config
             .domains
             .iter()
             .map(|domain| domain.domain.as_str())
             .collect();
         state.domains.retain(|name, track| {
-            let keep = configured.contains(&name.as_str()) || track.lifecycle.is_active();
+            let keep = configured.contains(name.as_str()) || track.lifecycle.is_active();
             if !keep {
                 self.inner.domains.remove(name);
             }

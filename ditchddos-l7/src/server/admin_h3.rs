@@ -3,6 +3,7 @@
 //! same handler the TCP listener runs.
 
 use super::admin::{AdminLimits, Admission, ApiResponse, MAX_HEADER_LIST_BYTES, Slots, serve_http};
+use super::h3_limit::{LimitedConnection, LimitedRecv};
 use bytes::{Buf, Bytes};
 use h3::server::RequestStream;
 use http::header::{CONNECTION, TRANSFER_ENCODING, UPGRADE};
@@ -102,14 +103,21 @@ async fn serve_connection<H, F>(
             return;
         }
     };
-    let mut h3: h3::server::Connection<h3_quinn::Connection, Bytes> = match h3::server::builder()
-        .max_field_section_size(u64::from(MAX_HEADER_LIST_BYTES))
-        .build(h3_quinn::Connection::new(connection))
-        .await
-    {
-        Ok(h3) => h3,
-        Err(err) => {
+    // As on the public listener: checked on the encoded frame, with room for QPACK's overhead,
+    // before h3 buffers it.
+    let limited = LimitedConnection::new(connection.clone(), u64::from(MAX_HEADER_LIST_BYTES) * 2);
+    let mut builder = h3::server::builder();
+    builder.max_field_section_size(u64::from(MAX_HEADER_LIST_BYTES));
+    let built = tokio::time::timeout(HANDSHAKE_TIMEOUT, builder.build(limited)).await;
+    let mut h3: h3::server::Connection<LimitedConnection, Bytes> = match built {
+        Ok(Ok(h3)) => h3,
+        Ok(Err(err)) => {
             debug!(%peer, error = ?err, "Failed to start an admin HTTP/3 connection");
+            return;
+        }
+        Err(_) => {
+            debug!(%peer, "Timed out opening the admin HTTP/3 control streams");
+            connection.close(0u32.into(), b"no streams allowed");
             return;
         }
     };
@@ -174,7 +182,7 @@ async fn within<T>(
 }
 
 async fn forward(
-    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+    resolver: h3::server::RequestResolver<LimitedConnection, Bytes>,
     mut sender: SendRequest<RequestBody>,
 ) -> Result<(), h3::error::StreamError> {
     let Ok(resolved) = tokio::time::timeout(HEAD_TIMEOUT, resolver.resolve_request()).await else {
@@ -250,7 +258,7 @@ enum Phase {
 }
 
 pub(crate) struct RequestBody {
-    recv: RequestStream<h3_quinn::RecvStream, Bytes>,
+    recv: RequestStream<LimitedRecv, Bytes>,
     phase: Phase,
 }
 

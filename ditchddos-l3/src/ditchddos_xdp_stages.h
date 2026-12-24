@@ -150,9 +150,21 @@ static void mapped_address(__u8 *out, int family, const void *address)
 	}
 }
 
+/* An address the network configured, not one the kernel gives an interface by itself. */
+static int configured_address(int family, const void *addr)
+{
+	const __u8 *byte = addr;
+
+	if (family == AF_INET)
+		return byte[0] != 127 && !(byte[0] == 169 && byte[1] == 254);
+	return !IN6_IS_ADDR_LOOPBACK((const struct in6_addr *)addr) &&
+	       !IN6_IS_ADDR_LINKLOCAL((const struct in6_addr *)addr);
+}
+
 /*
  * The addresses of this host, new ones before old ones go, so that none is missing in between. What
- * is not listed counts as forwarded, which the SYN proxy leaves alone.
+ * is not listed counts as forwarded, which the SYN proxy leaves alone. Attach at boot runs before
+ * the network is up: a list without one configured address then counts every address as local.
  */
 static void refresh_local_addresses(void)
 {
@@ -161,15 +173,20 @@ static void refresh_local_addresses(void)
 	int fd = open_map("xdp_local_addrs");
 	void *previous = NULL;
 	size_t count = 0;
+	int configured = 0;
 	__u8 one = 1;
 
 	if (getifaddrs(&addresses))
 		fail("listing interface addresses: %s", strerror(errno));
 	for (at = addresses; at; at = at->ifa_next) {
 		int family = at->ifa_addr ? at->ifa_addr->sa_family : AF_UNSPEC;
+		const void *addr;
 
 		if (family != AF_INET && family != AF_INET6)
 			continue;
+		addr = family == AF_INET ? (void *)&((struct sockaddr_in *)at->ifa_addr)->sin_addr :
+					   (void *)&((struct sockaddr_in6 *)at->ifa_addr)->sin6_addr;
+		configured |= configured_address(family, addr);
 		if (count == LOCAL_ADDR_MAX_ENTRIES) {
 			fprintf(stderr, "ditchddos-xdp: more than %d addresses: all count as local\n",
 				LOCAL_ADDR_MAX_ENTRIES);
@@ -178,10 +195,7 @@ static void refresh_local_addresses(void)
 			change_stage_flags(0, STAGE_FLAG_LOCAL_ADDRS);
 			return;
 		}
-		mapped_address(wanted[count].addr, family,
-			       family == AF_INET ?
-				       (void *)&((struct sockaddr_in *)at->ifa_addr)->sin_addr :
-				       (void *)&((struct sockaddr_in6 *)at->ifa_addr)->sin6_addr);
+		mapped_address(wanted[count].addr, family, addr);
 		if (bpf_map_update_elem(fd, &wanted[count], &one, BPF_ANY))
 			fail("recording a local address: %s", strerror(errno));
 		count++;
@@ -201,7 +215,8 @@ static void refresh_local_addresses(void)
 		previous = &key;
 	}
 	close(fd);
-	change_stage_flags(STAGE_FLAG_LOCAL_ADDRS, 0);
+	change_stage_flags(configured ? STAGE_FLAG_LOCAL_ADDRS : 0,
+			   configured ? 0 : STAGE_FLAG_LOCAL_ADDRS);
 }
 
 static __u64 per_cpu_sum(int fd, __u32 slot, size_t words, size_t word)
@@ -285,37 +300,42 @@ static int cmd_service(int argc, char **argv)
 		return 0;
 	}
 	if (argc == 4 && !strcmp(argv[1], "port") && !strcmp(argv[2], "del")) {
-		fail("name the protocol: service port del tcp|udp PORT");
+		fail("name the protocol: service port del tcp|udp|tcp_udp PORT");
 	}
 	if (!strcmp(argv[1], "port") && (argc == 5)) {
 		int add = !strcmp(argv[2], "add"), ports_fd = open_map("xdp_fw_ports");
 		unsigned long first, last;
-		__u32 shift, kind = 0;
+		__u32 kind = 0, protocols;
 
 		if (add) {
 			service = find_service(argv[3]);
 			if (!service)
 				fail("unknown service: %s", argv[3]);
 			kind = service->kind;
-			shift = service->proto == IPPROTO_TCP ? FW_PORT_TCP_KIND_SHIFT :
-								FW_PORT_UDP_KIND_SHIFT;
+			protocols = service->proto == IPPROTO_TCP ? FW_PORT_TCP : FW_PORT_UDP;
 		} else if (!strcmp(argv[2], "del")) {
-			shift = firewall_proto_bits(argv[3]) == FW_PORT_TCP ? FW_PORT_TCP_KIND_SHIFT :
-									      FW_PORT_UDP_KIND_SHIFT;
+			protocols = firewall_proto_bits(argv[3]);
 		} else {
 			usage();
 			return 2;
 		}
 		parse_port_range(argv[4], &first, &last);
 		for (unsigned long port = first; port <= last; port++) {
-			__u32 key = (__u32)port, cell = 0, now;
+			__u32 key = (__u32)port, cell = 0;
 
 			bpf_map_lookup_elem(ports_fd, &key, &cell);
-			now = (cell >> shift) & 0xff;
-			if (now && now < PROTO_KINDS)
-				fail("port %lu belongs to the service %s, which ditchddos sets", port,
-				     service_name(now));
-			cell = (cell & ~(0xffU << shift)) | (kind << shift);
+			for (__u32 bit = FW_PORT_TCP; bit <= FW_PORT_UDP; bit <<= 1) {
+				__u32 shift = bit == FW_PORT_TCP ? FW_PORT_TCP_KIND_SHIFT :
+								   FW_PORT_UDP_KIND_SHIFT;
+				__u32 now = (cell >> shift) & 0xff;
+
+				if (!(protocols & bit))
+					continue;
+				if (now && now < PROTO_KINDS)
+					fail("port %lu belongs to the service %s, which ditchddos sets",
+					     port, service_name(now));
+				cell = (cell & ~(0xffU << shift)) | (kind << shift);
+			}
 			if (bpf_map_update_elem(ports_fd, &key, &cell, BPF_ANY))
 				fail("writing port %lu: %s", port, strerror(errno));
 		}

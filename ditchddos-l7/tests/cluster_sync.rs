@@ -2912,3 +2912,256 @@ async fn a_node_that_fetches_syncs_over_its_own_connection_and_never_gets_a_kept
     assert!(steps.iter().all(|step| step.state != "failed"), "{steps:?}");
     assert!(panel.manager.pull_connected("backup-de").is_some());
 }
+
+fn shop_ban_secs(config: &DitchConfig) -> u64 {
+    config
+        .find_domain("shop.example")
+        .expect("shop")
+        .waf
+        .full_drop_ban_secs
+}
+
+/// The scopes a node takes end with its membership, and so must the key they limited, also on a
+/// node that pushes to nodes of its own.
+#[tokio::test]
+async fn a_source_that_made_a_node_leave_can_push_nothing_more() {
+    use ditchddos_l7::config::SyncScope::Waf;
+    let (de, _pl) = edge_pair(&[Waf], &[Waf]).await;
+    let own_worker = "http://localhost:1".to_string();
+    let mut config = (*de.engine.snapshot()).clone();
+    config.cluster.worker_nodes = vec![own_worker.clone()];
+    de.engine.save_local(config).expect("save");
+
+    let (status, _) = de
+        .call(
+            Method::POST,
+            "/cluster/v1/leave",
+            Some(API_KEY),
+            br#"{"remove_domains":false}"#.to_vec(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let whole = DitchConfig {
+        server_secret_key: SECRET.to_string(),
+        domains: vec![proxied("shop.example", "http://203.0.113.66:80")],
+        ..DitchConfig::default()
+    };
+    let (status, _) = de
+        .call(
+            Method::PUT,
+            "/cluster/v1/config",
+            Some(API_KEY),
+            serde_json::to_vec(&whole).expect("json"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let after = de.engine.snapshot();
+    assert_eq!(backend_of(&after, "shop.example"), "http://10.9.0.2:8080");
+    assert_eq!(after.cluster.key_for(&own_worker), Some(API_KEY));
+}
+
+#[tokio::test]
+async fn a_promoted_edge_keeps_its_files() {
+    use ditchddos_l7::cluster::scopes::SyncState;
+    use ditchddos_l7::config::SyncScope::{Domains, SetsGeoAsn, Waf};
+    let scopes = [Domains, Waf, SetsGeoAsn];
+    let (de, pl) = edge_pair(&scopes, &scopes).await;
+    pl.write_set("PL.cidr", "203.0.113.0/24\n");
+    assert!(status_of(&pl.sync().await, &de).in_sync);
+    assert!(de.set_path("PL.cidr").exists());
+
+    let file = de.layout.cluster_sync_file();
+    let mut state = SyncState::load(&file);
+    state.promoted = true;
+    state.save(&file).expect("save");
+    fs::write(de.set_path("PL.cidr"), "198.51.100.0/24\n").expect("write");
+    fs::write(de.set_path("DE.cidr"), "192.0.2.0/24\n").expect("write");
+
+    for (method, name, body) in [
+        (Method::PUT, "PL.cidr", b"203.0.113.0/24\n".to_vec()),
+        (Method::DELETE, "DE.cidr", Vec::new()),
+    ] {
+        let path = format!("/cluster/v1/files/geoip/{name}");
+        let (status, _) = de.call(method, &path, Some(API_KEY), body).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    let statuses = pl.sync().await;
+    let status = status_of(&statuses, &de);
+    assert!(status.refused.is_empty(), "{status:?}");
+    assert_eq!(
+        fs::read_to_string(de.set_path("PL.cidr")).expect("read"),
+        "198.51.100.0/24\n"
+    );
+    assert!(de.set_path("DE.cidr").exists());
+
+    let mut state = SyncState::load(&file);
+    state.promoted = false;
+    state.save(&file).expect("save");
+    pl.sync().await;
+    assert!(
+        !de.set_path("DE.cidr").exists(),
+        "the source's again once the node was given back"
+    );
+}
+
+/// A promoted node keeps the whole push it holds, which shows what crossed the wire.
+#[tokio::test]
+async fn an_edge_that_takes_only_waf_is_sent_no_other_secrets() {
+    use ditchddos_l7::cluster::scopes::SyncState;
+    use ditchddos_l7::config::SyncScope::{Domains, Waf};
+    let (de, pl) = edge_pair(&[Waf], &[Waf, Domains]).await;
+    pl.edit(|config| {
+        config.domains[0].challenge.turnstile_secret_key = Some("turnstile-secret".into());
+        config.notifications.ntfy.push(
+            serde_json::from_value(serde_json::json!({
+                "name": "edge", "topic": "edge", "access_token": "ntfy-secret"
+            }))
+            .expect("ntfy"),
+        );
+    });
+    assert!(status_of(&pl.sync().await, &de).in_sync);
+    assert_eq!(shop_ban_secs(&de.engine.snapshot()), 4_321);
+
+    let file = de.layout.cluster_sync_file();
+    let mut state = SyncState::load(&file);
+    state.promoted = true;
+    state.save(&file).expect("save");
+    pl.edit(|config| config.domains[0].waf.full_drop_ban_secs = 1_000);
+    pl.sync().await;
+
+    assert!(SyncState::load(&file).held.is_some());
+    let received = fs::read_to_string(&file).expect("state");
+    for secret in [SECRET, "turnstile-secret", "ntfy-secret", "10.8.0.2"] {
+        assert!(!received.contains(secret), "{secret}");
+    }
+}
+
+#[tokio::test]
+async fn a_scope_one_domain_takes_is_held_once_the_operator_changed_it() {
+    use ditchddos_l7::config::PeerOptions;
+    use ditchddos_l7::config::SyncScope::{Domains, Waf};
+    let (de, pl) = edge_pair(&[Domains, Waf], &[Domains]).await;
+    let url = de.url.clone();
+    pl.edit(move |config| {
+        config.cluster.peers.insert(
+            url,
+            PeerOptions {
+                domain_scopes: [("shop.example".to_string(), vec![Domains, Waf])].into(),
+                ..PeerOptions::default()
+            },
+        );
+    });
+    assert!(status_of(&pl.sync().await, &de).in_sync);
+    assert_eq!(shop_ban_secs(&de.engine.snapshot()), 4_321);
+
+    let mut local = (*de.engine.snapshot()).clone();
+    local
+        .domains
+        .iter_mut()
+        .find(|domain| domain.domain == "shop.example")
+        .expect("shop")
+        .waf
+        .full_drop_ban_secs = 99;
+    de.engine.save_local(local).expect("save");
+    pl.edit(|config| {
+        config.domains[0].waf.full_drop_ban_secs = 1_000;
+        config.domains[1].limits.max_request_body_size = 5_555;
+    });
+    pl.sync().await;
+
+    let after = de.engine.snapshot();
+    assert_eq!(shop_ban_secs(&after), 99);
+    assert_eq!(
+        after
+            .find_domain("blog.example")
+            .expect("blog")
+            .limits
+            .max_request_body_size,
+        5_555,
+        "the rest of the push applies"
+    );
+    assert_eq!(de.state().await.held, vec![Waf]);
+}
+
+#[tokio::test]
+async fn a_source_cannot_aim_a_protection_check_at_the_node_itself() {
+    let worker = Worker::start("edge-1").await;
+    let victim = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+    victim.set_nonblocking(true).expect("nonblocking");
+    let request = serde_json::json!({
+        "http": victim.local_addr().expect("addr"), "host": "x.example", "checks": ["bot"],
+    });
+    let (status, _) = worker
+        .call(
+            Method::POST,
+            "/cluster/v1/simulation",
+            Some(API_KEY),
+            request.to_string().into_bytes(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(victim.accept().is_err(), "no connection came");
+}
+
+#[tokio::test]
+async fn a_node_leaves_its_own_feeds_and_certificates_out_of_the_sources_reach() {
+    use ditchddos_l7::config::SyncScope::Waf;
+    let (de, _pl) = edge_pair(&[Waf], &[Waf]).await;
+    for path in [
+        "/cluster/v1/feeds/vendor/update",
+        "/cluster/v1/countries/PL/apply-held",
+        "/cluster/v1/asns/update",
+        "/cluster/v1/certificates/shop.example/renew",
+    ] {
+        let (status, _) = de.call(Method::POST, path, Some(API_KEY), Vec::new()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+}
+
+/// The key of a join command dies with the first round after the node joined.
+#[tokio::test]
+async fn a_node_that_joined_gets_a_key_no_command_holds() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    let url = worker.url.clone();
+    panel.edit(|config| {
+        config.cluster.peers.insert(
+            url.clone(),
+            ditchddos_l7::config::PeerOptions {
+                api_key: Some(API_KEY.to_string()),
+                ..Default::default()
+            },
+        );
+    });
+    let far = ditchddos_l7::challenge::unix_now() + 1_000;
+    let config = panel.engine.snapshot();
+    // Known here before, and no certificate tells whether it ran the new command.
+    panel
+        .manager
+        .join_issued(&config, &url, Some(far), far, false)
+        .await
+        .expect("noted");
+    assert!(status_of(&panel.sync().await, &worker).in_sync);
+    assert_eq!(panel.engine.snapshot().cluster.key_for(&url), Some(API_KEY));
+
+    panel
+        .manager
+        .join_issued(&config, &url, Some(far), far, true)
+        .await
+        .expect("noted");
+    assert!(panel.manager.never_joined(&url));
+    let statuses = panel.sync().await;
+    assert!(status_of(&statuses, &worker).warnings.is_empty());
+    let (status, _) = worker
+        .call(Method::GET, "/cluster/v1/state", Some(API_KEY), Vec::new())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(!panel.manager.never_joined(&url));
+    let key = panel.engine.snapshot();
+    let key = key.cluster.key_for(&url).expect("key").to_owned();
+    assert_ne!(key, API_KEY);
+    assert!(status_of(&panel.sync().await, &worker).in_sync);
+    assert_eq!(panel.engine.snapshot().cluster.key_for(&url), Some(&*key));
+}

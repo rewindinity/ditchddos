@@ -2955,6 +2955,20 @@ async fn a_country_databases_licence_key_is_never_shown_and_survives_a_save() {
         .await;
     assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
     assert!(!saved.json().to_string().contains("LICENCE123"));
+
+    // In a format that is no country database the URL would be shown.
+    let mut plain = view["sources"][0].clone();
+    plain["format"] = json!("plain");
+    let refused = harness
+        .post_json(
+            Method::PUT,
+            "/api/feeds",
+            &json!({ "sources": [plain] }),
+            &call,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!refused.json().to_string().contains("LICENCE123"));
     let stored = harness.engine.snapshot();
     assert_eq!(stored.feeds.sources[0].url.as_deref(), Some(secret_url));
 }

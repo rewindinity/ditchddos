@@ -150,6 +150,7 @@ impl PostgresConfigStore {
                 let (mut parsed, unknown): (DitchConfig, _) =
                     super::parse_reporting_unknown(raw_json.as_bytes())?;
                 super::warn_unknown_keys(&unknown, "ditch_configs");
+                parsed = super::clamp_durations(parsed, "ditch_configs");
                 if parsed.database_config_url.is_none() {
                     parsed.database_config_url = Some(self.connection_url.clone());
                 }

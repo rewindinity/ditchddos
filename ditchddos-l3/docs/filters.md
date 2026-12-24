@@ -10,7 +10,8 @@ Back to the [ditchddos-l3 README](../README.md).
 2. Sources whose longest matching CIDR entry is a drop list (geoblock, malicious, ASN, manual
    block); `trust` and `pass` entries exempt them.
 3. Stateless anomalies: reflection ports, impossible TCP flags, bad fragments, TLS and QUIC shapes.
-4. The protocol filters of declared services, then the host firewall (see [Host firewall](firewall.md#host-firewall)
+4. The protocol filters of declared services, then the host firewall, which spares only some of the
+   `trust` entries (see [Host firewall](firewall.md#host-firewall)
    and [Protocol filters](firewall.md#protocol-filters)).
 5. Banned addresses and, for IPv6, banned prefixes.
 6. The SYN proxy on protected ports, then per-source buckets for SYNs, ICMP, fragments and bytes.

@@ -435,7 +435,8 @@ fn derive_sealing_key(secret: &[u8]) -> aead::LessSafeKey {
 }
 
 /// Only the first match is considered, so that a request stuffed with fake cookies costs one HMAC.
-/// HTTP/2 and HTTP/3 clients may split cookies across several header fields.
+/// HTTP/2 and HTTP/3 clients may split cookies across several header fields, and an application's
+/// cookie beside this one may hold bytes outside ASCII.
 #[must_use]
 pub fn clearance_cookie(headers: &HeaderMap) -> Option<&str> {
     cookie_value(headers, CLEARANCE_COOKIE)
@@ -445,9 +446,13 @@ pub(super) fn cookie_value<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h
     headers
         .get_all(COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b';'))
+        .find_map(|pair| {
+            pair.trim_ascii()
+                .strip_prefix(name.as_bytes())?
+                .strip_prefix(b"=")
+        })
+        .and_then(|value| std::str::from_utf8(value).ok())
 }
 
 /// The integer `FromStr` implementations also accept a leading `+`.
@@ -943,6 +948,19 @@ mod tests {
         ] {
             assert_eq!(clearance_cookie(&headers), Some("1.ab"), "{headers:?}");
         }
+    }
+
+    #[test]
+    fn a_neighbour_with_bytes_outside_ascii_does_not_hide_the_cookie() {
+        let mut headers = HeaderMap::new();
+        let field = [
+            b"name=Zo\xc3\xab\xff; ",
+            CLEARANCE_COOKIE.as_bytes(),
+            b"=token",
+        ]
+        .concat();
+        headers.insert(COOKIE, HeaderValue::from_bytes(&field).expect("value"));
+        assert_eq!(clearance_cookie(&headers), Some("token"));
     }
 
     #[test]

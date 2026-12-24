@@ -19,6 +19,11 @@ pub(super) const SESSION_COOKIE: &str = "ditch_panel";
 
 /// Evicting the oldest keeps a stolen password from growing this without limit.
 const MAX_SESSIONS: usize = 64;
+/// For each panel user. Counted apart from the administrator's, whom a user must not sign out.
+const MAX_USER_SESSIONS: usize = 8;
+/// Past it a user waits, because every sign-in takes one of the few hashing slots.
+pub(super) const MAX_USER_SIGN_INS: u32 = 10;
+pub(super) const MAX_WRONG_CURRENT_PASSWORDS: u32 = 5;
 const THROTTLE_WINDOW: Duration = Duration::from_secs(60);
 /// Per IPv4 address or IPv6 client prefix.
 const MAX_FAILED_LOGINS: u32 = 5;
@@ -188,9 +193,14 @@ impl Sessions {
 
         let mut expiries = self.expiries.lock().expect("session lock");
         expiries.retain(|_, session| session.expiry > now);
-        if expiries.len() >= MAX_SESSIONS
-            && let Some(oldest) = expiries
-                .iter()
+        let most = if user.is_some() {
+            MAX_USER_SESSIONS
+        } else {
+            MAX_SESSIONS
+        };
+        let own = || expiries.iter().filter(|(_, session)| session.user == user);
+        if own().count() >= most
+            && let Some(oldest) = own()
                 .min_by_key(|(_, session)| session.expiry)
                 .map(|(key, _)| key.clone())
         {
@@ -394,6 +404,33 @@ impl LoginThrottle {
     }
 }
 
+/// Counts per panel user for one minute. A user without a live count holds no entry.
+#[derive(Default)]
+pub(super) struct UserLimiter {
+    counts: Mutex<HashMap<String, Failures>>,
+}
+
+impl UserLimiter {
+    pub(super) fn is_over(&self, id: &str, most: u32, now: Instant) -> bool {
+        self.counts.lock().is_ok_and(|counts| {
+            counts
+                .get(id)
+                .is_some_and(|count| count.live(now) && count.count >= most)
+        })
+    }
+
+    pub(super) fn count(&self, id: &str, now: Instant) {
+        let Ok(mut counts) = self.counts.lock() else {
+            return;
+        };
+        counts.retain(|_, count| count.live(now));
+        counts
+            .entry(id.to_owned())
+            .or_insert_with(|| Failures::new(now))
+            .count(now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,6 +538,45 @@ mod tests {
 
         let held = sessions.expiries.lock().expect("lock").len();
         assert_eq!(held, MAX_SESSIONS);
+    }
+
+    #[test]
+    fn a_users_sessions_never_push_out_anyone_elses() {
+        let sessions = Sessions::default();
+        let admin = sessions.create(TTL, b"c").expect("admin");
+        let create = |user: &str| {
+            sessions
+                .create_for(
+                    TTL + Duration::from_secs(60),
+                    b"u",
+                    None,
+                    "",
+                    Some(user.to_owned()),
+                )
+                .expect("user")
+        };
+        let other = create("other");
+        for _ in 0..MAX_SESSIONS * 2 {
+            create("noisy");
+        }
+
+        assert!(sessions.is_valid(&admin, b"c"));
+        assert!(sessions.holder(&other).is_some());
+        let held = sessions.expiries.lock().expect("lock").len();
+        assert_eq!(held, 2 + MAX_USER_SESSIONS);
+    }
+
+    #[test]
+    fn a_users_count_ends_with_its_minute() {
+        let limiter = UserLimiter::default();
+        let now = Instant::now();
+        for _ in 0..3 {
+            limiter.count("u", now);
+        }
+        assert!(limiter.is_over("u", 3, now));
+        assert!(!limiter.is_over("u", 4, now));
+        assert!(!limiter.is_over("v", 3, now));
+        assert!(!limiter.is_over("u", 3, now + THROTTLE_WINDOW));
     }
 
     #[test]

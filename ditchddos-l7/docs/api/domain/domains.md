@@ -284,6 +284,12 @@ the queue survives a reload but not a cleared cookie jar. Bans, the WAF, challen
 come first; admins of the panel and requests a WAF rule lets through without checks (`pass`) never
 wait.
 
+One client (an IPv4 address or an IPv6 `/64`) always gets up to a quarter of the places, and more
+only while over half of the room is free, so that nobody keeps the others out by asking without the
+cookie. Its other visitors wait, and those behind them in line go in first. A network that sends
+more visitors than that through one address, such as an office the site is made for, needs a WAF
+rule that lets it `pass`.
+
 ```json
 "waiting_room": { "enabled": true, "max_active": 500, "session_secs": 300, "refresh_secs": 15,
                   "exempt_paths": ["/api/", "/webhooks/"] }

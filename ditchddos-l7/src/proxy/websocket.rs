@@ -1,18 +1,15 @@
-use crate::config::{DomainConfig, DomainMode, normalize_domain};
+use crate::config::{DomainConfig, normalize_domain};
 use crate::error_pages::{RayId, mark_rejected};
-use crate::proxy::pool::{IoTimeoutBudget, ParsedBackendTarget, TimeoutIo, UpstreamPool};
-use crate::proxy::upstream::ActiveRequest;
-use crate::proxy::{
-    ProxyError, apply_forwarding_headers, extract_client_host, headers_contain_token,
-    map_proxy_error_response, set_upstream_host, strip_hop_by_hop_headers_preserving_upgrade,
-};
+use crate::proxy::pool::CheckedOutConn;
+use crate::proxy::upstream::ActiveTunnel;
+use crate::proxy::{duration_from_ms, early_rejection_response, headers_contain_token};
 use crate::server::handler::{ReqBody, RespBody, empty_response_body, plain_status_response};
 use crate::server::metadata::RequestContext;
 use crate::telemetry::ByteMeter;
-use bytes::Bytes;
-use http::header::{CONNECTION, HeaderValue, UPGRADE};
+use http::header::{CONNECTION, UPGRADE};
 use http::{Method, Request, Response, StatusCode, Version};
-use http_body_util::{BodyExt, Empty};
+use http_body::Body as _;
+use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use std::collections::{HashMap, VecDeque};
@@ -353,209 +350,106 @@ impl ClientWsFrameInspector {
     }
 }
 
-pub(crate) async fn handle_websocket_upgrade(
-    mut req: Request<ReqBody>,
-    ctx: &RequestContext,
-    domain_cfg: &DomainConfig,
-    target: &ParsedBackendTarget,
-    pool: &UpstreamPool,
-    ws_tracker: &WsConnectionTracker,
-    active: ActiveRequest,
-) -> Response<RespBody> {
-    if req.version() != Version::HTTP_11 {
-        return plain_status_response(
-            StatusCode::BAD_REQUEST,
-            "WebSocket upgrade requires HTTP/1.1\n",
-        );
-    }
+/// The client's side of a WebSocket upgrade while the backend has not answered it.
+pub(crate) struct PendingTunnel {
+    client: OnUpgrade,
+    guard: WsConnectionGuard,
+    limits: TunnelLimits,
+    meter: Option<ByteMeter>,
+    still_allowed: Option<TunnelCheck>,
+}
 
-    let limits = &domain_cfg.limits;
-    let client_ip = ctx.client_ip();
-
-    let Some(ws_guard) = ws_tracker.try_acquire(
-        &domain_cfg.domain,
-        client_ip,
-        limits.max_ws_connections_per_ip,
-    ) else {
-        return mark_rejected(
-            plain_status_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Maximum WebSocket connections per IP exceeded\n",
-            ),
-            RayId::generate(),
-        );
-    };
-
-    let client_on_upgrade = hyper::upgrade::on(&mut req);
-    let meter = req.extensions_mut().remove::<ByteMeter>();
-    let still_allowed = req.extensions_mut().remove::<TunnelCheck>();
-    let target_uri = match target.build_origin_form_uri(req.uri()) {
-        Ok(uri) => uri,
-        Err(err) => return map_proxy_error_response(&err),
-    };
-
-    let connect_timeout = duration_from_ms(limits.connect_timeout_ms);
-    let read_timeout = duration_from_ms(limits.read_timeout_ms);
-    let write_timeout = duration_from_ms(limits.write_timeout_ms);
-
-    let stream = match pool.dial_stream(&target.origin, connect_timeout).await {
-        Ok(s) => s,
-        Err(err) => return map_proxy_error_response(&err),
-    };
-
-    let budget = Arc::new(IoTimeoutBudget::new());
-    budget.activate(limits.read_timeout_ms, limits.write_timeout_ms);
-    let timeout_io = TimeoutIo::new(stream, Arc::clone(&budget));
-
-    let handshake_res = match connect_timeout {
-        Some(timeout) => tokio::time::timeout(
-            timeout,
-            hyper::client::conn::http1::Builder::new()
-                .preserve_header_case(true)
-                .handshake(TokioIo::new(timeout_io)),
-        )
-        .await
-        .map_err(|_| ProxyError::ConnectTimeout)
-        .and_then(|r| r.map_err(ProxyError::UpstreamHttp)),
-        None => hyper::client::conn::http1::Builder::new()
-            .preserve_header_case(true)
-            .handshake(TokioIo::new(timeout_io))
-            .await
-            .map_err(ProxyError::UpstreamHttp),
-    };
-
-    let (mut sender, conn) = match handshake_res {
-        Ok(pair) => pair,
-        Err(err) => return map_proxy_error_response(&err),
-    };
-
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.with_upgrades().await;
-    });
-
-    let client_host = extract_client_host(&req, ctx.host()).into_owned();
-    let (mut parts, _old_body) = req.into_parts();
-    parts.uri = target_uri;
-    parts.version = Version::HTTP_11;
-
-    strip_hop_by_hop_headers_preserving_upgrade(&mut parts.headers);
-    parts
-        .headers
-        .insert(CONNECTION, HeaderValue::from_static("Upgrade"));
-    parts
-        .headers
-        .insert(UPGRADE, HeaderValue::from_static("websocket"));
-    let client_host = HeaderValue::from_str(&client_host).ok();
-    let passed_headers = match &domain_cfg.mode {
-        DomainMode::Proxy(proxy) => proxy.pass_client_headers.as_slice(),
-        DomainMode::Static { .. } => &[],
-    };
-    set_upstream_host(&mut parts.headers, client_host.as_ref());
-    apply_forwarding_headers(
-        &mut parts.headers,
-        ctx.client(),
-        ctx.connection().is_encrypted(),
-        client_host,
-        passed_headers,
-    );
-    crate::edge::rewrite_request(&mut parts);
-
-    let upstream_req = Request::from_parts(parts, Empty::<Bytes>::new());
-    let send_res = match read_timeout {
-        Some(timeout) => {
-            match tokio::time::timeout(timeout, sender.send_request(upstream_req)).await {
-                Ok(Ok(resp)) => Ok(resp),
-                Ok(Err(err)) => Err(classify_ws_handshake_error(err, &budget)),
-                Err(_) => Err(ProxyError::ReadTimeout),
-            }
+impl PendingTunnel {
+    pub(crate) fn prepare(
+        req: &mut Request<ReqBody>,
+        ctx: &RequestContext,
+        domain_cfg: &DomainConfig,
+        ws_tracker: &WsConnectionTracker,
+    ) -> Result<Self, Box<Response<RespBody>>> {
+        if req.version() != Version::HTTP_11 {
+            return Err(Box::new(plain_status_response(
+                StatusCode::BAD_REQUEST,
+                "WebSocket upgrade requires HTTP/1.1\n",
+            )));
         }
-        None => sender
-            .send_request(upstream_req)
-            .await
-            .map_err(|err| classify_ws_handshake_error(err, &budget)),
-    };
-
-    let mut upstream_resp = match send_res {
-        Ok(resp) => resp,
-        Err(err) => {
-            conn_task.abort();
-            return map_proxy_error_response(&err);
+        // A backend that switches protocols could take the body for frames nobody inspected.
+        if !req.body().is_end_stream() {
+            return Err(Box::new(early_rejection_response(
+                StatusCode::BAD_REQUEST,
+                "WebSocket upgrade must not carry a body\n",
+                Version::HTTP_11,
+                true,
+            )));
         }
-    };
 
-    if upstream_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-        drop(ws_guard);
-        let (mut resp_parts, incoming) = upstream_resp.into_parts();
-        crate::proxy::strip_hop_by_hop_headers(&mut resp_parts.headers);
-        let body = collect_non_upgraded_body(incoming, read_timeout, conn_task).await;
-        return match body {
-            Ok(resp_body) => Response::from_parts(resp_parts, resp_body),
-            Err(err) => map_proxy_error_response(&err),
+        let limits = &domain_cfg.limits;
+        let Some(guard) = ws_tracker.try_acquire(
+            &domain_cfg.domain,
+            ctx.client_ip(),
+            limits.max_ws_connections_per_ip,
+        ) else {
+            return Err(Box::new(mark_rejected(
+                plain_status_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Maximum WebSocket connections per IP exceeded\n",
+                ),
+                RayId::generate(),
+            )));
         };
+
+        Ok(Self {
+            client: hyper::upgrade::on(&mut *req),
+            guard,
+            limits: TunnelLimits {
+                max_frame_size: limits.max_ws_frame_size,
+                max_frames_per_sec: limits.max_ws_frames_per_sec,
+                write_timeout_ms: limits.write_timeout_ms,
+            },
+            meter: req.extensions_mut().remove::<ByteMeter>(),
+            still_allowed: req.extensions_mut().remove::<TunnelCheck>(),
+        })
     }
 
-    // Disable handshake read deadline so quiet long-lived WebSocket tunnels are not cut off;
-    // keep write_timeout_ms active on the underlying stream to prevent stalled backend writes.
-    budget.activate(0, limits.write_timeout_ms);
-
-    let backend_on_upgrade = hyper::upgrade::on(&mut upstream_resp);
-    let (resp_parts, _) = upstream_resp.into_parts();
-    let response = Response::from_parts(resp_parts, empty_response_body());
-
-    let tunnel = TunnelLimits {
-        max_frame_size: limits.max_ws_frame_size,
-        max_frames_per_sec: limits.max_ws_frames_per_sec,
-        write_timeout,
-    };
-
-    tokio::spawn(async move {
-        let _active = active;
-        run_guarded_ws_tunnel(
-            client_on_upgrade,
-            backend_on_upgrade,
-            ws_guard,
-            tunnel,
-            meter,
-            still_allowed,
-        )
-        .await;
-    });
-
-    response
-}
-
-fn classify_ws_handshake_error(err: hyper::Error, budget: &IoTimeoutBudget) -> ProxyError {
-    match budget.timed_out() {
-        Some(crate::proxy::pool::TimeoutPhase::Read) => ProxyError::ReadTimeout,
-        Some(crate::proxy::pool::TimeoutPhase::Write) => ProxyError::WriteTimeout,
-        None => ProxyError::UpstreamHttp(err),
+    /// The backend answered as to any other request. The response keeps counting toward
+    /// `max_ws_connections_per_ip` until it ends.
+    pub(crate) fn declined(self) -> WsConnectionGuard {
+        self.guard
     }
-}
 
-async fn collect_non_upgraded_body(
-    incoming: hyper::body::Incoming,
-    read_timeout: Option<Duration>,
-    conn_task: tokio::task::JoinHandle<()>,
-) -> Result<RespBody, ProxyError> {
-    let collect_fut = incoming.collect();
-    let collected = match read_timeout {
-        Some(timeout) => tokio::time::timeout(timeout, collect_fut)
-            .await
-            .map_err(|_| ProxyError::ReadTimeout)?
-            .map_err(ProxyError::UpstreamHttp)?,
-        None => collect_fut.await.map_err(ProxyError::UpstreamHttp)?,
-    };
-    conn_task.abort();
-    Ok(crate::server::handler::full_response_body(
-        collected.to_bytes(),
-    ))
+    /// Joins the client to a backend that answered `101`.
+    pub(crate) fn open(
+        self,
+        mut upstream_resp: Response<Incoming>,
+        conn: CheckedOutConn,
+        active: ActiveTunnel,
+    ) -> Response<RespBody> {
+        // Disable handshake read deadline so quiet long-lived WebSocket tunnels are not cut off;
+        // keep write_timeout_ms active on the underlying stream to prevent stalled backend writes.
+        conn.budget.activate(0, self.limits.write_timeout_ms);
+        let backend = hyper::upgrade::on(&mut upstream_resp);
+        tokio::spawn(async move {
+            // Dropping the connection aborts the task that hands over the backend's stream.
+            let _held = (active, conn);
+            run_guarded_ws_tunnel(
+                self.client,
+                backend,
+                self.guard,
+                self.limits,
+                self.meter,
+                self.still_allowed,
+            )
+            .await;
+        });
+        let (resp_parts, _) = upstream_resp.into_parts();
+        Response::from_parts(resp_parts, empty_response_body())
+    }
 }
 
 #[derive(Clone, Copy)]
 struct TunnelLimits {
     max_frame_size: usize,
     max_frames_per_sec: u32,
-    write_timeout: Option<Duration>,
+    write_timeout_ms: u64,
 }
 
 async fn run_guarded_ws_tunnel(
@@ -569,8 +463,9 @@ async fn run_guarded_ws_tunnel(
     let TunnelLimits {
         max_frame_size,
         max_frames_per_sec,
-        write_timeout,
+        write_timeout_ms,
     } = limits;
+    let write_timeout = duration_from_ms(write_timeout_ms);
     let Ok(Ok(client_upgraded)) =
         tokio::time::timeout(UPGRADE_RESOLVE_TIMEOUT, client_upgrade).await
     else {
@@ -708,14 +603,6 @@ async fn write_and_flush_bounded<W: AsyncWrite + Unpin>(
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket write timed out"))?,
         None => io_fut.await,
-    }
-}
-
-const fn duration_from_ms(ms: u64) -> Option<Duration> {
-    if ms == 0 {
-        None
-    } else {
-        Some(Duration::from_millis(ms))
     }
 }
 

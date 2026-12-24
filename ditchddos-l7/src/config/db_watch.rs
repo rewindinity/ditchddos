@@ -10,6 +10,8 @@ use tokio_postgres::AsyncMessage;
 use tracing::{debug, info, warn};
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+/// Polling waits for the listener, so a database that stalls must not hold it up.
+const LISTEN_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Follows this node's `ditch_configs` row through `LISTEN`, and polls every `config_poll_secs`
 /// besides, since a notification is lost whenever the listening connection is down. A changed
@@ -35,7 +37,10 @@ where
             };
             let poll = Duration::from_secs(config.config_poll_secs.max(1));
 
-            let mut notified = match listen(&url, &config.node_id).await {
+            let listening = tokio::time::timeout(LISTEN_TIMEOUT, listen(&url, &config.node_id))
+                .await
+                .unwrap_or(Err(PostgresConfigError::Timeout));
+            let mut notified = match listening {
                 Ok(listening) => Some(listening),
                 Err(err) => {
                     warn!(%err, "Cannot listen for `ditch_configs` changes; polling only");

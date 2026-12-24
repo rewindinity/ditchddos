@@ -4,7 +4,7 @@ use super::fetch::{FeedUrl, Fetched, Validators};
 use super::guards::{self, ListParser};
 use super::iso::country_code;
 use super::job;
-use super::presets::{ResolvedSource, resolve, resolved_sources};
+use super::presets::{ResolvedSource, resolve};
 use super::schedule::Schedule;
 use super::state::{HeldResult, Outcome, Removed, RunRecord, SourceState, Trigger};
 use super::{Attempt, Feeds, Header, StateKey, Target, initial_run, unix_now};
@@ -1003,19 +1003,20 @@ impl Feeds {
                 .filter(|set| set.category == IpSetCategory::GeoIp)
                 .filter_map(|set| country_code(&set.name)),
         );
-        let secret: BTreeSet<String> = resolved_sources(&config.feeds)
-            .into_iter()
-            .filter(ResolvedSource::secret_url)
-            .map(|source| source.url)
-            .collect();
         let countries = codes
             .into_iter()
             .map(|iso| {
                 let mut state = states.countries.get(&iso).cloned().unwrap_or_default();
                 state.history.clear();
-                if state.url.as_ref().is_some_and(|url| secret.contains(url)) {
-                    state.url = state.url.as_deref().map(super::presets::redacted_url);
-                }
+                // Anything else came from a country database, whose URL holds a licence key, also
+                // after the feed was given another URL or removed.
+                state.url = state.url.map(|url| {
+                    if url == PROVIDER_UPLOAD || url == self.inner.ripe.country_url(&iso) {
+                        url
+                    } else {
+                        super::presets::redacted_url(&url)
+                    }
+                });
                 CountryView {
                     provider: resolved
                         .as_ref()

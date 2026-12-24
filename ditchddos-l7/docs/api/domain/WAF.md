@@ -158,6 +158,11 @@ refused for want of a list.
 that the rule leaves alone; everyone else gets `action`. An entry that is neither a network nor a
 loaded set matches nobody.
 
+An edit can bring each list of path rules of a domain (these, `rate_limit.path_rules`, `cors.paths`
+and the conditions of header rules) to 256 entries, a regex to 1 MiB of memory once compiled and all
+of them together to 32 MiB. More is answered with 422; what a configuration already holds keeps
+working.
+
 ### LFI
 
 | Field | Default | Meaning |
@@ -188,15 +193,18 @@ honest input.
 `waf.crs` scores a request against rules in the OWASP CRS `SecRule` format, as CRS's anomaly mode
 does: each rule that matches adds its severity (critical 5, error 4, warning 3, notice 2), and a
 request whose score reaches `inbound_threshold` is refused with 403 (`crs:<first rule id>` in the
-logs). A form or JSON body is read up to `body_bytes` and scored with the request line and headers.
+logs). A form, multipart or JSON body is read up to `body_bytes` and scored with the request line and
+headers. Files in a multipart form are not scored. A body that says it is JSON and is not adds 5
+points as rule `200002`, which `exclusions` can name. In `enforce` mode a compressed body answers 415
+(`body:encoded`) and one that stops arriving 408 (`body:slow`); `log` mode only records both.
 
 | Field | Default | Meaning |
 |---|---|---|
 | `mode` | `off` | `off`, `log` (records requests over the threshold and passes them) or `enforce` |
 | `paranoia` | 1 | 1 or 2; rules tagged `paranoia-level/2` run only at 2 |
 | `inbound_threshold` | 5 | The score that refuses |
-| `exclusions` | `[]` | `{"rules": "942100"}` or `{"rules": "941000-941999", "path": "/editor/"}` |
-| `body_bytes` | 131072 | How much of a form or JSON body is read; at most 1 MiB |
+| `exclusions` | `[]` | `{"rules": "942100"}` or `{"rules": "941000-941999", "path": "/editor/"}`; `path` must match the path as sent and as normalized |
+| `body_bytes` | 131072 | How much of a form, multipart or JSON body is read; at most 1 MiB |
 
 The bundled rules cover scanners (913), protocol (920, 921), LFI (930), RFI (931), command
 execution (932), PHP (933), Node.js, prototype pollution and template injection (934), XSS (941),
@@ -244,7 +252,8 @@ While Under Attack mode is on, the limits are multiplied by its `rate_limit_fact
 A path rule counts by `key`: `client_ip` (default), `network` (the /24 or /48), `asn`, `ja4`,
 `http2_fingerprint`, `cookie:NAME` or `header:NAME`. Over the hard limit of any key but `client_ip`
 the request is refused with `429` and nobody is banned, since one value may stand for many people. A
-request without the value, such as one without the cookie, is held to the limits by address alone.
+cookie or header sent with several values counts for each, and with more than four under one shared
+counter. A request without the value, such as one without the cookie, is held to the limits by address alone.
 
 ## Sign-in protection
 
@@ -273,6 +282,10 @@ request without the value, such as one without the cookie, is held to the limits
 | `failure_statuses`, `failure_location` | `[401, 403]`, empty | Backend answers that mean a failure: a status, or a redirect whose `Location` contains the text |
 
 A `drop` answers `429`. The rule IDs are `login:account` and `login:client`.
+
+The account is looked for in every format the body could be read as, without regard to case. A
+sign-in that names several accounts counts for the first four; one that names more, or cannot be read,
+counts as well under one counter shared by all such sign-ins of the domain.
 
 ## Scan protection
 
@@ -313,7 +326,8 @@ Made-up answers in place of refusals, both off by default ([waf.md](../../waf.md
 
 In `advanced` mode the WAF runs `expression_rules` in order instead of the network and anti-bot
 layers. The path filter, rate limits and Under Attack still run for every request that no rule
-passes. `pass` is a whitelist that skips them too, so keep it for clients you fully trust; `allow`
+passes. `pass` is a whitelist that skips them too, so keep it for clients you fully trust (a rule that
+reads `uri_path` does not pass a path with `..` or one encoded too many times); `allow`
 only ends the rules. Up to 100 rules.
 
 ```json

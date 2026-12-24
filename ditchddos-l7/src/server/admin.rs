@@ -139,7 +139,7 @@ pub(crate) trait Admission: Send + Sync + 'static {
     fn is_known(&self, peer: IpAddr) -> bool;
 }
 
-pub(super) struct Slots {
+pub(crate) struct Slots {
     limits: AdminLimits,
     state: Mutex<SlotState>,
 }
@@ -150,20 +150,20 @@ struct SlotState {
     by_address: HashMap<IpAddr, usize>,
 }
 
-pub(super) struct Slot {
+pub(crate) struct Slot {
     slots: Arc<Slots>,
     address: Option<IpAddr>,
 }
 
 impl Slots {
-    pub(super) fn new(limits: AdminLimits) -> Self {
+    pub(crate) fn new(limits: AdminLimits) -> Self {
         Self {
             limits,
             state: Mutex::default(),
         }
     }
 
-    pub(super) fn take(self: &Arc<Self>, peer: IpAddr, known: bool) -> Option<Slot> {
+    pub(crate) fn take(self: &Arc<Self>, peer: IpAddr, known: bool) -> Option<Slot> {
         let limits = self.limits;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let ceiling = if known {

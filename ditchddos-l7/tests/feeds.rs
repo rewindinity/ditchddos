@@ -1783,6 +1783,15 @@ async fn a_country_database_feed_fills_only_its_countries_and_keeps_its_url_secr
     let countries = serde_json::to_string(&node.feeds.countries_report()).expect("json");
     assert!(!countries.contains("vendor-secret"), "{countries}");
 
+    // The state still holds the old URL once the feed has another one.
+    let before = (*node.engine.snapshot()).clone();
+    let mut config = before.clone();
+    config.feeds.sources[0].url = Some(server.url("/other.csv.gz"));
+    node.engine.save_local(config).expect("save");
+    let countries = serde_json::to_string(&node.feeds.countries_report()).expect("json");
+    assert!(!countries.contains("vendor-secret"), "{countries}");
+    node.engine.save_local(before).expect("save");
+
     assert_eq!(node.update("dbip").await.outcome, Outcome::NotModified);
 
     let archive = ListServer::start(None).await;

@@ -955,6 +955,346 @@ static void test_signatures_match_what_samples_show(void)
 	reset_stages();
 }
 
+static void put_local6(const char *address)
+{
+	struct bucket_key key = { 0 };
+	struct in6_addr addr = v6(address);
+	__u8 one = 1;
+
+	memcpy(key.addr, &addr, 16);
+	if (bpf_map_update_elem(local_addrs_map, &key, &one, BPF_ANY))
+		abort();
+}
+
+static void stop_proxy(void)
+{
+	synproxy.active = 0;
+	push_synproxy();
+}
+
+static void put_target6(const struct target_rule *rule)
+{
+	struct target_key key = { .prefixlen = 128 };
+	struct target_entry entry = { .rules = { *rule } };
+	struct in6_addr host = v6("2001:db8:ffff::1");
+
+	memcpy(key.addr, &host, 16);
+	if (bpf_map_update_elem(targets_map, &key, &entry, BPF_ANY))
+		abort();
+}
+
+/* A TCP segment behind `chain`, whose last header has to name TCP. */
+static int chained_tcp(const char *source, __u8 next, const __u8 *chain, __u32 chain_size, __u16 port,
+		       __u8 flags)
+{
+	__u8 l4[64];
+
+	return chain_v6(v6(source), next, chain, chain_size, l4, l4_tcp(l4, port, flags, NULL, 0));
+}
+
+static void test_an_observing_preset_hides_no_enforced_one(void)
+{
+	static const __u8 atomic[8] = { IPPROTO_TCP };
+	__u32 source = v4("198.18.202.60");
+	__u64 seen;
+	int passed = 0;
+
+	stop_proxy();
+	reset_stages();
+	limits.syn_pps = 1;
+	limits.syn_burst = 1;
+	push_limits();
+	set_preset(PRESET_FRAGMENT, PRESET_OBSERVE);
+	seen = per_cpu_total(observed_map, PRESET_FRAGMENT);
+	for (int i = 0; i < 5; i++)
+		passed += chained_tcp("2001:db8:60::1", NEXT_FRAGMENT, atomic, sizeof(atomic), 8080,
+				      TCP_SYN) == XDP_PASS_RESULT;
+	CHECK(passed == 1);
+	CHECK(per_cpu_total(observed_map, PRESET_FRAGMENT) == seen + 5);
+	reset_synproxy();
+	CHECK(chained_tcp("2001:db8:60:1::1", NEXT_FRAGMENT, atomic, sizeof(atomic), SYN_PORT, TCP_SYN) ==
+	      XDP_DROP_RESULT);
+	stop_proxy();
+	set_preset(PRESET_FRAGMENT, 1);
+
+	/* Flags no stack sends, which only observe here, on what is a SYN all the same. */
+	set_preset(PRESET_L4_ANOMALY, PRESET_OBSERVE);
+	CHECK(tcp_v4(source, 8080, TCP_SYN | TCP_FIN, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(tcp_v4(source, 8080, TCP_SYN | TCP_FIN, NULL, 0) == XDP_DROP_RESULT);
+	set_preset(PRESET_L4_ANOMALY, 1);
+
+	/* One bucket that observes, and one behind it that does not. */
+	guard.pps = 1;
+	guard.pps_burst = 1;
+	push_guard();
+	set_preset(PRESET_BYTE_RATE, PRESET_OBSERVE);
+	source = v4("198.18.202.61");
+	CHECK(syn_from(source, 8080) == XDP_PASS_RESULT);
+	CHECK(syn_from(source, 8080) == XDP_DROP_RESULT);
+	set_preset(PRESET_BYTE_RATE, 1);
+	reset_guard();
+	reset_limits();
+
+	/* A protocol filter that observes leaves the port to the firewall. */
+	{
+		struct xdp_proto_config config = { .rate_milli = 1000, .burst = 1 };
+
+		declare(SERVICE_PORT, PROTO_WIREGUARD, 1, &config);
+		enforce(FW_MODE_ALLOW_SELECTED);
+		set_port(SERVICE_PORT, PROTO_WIREGUARD << FW_PORT_UDP_KIND_SHIFT);
+		set_preset(PRESET_PROTOCOL, PRESET_OBSERVE);
+		CHECK(udp_v4(source, CLIENT_PORT, SERVICE_PORT, "junk", 4) == XDP_DROP_RESULT);
+		set_preset(PRESET_PROTOCOL, 1);
+	}
+	reset_stages();
+}
+
+static void test_anti_amp_observing_leaves_quic_to_its_own_checks(void)
+{
+	__u32 source = v4("198.18.202.62");
+
+	stop_proxy();
+	reset_stages();
+	set_quic(1, 0, 0);
+	set_quic_keys(1);
+	limits.amp_ephemeral = 32768;
+	push_limits();
+	set_preset(PRESET_ANTI_AMP, PRESET_OBSERVE);
+	CHECK(udp_v4(source, 53, 443, "\x40garbage-cid", 12) == XDP_DROP_RESULT);
+	set_preset(PRESET_ANTI_AMP, 1);
+	set_quic_keys(0);
+	set_quic(0, 0, 0);
+	reset_limits();
+	reset_stages();
+}
+
+static void test_a_reset_target_takes_no_syn_the_proxy_cannot_prove(void)
+{
+	static const __u8 dest[8] = { IPPROTO_TCP };
+	struct target_rule rule = { .proto = IPPROTO_TCP, .profile = 1, .port_high = 65535 };
+	__u32 source = v4("198.18.202.63");
+	__u64 shape;
+
+	reset_stages();
+	reset_synproxy();
+	synproxy.handshake_ready = 0;
+	push_synproxy();
+	put_local("198.18.203.1");
+	put_target(HOST_ADDRESS, 32, &rule, 1);
+	put_target6(&rule);
+	profile_one.flags = PROFILE_SYN_RESET;
+	push_profile();
+	push_stage(STAGE_FLAG_TARGETS | STAGE_FLAG_LOCAL_ADDRS);
+	shape = synproxy_total(SYNPROXY_STAT_SHAPE_DROP);
+	CHECK(syn_v4_with_options(source, SERVICE_PORT) == XDP_DROP_RESULT);
+	CHECK(chained_tcp("2001:db8:63::1", NEXT_DSTOPTS, dest, sizeof(dest), SERVICE_PORT, TCP_SYN) ==
+	      XDP_DROP_RESULT);
+	CHECK(synproxy_total(SYNPROXY_STAT_SHAPE_DROP) == shape + 2);
+	stop_proxy();
+	CHECK(syn_v4_with_options(source, SERVICE_PORT) == XDP_PASS_RESULT);
+	reset_stages();
+}
+
+static void test_a_target_is_found_behind_extension_headers(void)
+{
+	static const __u8 dest[8] = { IPPROTO_TCP };
+	struct target_rule rule = { .proto = IPPROTO_TCP, .profile = 1, .port_low = 3306, .port_high = 3306 };
+	__u8 chain[48] = { 0 };
+
+	stop_proxy();
+	reset_stages();
+	put_target6(&rule);
+	profile_one.flags = PROFILE_LISTS | PROFILE_ALLOW_ONLY;
+	push_profile();
+	push_stage(STAGE_FLAG_TARGETS);
+	CHECK(chained_tcp("2001:db8:64::1", NEXT_DSTOPTS, dest, sizeof(dest), 3306, TCP_SYN) ==
+	      XDP_DROP_RESULT);
+	CHECK(chained_tcp("2001:db8:64::1", NEXT_DSTOPTS, dest, sizeof(dest), 3307, TCP_SYN) ==
+	      XDP_PASS_RESULT);
+	/* A chain that hides the port could lead to any of them. */
+	for (int i = 0; i < 6; i++)
+		chain[i * 8] = i < 5 ? NEXT_DSTOPTS : IPPROTO_TCP;
+	set_preset(PRESET_L4_ANOMALY, 0);
+	CHECK(chained_tcp("2001:db8:64::1", NEXT_DSTOPTS, chain, sizeof(chain), 3306, TCP_SYN) ==
+	      XDP_DROP_RESULT);
+	set_preset(PRESET_L4_ANOMALY, 1);
+	reset_stages();
+}
+
+static void test_a_chain_past_the_walk_has_no_ports(void)
+{
+	__u8 chain[512] = { NEXT_DSTOPTS, 31 };
+
+	/* The walk would stop at byte 511, where these option bytes read as a segment to 443. */
+	chain[256] = IPPROTO_TCP;
+	chain[257] = 31;
+	chain[511] = 0x9c;
+	__u8 l4[64];
+	__u32 size = l4_tcp(l4, SERVICE_PORT, TCP_SYN, NULL, 0);
+
+	stop_proxy();
+	reset_stages();
+	set_preset(PRESET_L4_ANOMALY, 0);
+	l4[0] = 0x40;
+	l4[1] = 443 >> 8;
+	l4[2] = 443 & 0xff;
+	enforce(FW_MODE_ALLOW_SELECTED);
+	set_port(443, FW_PORT_TCP);
+	CHECK(chain_v6(v6("2001:db8:65::1"), NEXT_DSTOPTS, chain, sizeof(chain), l4, size) ==
+	      XDP_DROP_RESULT);
+	enforce(FW_MODE_DENY_SELECTED);
+	set_port(443, 0);
+	set_port(SERVICE_PORT, FW_PORT_TCP);
+	CHECK(chain_v6(v6("2001:db8:65::1"), NEXT_DSTOPTS, chain, sizeof(chain), l4, size) ==
+	      XDP_DROP_RESULT);
+	set_preset(PRESET_L4_ANOMALY, 1);
+	reset_stages();
+}
+
+static void test_segments_behind_long_chains_are_unknown(void)
+{
+	__u8 chain[56] = { IPPROTO_TCP, 6 };
+	struct synack_budget empty = { 0 };
+	int local;
+
+	stop_proxy();
+	reset_stages();
+	push_stage(STAGE_FLAG_TCP_STATE); /* no budget at all */
+	CHECK(chained_tcp("2001:db8:66::1", NEXT_DSTOPTS, chain, sizeof(chain), 8443, TCP_ACK) ==
+	      XDP_DROP_RESULT);
+	CHECK(chained_tcp("2001:db8:66::1", NEXT_DSTOPTS, chain, sizeof(chain), 8443, TCP_SYN) ==
+	      XDP_PASS_RESULT);
+	stage.unknown_pps = 1;
+	stage.unknown_burst = 1;
+	push_stage(STAGE_FLAG_TCP_STATE);
+	put_zero(unknown_budget_map, &empty);
+	CHECK(chained_tcp("2001:db8:66::1", NEXT_DSTOPTS, chain, sizeof(chain), 8443, TCP_ACK) ==
+	      XDP_PASS_RESULT);
+	reset_stages();
+
+	/* Nor do they get past the check of the proxy's cookies. */
+	if (!kernel_completes_cookies())
+		return;
+	local = listener(AF_INET6);
+	reset_synproxy();
+	CHECK(chained_tcp("2001:db8:66::1", NEXT_DSTOPTS, chain, sizeof(chain), SYN_PORT, TCP_ACK) ==
+	      XDP_DROP_RESULT);
+	chain[1] = 0;
+	CHECK(chained_tcp("2001:db8:66::1", NEXT_DSTOPTS, chain, 8, SYN_PORT, TCP_ACK) == XDP_DROP_RESULT);
+	CHECK(chained_tcp("2001:db8:66::1", NEXT_DSTOPTS, chain, 8, SYN_PORT, TCP_RST) == XDP_PASS_RESULT);
+	CHECK(chained_tcp("2001:db8:66::1", NEXT_DSTOPTS, chain, 8, 8080, TCP_ACK) == XDP_PASS_RESULT);
+	put_local6("2001:db8:ffff::2");
+	push_stage(STAGE_FLAG_LOCAL_ADDRS);
+	CHECK(chained_tcp("2001:db8:66::1", NEXT_DSTOPTS, chain, 8, SYN_PORT, TCP_ACK) == XDP_PASS_RESULT);
+	stop_proxy();
+	push_stage(0);
+	CHECK(chained_tcp("2001:db8:66::1", NEXT_DSTOPTS, chain, 8, SYN_PORT, TCP_ACK) == XDP_PASS_RESULT);
+	close(local);
+	reset_stages();
+}
+
+static void test_a_forwarded_syn_proves_nothing(void)
+{
+	__u32 outside = v4("198.18.202.64");
+	struct tcp_flow_key key = { .remote_port = htons(CLIENT_PORT), .local_port = htons(45000) };
+	__u64 seen;
+	struct frame f;
+
+	stop_proxy();
+	reset_stages();
+	push_stage(STAGE_FLAG_TCP_STATE); /* no budget at all */
+	key.remote[10] = key.remote[11] = key.local[10] = key.local[11] = 0xff;
+	memcpy(&key.remote[12], &outside, 4);
+	key.local[12] = 198;
+	key.local[13] = 51;
+	key.local[14] = 100;
+	key.local[15] = 1;
+	server_segment(&f, outside, 45000, TCP_SYN, 7000);
+	CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+	CHECK(bpf_map_lookup_elem(tcp_flows_map, &key, &seen) != 0);
+	/* What answers it does. */
+	CHECK(client_ack(outside, 45000, 6999, TCP_SYN | TCP_ACK) == XDP_DROP_RESULT);
+	CHECK(client_ack(outside, 45000, 7001, TCP_SYN | TCP_ACK) == XDP_PASS_RESULT);
+	CHECK(bpf_map_lookup_elem(tcp_flows_map, &key, &seen) == 0);
+	reset_stages();
+}
+
+static void test_a_forged_syn_does_not_stall_a_connection(void)
+{
+	struct xdp_service_config settings = { 0 };
+
+	stop_proxy();
+	reset_stages();
+	declare_service(8443, SERVICE_TLS, 0, &settings);
+	CHECK(segment(8443, 50100, TCP_SYN, 1000, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(segment(8443, 50100, TCP_ACK, 5000000, "ciphertext", 10) == XDP_PASS_RESULT);
+	/* Behind the SYN, unless it reaches into the first bytes: the receiver keeps those. */
+	CHECK(segment(8443, 50100, TCP_ACK, 900, "ciphertext", 10) == XDP_PASS_RESULT);
+	CHECK(segment(8443, 50100, TCP_ACK, 1000, "ciphertext", 10) == XDP_DROP_RESULT);
+	CHECK(segment(8443, 50100, TCP_ACK, 1001, "ciphertext", 10) == XDP_DROP_RESULT);
+	CHECK(segment(8443, 50100, TCP_ACK, 2000, "ciphertext", 10) == XDP_DROP_RESULT);
+	reset_stages();
+}
+
+static void test_an_ipv6_length_of_zero_is_the_frame(void)
+{
+	static const __u8 hop[8] = { IPPROTO_TCP };
+	__u8 l4[1400];
+	__u32 size = l4_tcp(l4, 80, TCP_ACK, NULL, 0);
+	struct frame f;
+	int passed = 0;
+
+	stop_proxy();
+	reset_stages();
+	memset(l4 + size, 0xee, sizeof(l4) - size);
+	limits.rate_bytes = 1;
+	limits.rate_burst = 3000;
+	push_limits();
+	frame_ether(&f, ETH_P_IPV6);
+	frame_v6(&f, v6("2001:db8:67::1"), NEXT_HOPOPTS, hop, sizeof(hop), l4, sizeof(l4));
+	f.bytes[sizeof(struct ethhdr) + 4] = f.bytes[sizeof(struct ethhdr) + 5] = 0;
+	for (int i = 0; i < 10; i++)
+		passed += run(f.bytes, f.size) == XDP_PASS_RESULT;
+	CHECK(passed == 2);
+	reset_limits();
+	reset_stages();
+}
+
+static void test_a_pass_set_does_not_open_the_firewall(void)
+{
+	struct xdp_service_config settings = { 0 };
+	__u32 source = v4("198.18.202.65");
+	__u64 passed, listed, dropped;
+
+	stop_proxy();
+	reset_stages();
+	enforce(FW_MODE_ALLOW_SELECTED);
+	put_cidr4("198.18.202.0", 24, CIDR_ACTION_DROP, PRESET_GEOBLOCK);
+	put_cidr4_set("198.18.202.64", 28, CIDR_ACTION_TRUST, 0, CIDR_SET_MANAGED | 0x123);
+	CHECK(syn_from(source, SSH_PORT) == XDP_PASS_RESULT);
+	CHECK(syn_from(source, SERVICE_PORT) == XDP_DROP_RESULT);
+	/* The administrators L7 writes, and what the CLI and attach trust. */
+	put_cidr4_set("198.18.202.64", 28, CIDR_ACTION_TRUST, 0, CIDR_SET_TRUSTED);
+	CHECK(syn_from(source, SERVICE_PORT) == XDP_PASS_RESULT);
+	put_cidr4_set("198.18.202.64", 28, CIDR_ACTION_TRUST, 0, CIDR_SET_LOCAL);
+	CHECK(syn_from(source, SERVICE_PORT) == XDP_PASS_RESULT);
+	reset_stages();
+
+	declare_service(GAME_PORT, SERVICE_MUMBLE, 1, &settings);
+	CHECK(game(source, "abcd", 4) == XDP_PASS_RESULT);
+	put_cidr4_set("198.18.202.64", 28, CIDR_ACTION_TRUST, 0, CIDR_SET_MANAGED | 0x123);
+	passed = stat_total(STAT_PASSED);
+	listed = stat_total(STAT_WHITELISTED);
+	dropped = stat_total(PRESET_PROTOCOL);
+	CHECK(game(source, "abcd", 4) == XDP_DROP_RESULT);
+	CHECK(game(source, "abcde", 5) == XDP_PASS_RESULT);
+	CHECK(stat_total(STAT_PASSED) == passed && stat_total(STAT_WHITELISTED) == listed + 1);
+	CHECK(stat_total(PRESET_PROTOCOL) == dropped + 1);
+	del_cidr4("198.18.202.64", 28);
+	del_cidr4("198.18.202.0", 24);
+	reset_stages();
+}
+
 static void test_stages(struct bpf_object *object)
 {
 	stage_map = map_fd(object, "xdp_stage_config");
@@ -998,6 +1338,16 @@ static void test_stages(struct bpf_object *object)
 	test_the_proxy_never_touches_forwarded_addresses();
 	test_a_forwarded_target_proves_sources_by_a_reset();
 	test_signatures_match_what_samples_show();
+	test_an_observing_preset_hides_no_enforced_one();
+	test_anti_amp_observing_leaves_quic_to_its_own_checks();
+	test_a_reset_target_takes_no_syn_the_proxy_cannot_prove();
+	test_a_target_is_found_behind_extension_headers();
+	test_a_chain_past_the_walk_has_no_ports();
+	test_segments_behind_long_chains_are_unknown();
+	test_a_forwarded_syn_proves_nothing();
+	test_a_forged_syn_does_not_stall_a_connection();
+	test_an_ipv6_length_of_zero_is_the_frame();
+	test_a_pass_set_does_not_open_the_firewall();
 	/* Last: it takes the programs out of the array. */
 	test_a_missing_stage_leaves_the_verdict();
 }

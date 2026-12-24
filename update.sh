@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Updates DitchDDoS to the latest release (or to --version vX.Y.Z).
 #
-# Uses install.sh from the same directory when it is there. Otherwise it downloads install.sh
+# Uses install.sh from the same directory when it is there and nobody else could have put it there,
+# as in a directory like /tmp. Otherwise it downloads install.sh
 # from the latest release, checks it against that release's SHA256SUMS and runs it.
 #
 #   sudo ./update.sh [--version vX.Y.Z] [--yes]   (any option of install.sh update)
@@ -11,10 +12,24 @@ REPO="rewindinity/ditchddos"
 
 here=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
-	here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+	here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 fi
+
+# Whether only root and whoever runs this script can write PATH. The group may, where it is the
+# owner's own, as a checkout under umask 002 has it.
+only_ours() {
+	local uid gid mode
+	read -r uid gid mode < <(stat -c '%u %g %a' -- "$1") || return 1
+	[ "$uid" = 0 ] || [ "$uid" = "$(id -u)" ] || [ "$uid" = "${SUDO_UID:-0}" ] || return 1
+	((8#$mode & 2)) && return 1
+	! ((8#$mode & 16)) || [ "$gid" = "$uid" ]
+}
+
 if [ -n "$here" ] && [ -f "$here/install.sh" ]; then
-	exec bash "$here/install.sh" update "$@"
+	if only_ours "$here" && only_ours "$here/install.sh"; then
+		exec bash "$here/install.sh" update "$@"
+	fi
+	echo "warning: others can write to $here, so its install.sh is not used; downloading it" >&2
 fi
 
 command -v curl >/dev/null 2>&1 || {

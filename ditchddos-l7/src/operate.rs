@@ -8,7 +8,7 @@ use crate::config::{
     TlsCertConfig, normalize_domain,
 };
 use crate::control::{ControlReply, ControlRequest, send};
-use crate::layout::DirectoryLayout;
+use crate::layout::{DirectoryLayout, without_controls};
 use crate::setup::detect::{self, Detected};
 use crate::setup::{DomainAnswers, TOKEN_FILE};
 use rustls::pki_types::CertificateDer;
@@ -67,9 +67,13 @@ impl Check {
             Level::Warn => ("note", "33"),
             Level::Bad => ("FAIL", "31"),
         };
-        println!("  [{}] {}", paint(mark, color), self.text);
+        println!(
+            "  [{}] {}",
+            paint(mark, color),
+            without_controls(&self.text)
+        );
         if let Some(fix) = &self.fix {
-            println!("         {fix}");
+            println!("         {}", without_controls(fix));
         }
     }
 }
@@ -125,6 +129,30 @@ pub fn run(args: &CliArgs) -> ExitCode {
         eprintln!("{err}");
         ExitCode::FAILURE
     })
+}
+
+/// Refuses to start the node by hand as root on the directory of the service's account, and only
+/// warns where no person is there to choose otherwise, such as in a unit of the operator's own.
+#[must_use]
+pub fn refuses_root(args: &CliArgs) -> bool {
+    let Some(owner) = crate::layout::service_owner(args.base_dir()) else {
+        return false;
+    };
+    let base = args.base_dir().display();
+    if !std::io::stdin().is_terminal() {
+        tracing::warn!(
+            %owner, %base,
+            "Running as root on a directory of another account; run the node as that account"
+        );
+        return false;
+    }
+    eprintln!(
+        "{base} belongs to {owner}, so the node does not run on it as root.\n\n  \
+         sudo systemctl start {SERVICE}    start the service\n  \
+         sudo journalctl -u {SERVICE}      why it does not start\n  \
+         sudo ditchddos doctor             look for what is wrong"
+    );
+    true
 }
 
 /// Someone who types `ditchddos` on a server where the service already runs wants an overview, not
@@ -234,6 +262,7 @@ fn panel_url(config: &DitchConfig, addresses: &[IpAddr]) -> String {
     } else {
         "http"
     };
+    let host = without_controls(&host);
     format!("{scheme}://{host}:{}/", bind.map_or(8998, |b| b.port()))
 }
 
@@ -284,7 +313,7 @@ fn certificate(domain: &DomainConfig, layout: &DirectoryLayout) -> Certificate {
         TlsCertConfig::Custom { cert_path, .. } => Some(layout.certs_custom_dir().join(cert_path)),
     };
     let expires = path
-        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|path| crate::tls::cert::read_pem_file(&path).ok())
         .and_then(|pem| {
             CertificateDer::pem_slice_iter(&pem)
                 .next()
@@ -701,6 +730,7 @@ fn print_domains(config: &DitchConfig, layout: &DirectoryLayout) {
         })
         .collect();
     let line = |cells: [&str; 4]| {
+        let cells = cells.map(without_controls);
         println!(
             "  {:a$}  {:b$}  {:c$}  {}",
             cells[0],
@@ -729,7 +759,10 @@ fn panel(args: &CliArgs) -> Result<ExitCode, String> {
         .collect();
     addresses.sort();
     println!("Web panel   {}", panel_url(&config, &addresses));
-    println!("User        {}", config.panel.admin_username);
+    println!(
+        "User        {}",
+        without_controls(&config.panel.admin_username)
+    );
     let initial = layout(args)
         .base_dir()
         .join(crate::panel::INITIAL_PASSWORD_FILE);
@@ -1006,7 +1039,7 @@ async fn bans(args: &CliArgs, limit: usize) -> Result<ExitCode, String> {
             if ban.note.is_empty() {
                 String::new()
             } else {
-                format!("  ({})", ban.note)
+                format!("  ({})", without_controls(&ban.note))
             }
         );
     }

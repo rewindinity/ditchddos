@@ -181,6 +181,8 @@ pub(super) struct ImportPreview {
 type ArchivedFiles = Vec<(FileKind, String, Bytes)>;
 
 struct Import {
+    /// As the backup holds it, before [`settle`].
+    parsed: DitchConfig,
     config: DitchConfig,
     files: ArchivedFiles,
 }
@@ -285,18 +287,18 @@ impl Panel {
             (body, Vec::new())
         };
 
-        let (mut config, unknown): (DitchConfig, _) =
+        let (parsed, unknown): (DitchConfig, _) =
             crate::config::parse_reporting_unknown(&config_bytes)
                 .map_err(|err| Refusal::unprocessable(format!("config.json: {err}")))?;
         super::api::refuse_unknown_keys(&unknown)?;
         let current = self.context.engine.snapshot();
-        restore(&mut config, &current);
-        if keep_node {
-            config = config.for_node(&current);
-        }
-        keep_account(&mut config, &current);
+        let config = settle(parsed.clone(), &current, keep_node);
         validate_config(&config).map_err(Refusal::unprocessable)?;
-        Ok(Import { config, files })
+        Ok(Import {
+            parsed,
+            config,
+            files,
+        })
     }
 
     pub(super) async fn preview_import(
@@ -368,9 +370,11 @@ impl Panel {
                     .await;
             }
         }
-        let config = import.config;
+        let parsed = import.parsed;
         self.edit_config_noted(Some("Imported a backup".to_owned()), move |current| {
-            *current = config;
+            // Settled again: a token revoked or a password changed while the files were written
+            // must not come back.
+            *current = settle(parsed, current, keep_node);
             Ok(())
         })
         .await?;
@@ -384,6 +388,17 @@ impl Panel {
         }
         Ok(serde_json::json!({ "files": written }))
     }
+}
+
+/// What an import would save: the secrets a redacted backup leaves out, this node's own settings
+/// with `keep_node`, and the sign-in credentials all come from `current`.
+fn settle(mut parsed: DitchConfig, current: &DitchConfig, keep_node: bool) -> DitchConfig {
+    restore(&mut parsed, current);
+    if keep_node {
+        parsed = parsed.for_node(current);
+    }
+    keep_account(&mut parsed, current);
+    parsed
 }
 
 /// The sign-in credentials change only through the account routes, which ask for the password and
@@ -404,6 +419,27 @@ fn keep_account(config: &mut DitchConfig, current: &DitchConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_revoked_during_an_import_stays_revoked() {
+        let token = |id: &str| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "digest": "00", "permissions": {}, "created": 1,
+            }))
+            .expect("token")
+        };
+        let mut before = DitchConfig::default();
+        before.panel.api_tokens = vec![token("one"), token("two")];
+        before.panel.password_hash = Some("old".to_owned());
+        let mut now = before.clone();
+        now.panel.api_tokens.truncate(1);
+        now.panel.password_hash = Some("new".to_owned());
+
+        let saved = settle(before, &now, true);
+
+        assert_eq!(saved.panel.api_tokens, now.panel.api_tokens);
+        assert_eq!(saved.panel.password_hash.as_deref(), Some("new"));
+    }
 
     #[test]
     fn an_archive_reads_back_what_was_written() {

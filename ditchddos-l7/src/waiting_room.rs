@@ -16,6 +16,7 @@ use http::header::{
 };
 use http::{Request, Response, StatusCode};
 use ring::hmac;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,14 +27,36 @@ const TICKET_SECS: u64 = 6 * 3600;
 const PRUNE_EVERY_MS: u64 = 1000;
 /// Past this, admitted visitors whose node restarted are let in without being counted again.
 const MAX_TRACKED: usize = 1 << 18;
+/// One client, as [`crate::net::client_bucket`] counts them, may always hold a place in this many
+/// of the room, and more only while over half of the room is free. Without a bound, a client that
+/// sends no cookie takes a new place with every request; the bound is this wide because many
+/// visitors of a mobile carrier or an office share one address.
+const CLIENT_SHARE: u32 = 4;
+/// How many tickets one client may hold in line, whatever the size of the room.
+const MIN_CLIENT_TICKETS: usize = 32;
 
 static ROOMS: LazyLock<DashMap<String, Arc<Room>>> = LazyLock::new(DashMap::new);
+
+#[derive(Debug)]
+struct Visitor {
+    /// In milliseconds.
+    last_seen: u64,
+    /// Whose share the place counts towards, even after the visitor moves to another address.
+    client: IpAddr,
+}
+
+#[derive(Debug, Default)]
+struct Client {
+    inside: u32,
+    /// Tickets whose turn has not come yet.
+    tickets: Vec<u64>,
+}
 
 /// Kept across configuration reloads, which must not empty the room or reshuffle the queue.
 #[derive(Default)]
 struct Room {
-    /// Admitted visitors and when each was last seen, in milliseconds.
-    active: DashMap<u64, u64, foldhash::fast::RandomState>,
+    active: DashMap<u64, Visitor, foldhash::fast::RandomState>,
+    clients: DashMap<IpAddr, Client>,
     /// Tickets that have been let in, until their cookie expires (in seconds). A ticket admits
     /// once: replayed, or handed to others, it would take a new place every time.
     consumed: DashMap<u64, u64>,
@@ -126,7 +149,18 @@ impl Room {
                 .is_ok()
         {
             let since = now_ms.saturating_sub(settings.session_secs.saturating_mul(1000));
-            self.active.retain(|_, seen| *seen >= since);
+            self.active.retain(|_, visitor| {
+                let stays = visitor.last_seen >= since;
+                if !stays && let Some(mut client) = self.clients.get_mut(&visitor.client) {
+                    client.inside = client.inside.saturating_sub(1);
+                }
+                stays
+            });
+            let upto = self.admitted_upto.load(Ordering::Acquire);
+            self.clients.retain(|_, client| {
+                client.tickets.retain(|ticket| *ticket > upto);
+                client.inside > 0 || !client.tickets.is_empty()
+            });
             let now = now_ms / 1000;
             self.consumed.retain(|_, expires| *expires > now);
             self.counted.store(self.active.len(), Ordering::Release);
@@ -134,14 +168,50 @@ impl Room {
         self.counted.load(Ordering::Acquire)
     }
 
-    fn admit(&self, id: u64, now_ms: u64) {
+    fn admit(&self, id: u64, client: IpAddr, now_ms: u64) {
+        if let Some(mut visitor) = self.active.get_mut(&id) {
+            visitor.last_seen = now_ms;
+            return;
+        }
         // Not `active.len()`, which locks every shard in turn, for each request of a visitor.
+        let visitor = Visitor {
+            last_seen: now_ms,
+            client,
+        };
         if self.counted.load(Ordering::Acquire) < MAX_TRACKED
-            && self.active.insert(id, now_ms).is_none()
+            && self.active.insert(id, visitor).is_none()
         {
             self.counted.fetch_add(1, Ordering::AcqRel);
+            self.clients.entry(client).or_default().inside += 1;
         }
         self.last_admit_ms.store(now_ms, Ordering::Release);
+    }
+
+    fn may_take_place(&self, client: IpAddr, free: u64, settings: &WaitingRoomConfig) -> bool {
+        free > u64::from(settings.max_active / 2)
+            || self
+                .clients
+                .get(&client)
+                .is_none_or(|client| client.inside < settings.max_active.div_ceil(CLIENT_SHARE))
+    }
+
+    /// A new place in line, or `None` when the client holds as many as it may.
+    fn issue_ticket(&self, client: IpAddr, settings: &WaitingRoomConfig) -> Option<u64> {
+        if self.clients.len() >= MAX_TRACKED && !self.clients.contains_key(&client) {
+            return Some(self.next_ticket.fetch_add(1, Ordering::AcqRel));
+        }
+        let most = (settings.max_active.div_ceil(CLIENT_SHARE) as usize).max(MIN_CLIENT_TICKETS);
+        let mut client = self.clients.entry(client).or_default();
+        if client.tickets.len() >= most {
+            let upto = self.admitted_upto.load(Ordering::Acquire);
+            client.tickets.retain(|ticket| *ticket > upto);
+            if client.tickets.len() >= most {
+                return None;
+            }
+        }
+        let ticket = self.next_ticket.fetch_add(1, Ordering::AcqRel);
+        client.tickets.push(ticket);
+        Some(ticket)
     }
 
     /// Tickets whose holders stopped asking would hold the line forever. Every live holder asks
@@ -188,6 +258,7 @@ impl Room {
     fn decide(
         &self,
         pass: Option<Pass>,
+        client: IpAddr,
         now_ms: u64,
         settings: &WaitingRoomConfig,
         new_id: impl FnOnce() -> u64,
@@ -201,7 +272,7 @@ impl Room {
         if let Some(Pass::Inside { id, expires }) = pass
             && expires > now
         {
-            self.admit(id, now_ms);
+            self.admit(id, client, now_ms);
             // Renewed once a quarter of the session has passed, not on every request.
             let renew = expires.saturating_sub(now) < session - session / 4;
             return Decision::Enter {
@@ -225,18 +296,28 @@ impl Room {
             }
             _ => None,
         };
+        let may_enter = free > 0 && self.may_take_place(client, free, settings);
+        // The turn of a client past its share goes to the next in line, who would otherwise wait
+        // behind it beside free places. The ticket stays good for when the client has room again.
+        let queue = |ticket: u64| {
+            if may_enter || free == 0 {
+                self.window_min.fetch_min(ticket, Ordering::AcqRel);
+            } else if ticket <= upto.saturating_add(free) {
+                self.admitted_upto.fetch_max(ticket, Ordering::AcqRel);
+            }
+        };
         if let Some((ticket, _)) = held {
-            self.window_min.fetch_min(ticket, Ordering::AcqRel);
+            queue(ticket);
         }
         match held {
             Some((ticket, expires))
                 if ticket <= upto.saturating_add(free)
-                    && free > 0
+                    && may_enter
                     && self.consume(ticket, expires) =>
             {
                 self.admitted_upto.fetch_max(ticket, Ordering::AcqRel);
                 let id = new_id();
-                self.admit(id, now_ms);
+                self.admit(id, client, now_ms);
                 Decision::Enter {
                     cookie: Some(enter(id)),
                 }
@@ -247,16 +328,22 @@ impl Room {
                 cookie: None,
             },
             // Nobody in line and a place free: straight in.
-            None if free > 0 && issued <= upto => {
+            None if may_enter && issued <= upto => {
                 let id = new_id();
-                self.admit(id, now_ms);
+                self.admit(id, client, now_ms);
                 Decision::Enter {
                     cookie: Some(enter(id)),
                 }
             }
             None => {
-                let ticket = self.next_ticket.fetch_add(1, Ordering::AcqRel);
-                self.window_min.fetch_min(ticket, Ordering::AcqRel);
+                let Some(ticket) = self.issue_ticket(client, settings) else {
+                    return Decision::Wait {
+                        ticket: issued + 1,
+                        ahead: ahead(issued + 1, upto, free),
+                        cookie: None,
+                    };
+                };
+                queue(ticket);
                 Decision::Wait {
                     ticket,
                     ahead: ahead(ticket, upto, free),
@@ -364,10 +451,10 @@ fn unix_now_ms() -> u64 {
 
 /// A /16 for IPv4 and a /32 for IPv6: wide enough that a phone moving between addresses of its
 /// carrier keeps its place, narrow enough that a pass does not travel across networks.
-fn client_network(ip: std::net::IpAddr) -> Vec<u8> {
+fn client_network(ip: IpAddr) -> Vec<u8> {
     match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => v4.octets()[..2].to_vec(),
-        std::net::IpAddr::V6(v6) => {
+        IpAddr::V4(v4) => v4.octets()[..2].to_vec(),
+        IpAddr::V6(v6) => {
             let mut network = vec![6];
             network.extend_from_slice(&v6.octets()[..4]);
             network
@@ -383,6 +470,14 @@ fn random_id() -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+/// Signs passes while `server_secret_key` is one an attacker could know. They end with the process.
+static OWN_SECRET: LazyLock<String> = LazyLock::new(|| {
+    tracing::warn!(
+        "`server_secret_key` is weak, so waiting room passes are signed with a key of this process"
+    );
+    (0..4).map(|_| format!("{:016x}", random_id())).collect()
+});
+
 /// Whether this request must pass through the room at all.
 #[must_use]
 pub fn applies(domain: &DomainConfig, uri: &http::Uri) -> bool {
@@ -391,7 +486,7 @@ pub fn applies(domain: &DomainConfig, uri: &http::Uri) -> bool {
         return false;
     }
     // As the backend resolves it, so `/exempt/../checkout` is not exempt.
-    let path = crate::waf::RequestPath::parse(uri).normalized;
+    let path = crate::waf::normalized_path(uri);
     !room.exempt_paths.iter().any(|prefix| {
         let prefix = prefix.trim().trim_end_matches('/');
         !prefix.is_empty()
@@ -434,15 +529,23 @@ pub(crate) fn check(
     domain: &DomainConfig,
 ) -> Outcome {
     let settings = &domain.waiting_room;
-    let signer = Signer::new(
-        &ctx.config().server_secret_key,
-        &domain.domain,
-        &client_network(ctx.client_ip()),
-    );
+    let config = ctx.config();
+    let secret = if config.has_strong_server_secret() {
+        &config.server_secret_key
+    } else {
+        &*OWN_SECRET
+    };
+    let signer = Signer::new(secret, &domain.domain, &client_network(ctx.client_ip()));
     let pass = cookie_value(req.headers(), COOKIE_NAME).and_then(|value| signer.read(value));
     let room = Room::get(&domain.domain);
     let secure = ctx.connection().is_encrypted();
-    match room.decide(pass, unix_now_ms(), settings, random_id) {
+    match room.decide(
+        pass,
+        crate::net::client_bucket(ctx.client_ip()),
+        unix_now_ms(),
+        settings,
+        random_id,
+    ) {
         Decision::Enter { cookie } => {
             Outcome::Enter(cookie.and_then(|pass| set_cookie(&signer, pass, secure)))
         }
@@ -548,6 +651,12 @@ mod tests {
         }
     }
 
+    /// A client nobody else is.
+    fn any() -> IpAddr {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        std::net::Ipv4Addr::from(0x0a00_0000 | NEXT.fetch_add(1, Ordering::Relaxed)).into()
+    }
+
     fn fresh() -> Room {
         Room::new()
     }
@@ -568,14 +677,14 @@ mod tests {
             ids
         };
         let t = 1_000_000;
-        let first = room.decide(None, t, &limits, &mut id);
+        let first = room.decide(None, any(), t, &limits, &mut id);
         assert!(matches!(first, Decision::Enter { cookie: Some(_) }));
         assert!(matches!(
-            room.decide(None, t, &limits, &mut id),
+            room.decide(None, any(), t, &limits, &mut id),
             Decision::Enter { .. }
         ));
 
-        let third = room.decide(None, t, &limits, &mut id);
+        let third = room.decide(None, any(), t, &limits, &mut id);
         assert!(
             matches!(
                 third,
@@ -587,7 +696,7 @@ mod tests {
             ),
             "{third:?}"
         );
-        let fourth = room.decide(None, t, &limits, &mut id);
+        let fourth = room.decide(None, any(), t, &limits, &mut id);
         assert!(matches!(
             fourth,
             Decision::Wait {
@@ -600,20 +709,20 @@ mod tests {
         // Someone inside keeps their place while they keep coming back.
         let inside = cookie(&first);
         assert!(matches!(
-            room.decide(inside, t + 5_000, &limits, &mut id),
+            room.decide(inside, any(), t + 5_000, &limits, &mut id),
             Decision::Enter { .. }
         ));
 
         // Once both inside have gone quiet for a session, the two in line get their places.
         let later = t + 66_000 + PRUNE_EVERY_MS;
-        let second_in_line = room.decide(cookie(&fourth), later, &limits, &mut id);
+        let second_in_line = room.decide(cookie(&fourth), any(), later, &limits, &mut id);
         assert!(
             matches!(second_in_line, Decision::Enter { .. }),
             "{second_in_line:?}"
         );
-        let first_in_line = room.decide(cookie(&third), later, &limits, &mut id);
+        let first_in_line = room.decide(cookie(&third), any(), later, &limits, &mut id);
         assert!(matches!(first_in_line, Decision::Enter { .. }));
-        let newcomer = room.decide(None, later, &limits, id);
+        let newcomer = room.decide(None, any(), later, &limits, id);
         assert!(
             matches!(newcomer, Decision::Wait { ticket: 3, .. }),
             "{newcomer:?}"
@@ -626,18 +735,18 @@ mod tests {
         let limits = settings(1);
         let id = || 7;
         let t = 5_000_000;
-        room.decide(None, t, &limits, id);
-        let waiting = room.decide(None, t, &limits, id);
+        room.decide(None, any(), t, &limits, id);
+        let waiting = room.decide(None, any(), t, &limits, id);
         assert!(matches!(waiting, Decision::Wait { ticket: 1, .. }));
         // The place frees up; a newcomer still queues behind ticket 1, who is let in when it asks.
         let later = t + 61_000 + PRUNE_EVERY_MS;
-        let newcomer = room.decide(None, later, &limits, id);
+        let newcomer = room.decide(None, any(), later, &limits, id);
         assert!(
             matches!(newcomer, Decision::Wait { ticket: 2, .. }),
             "{newcomer:?}"
         );
         assert!(matches!(
-            room.decide(cookie(&waiting), later, &limits, id),
+            room.decide(cookie(&waiting), any(), later, &limits, id),
             Decision::Enter { .. }
         ));
     }
@@ -648,20 +757,129 @@ mod tests {
         let limits = settings(1);
         let id = || 9;
         let t = 9_000_000;
-        room.decide(None, t, &limits, id);
+        room.decide(None, any(), t, &limits, id);
         for _ in 0..5 {
-            room.decide(None, t, &limits, id);
+            room.decide(None, any(), t, &limits, id);
         }
         // Everyone in line went away; after two quiet refreshes a newcomer gets the free place.
         let later = t + 61_000 + PRUNE_EVERY_MS;
-        let late = room.decide(None, later, &limits, id);
+        let late = room.decide(None, any(), later, &limits, id);
         assert!(matches!(late, Decision::Wait { .. }));
         let much_later = later + 21_000;
         let ticket = cookie(&late);
         assert!(matches!(
-            room.decide(ticket, much_later, &limits, id),
+            room.decide(ticket, any(), much_later, &limits, id),
             Decision::Enter { .. }
         ));
+    }
+
+    #[test]
+    fn visitors_inside_do_not_keep_abandoned_tickets_in_line() {
+        let room = fresh();
+        let limits = settings(2);
+        let mut ids = 0;
+        let mut id = || {
+            ids += 1;
+            ids
+        };
+        let t = 9_000_000;
+        let mut staying = cookie(&room.decide(None, any(), t, &limits, &mut id));
+        room.decide(None, any(), t, &limits, &mut id);
+        for _ in 0..5 {
+            room.decide(None, any(), t, &limits, &mut id);
+        }
+        let waiting = cookie(&room.decide(None, any(), t, &limits, &mut id));
+        // One visitor browses on, the other is gone, and only the last ticket still asks.
+        let mut entered = false;
+        for step in 1..40 {
+            let now = t + step * 5_000;
+            if let Some(renewed) = cookie(&room.decide(staying, any(), now, &limits, &mut id)) {
+                staying = Some(renewed);
+            }
+            entered |= matches!(
+                room.decide(waiting, any(), now, &limits, &mut id),
+                Decision::Enter { .. }
+            );
+        }
+        assert!(entered);
+    }
+
+    #[test]
+    fn one_network_cannot_keep_everyone_else_out() {
+        let room = fresh();
+        let limits = settings(10);
+        let mut ids = 0;
+        let mut id = || {
+            ids += 1;
+            ids
+        };
+        let t = 1_000_000;
+        let greedy = any();
+        let mut tickets = Vec::new();
+        for _ in 0..200 {
+            if let Decision::Wait { cookie, .. } = room.decide(None, greedy, t, &limits, &mut id) {
+                tickets.extend(cookie);
+            }
+        }
+        let inside = room.counted.load(Ordering::Acquire);
+        assert_eq!(
+            inside, 5,
+            "half of an empty room, for many visitors at one address"
+        );
+        for _ in 0..2 {
+            let other = room.decide(None, any(), t, &limits, &mut id);
+            assert!(matches!(other, Decision::Enter { .. }), "{other:?}");
+        }
+
+        // Its tickets neither take the rest nor hold up the visitors behind them.
+        for ticket in &tickets {
+            let held = room.decide(Some(*ticket), greedy, t + 1, &limits, &mut id);
+            assert!(matches!(held, Decision::Wait { .. }), "{held:?}");
+        }
+        for _ in 0..3 {
+            let other = room.decide(None, any(), t + 1, &limits, &mut id);
+            assert!(matches!(other, Decision::Enter { .. }), "{other:?}");
+        }
+        assert!(matches!(
+            room.decide(None, any(), t + 1, &limits, &mut id),
+            Decision::Wait { .. }
+        ));
+
+        // Once its visitors gave up their places, a ticket whose turn it passed on lets one in.
+        let later = t + 61_000 + PRUNE_EVERY_MS;
+        assert!(matches!(
+            room.decide(Some(tickets[0]), greedy, later, &limits, &mut id),
+            Decision::Enter { .. }
+        ));
+    }
+
+    #[test]
+    fn a_client_holds_a_bounded_part_of_the_line() {
+        let room = fresh();
+        let limits = settings(1);
+        let t = 1_000_000;
+        room.decide(None, any(), t, &limits, || 1);
+        let greedy = any();
+        for _ in 0..500 {
+            room.decide(None, greedy, t, &limits, || 2);
+        }
+        let last = room.decide(None, greedy, t, &limits, || 2);
+        assert!(
+            matches!(last, Decision::Wait { cookie: None, .. }),
+            "{last:?}"
+        );
+        let other = room.decide(None, any(), t, &limits, || 3);
+        assert!(
+            matches!(
+                other,
+                Decision::Wait {
+                    cookie: Some(_),
+                    ahead: 32,
+                    ..
+                }
+            ),
+            "{other:?}"
+        );
     }
 
     #[test]
@@ -674,20 +892,20 @@ mod tests {
             ids
         };
         let t = 1_000_000;
-        room.decide(None, t, &limits, &mut id);
-        let waiting = room.decide(None, t, &limits, &mut id);
+        room.decide(None, any(), t, &limits, &mut id);
+        let waiting = room.decide(None, any(), t, &limits, &mut id);
         let ticket = cookie(&waiting);
         assert!(matches!(ticket, Some(Pass::Ticket { .. })));
 
         // The first visitor leaves; the ticket gets its place.
         let later = t + 66_000 + PRUNE_EVERY_MS;
         assert!(matches!(
-            room.decide(ticket, later, &limits, &mut id),
+            room.decide(ticket, any(), later, &limits, &mut id),
             Decision::Enter { cookie: Some(_) }
         ));
 
         // The same ticket again, by its holder or anyone they gave it to, waits at the back.
-        let replay = room.decide(ticket, later + 1, &limits, &mut id);
+        let replay = room.decide(ticket, any(), later + 1, &limits, &mut id);
         assert!(
             matches!(replay, Decision::Wait { ticket: 2, .. }),
             "{replay:?}"

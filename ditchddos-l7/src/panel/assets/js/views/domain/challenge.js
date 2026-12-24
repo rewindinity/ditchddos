@@ -49,9 +49,11 @@ export async function render(root, { domain: name }) {
       form.touch();
     };
 
+    const usesTurnstile = (type) =>
+      type === "turnstile" || (type === "managed" && challenge.managed_fallback === "turnstile");
     const turnstile = el(
       "div.section-body",
-      { hidden: challenge.active_type !== "turnstile" },
+      { hidden: !usesTurnstile(challenge.active_type) },
       field(t("Site key"), input(challenge.turnstile_site_key, (value) => set("turnstile_site_key")(value || null))),
       field(
         t("Secret key"),
@@ -78,7 +80,7 @@ export async function render(root, { domain: name }) {
         t("Challenge"),
         null,
         field(t("Show visitors"), select(challenge.active_type, TYPES, (value) => {
-          turnstile.hidden = value !== "turnstile" && !(value === "managed" && challenge.managed_fallback === "turnstile");
+          turnstile.hidden = !usesTurnstile(value);
           fallback.hidden = value !== "managed";
           set("active_type")(value);
         })),

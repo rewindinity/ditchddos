@@ -265,8 +265,9 @@ function ja4Section(waf, touch, shared) {
       waf.anti_bot.ja4_tool_fingerprints = values;
       touch();
     }, { label: t("For this domain") }),
-    ja4List(draft.fingerprints, (values) => { draft.fingerprints = values; }, { label: t("For every domain") }),
-    button(t("Save the list for every domain"), async () => {
+    // Without the list that is saved now, saving would replace it with an empty one.
+    shared.loaded && ja4List(draft.fingerprints, (values) => { draft.fingerprints = values; }, { label: t("For every domain") }),
+    shared.loaded && button(t("Save the list for every domain"), async () => {
       const saved = await api.updateJa4(draft.fingerprints);
       shared.ja4_tool_fingerprints = saved.ja4_tool_fingerprints;
       toast(t("Saved the JA4 list for every domain"));
@@ -713,6 +714,7 @@ export async function render(root, { domain: name, params }) {
   try {
     let agents;
     [sets, shared, agents] = await Promise.all([api.ipSets(), api.settings(), api.agents().catch(() => null)]);
+    shared.loaded = true;
     const categories = agents?.categories ?? [];
     agentCategories = categories.filter((category) => !category.own_field).map((category) => category.name);
     useAgentCategories(categories.map((category) => category.name));

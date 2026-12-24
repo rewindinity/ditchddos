@@ -128,3 +128,8 @@ the code (through `.agent/schema_summary.md`) and those pages into
   they were built with. A self-hosted runner must not have a newer glibc than 2.35,
   or the binaries stop running on Debian 12 and Ubuntu 22.04. The logic is in `.github/scripts/plan-release.mjs`, the list of platforms in
   `release.yml`.
+
+  A pull request brings its own `ci.yml`, which can ask for any runner the repository has. Before a
+  self-hosted runner is registered, put it in a runner group that only `release.yml` may use, or
+  make it ephemeral, and require approval for the workflows of all outside contributors (Settings →
+  Actions). Otherwise a pull request can run on the machine that builds releases.

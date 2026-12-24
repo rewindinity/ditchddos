@@ -80,6 +80,9 @@ pub use tls::{PanelCertResolver, PanelCertificates, binds_overlap, effective_tls
 const MAX_CONNECTIONS: usize = 256;
 /// A browser opens six at most; the rest of a busy address waits for them.
 pub(crate) const MAX_CONNECTIONS_PER_ADDRESS: usize = 16;
+pub(crate) use activity::ACTIVITY_FILE;
+pub(crate) use restore_points::DIR as RESTORE_POINTS_DIR;
+
 pub(crate) const INITIAL_PASSWORD_FILE: &str = "panel-initial-password";
 /// A hash takes a core for about 100 ms, and this port has no WAF in front of it.
 const MAX_CONCURRENT_HASHES: usize = 2;
@@ -164,8 +167,16 @@ pub(crate) struct Panel {
     hashing: Semaphore,
     /// Password checks of a signed-in administrator, which sign-in traffic must not starve.
     step_up_hashing: Semaphore,
+    /// The same for panel users, who must not hold up the administrator's confirmations.
+    user_step_up_hashing: Semaphore,
+    user_sign_ins: auth::UserLimiter,
+    user_wrong_passwords: auth::UserLimiter,
+    /// Domains whose certificate is being ordered by hand, so that repeated requests for one
+    /// domain cannot queue in front of the orders of the others.
+    renewing: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Held across read, change and save, so that two edits cannot lose one another.
     config_edits: Mutex<()>,
+    blocklist_edits: Mutex<()>,
     stats: Stats,
     secure_cookies: bool,
     notifier: Notifier,
@@ -306,7 +317,12 @@ impl PanelServer {
             throttle: LoginThrottle::default(),
             hashing: Semaphore::new(MAX_CONCURRENT_HASHES),
             step_up_hashing: Semaphore::new(1),
+            user_step_up_hashing: Semaphore::new(1),
+            user_sign_ins: auth::UserLimiter::default(),
+            user_wrong_passwords: auth::UserLimiter::default(),
+            renewing: std::sync::Mutex::default(),
             config_edits: Mutex::new(()),
+            blocklist_edits: Mutex::new(()),
             secure_cookies: acceptor.is_some(),
             notifier,
             totp: account::TotpState::default(),

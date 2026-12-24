@@ -49,7 +49,8 @@ An update:
 
 `--prerelease` takes the newest release even when it is a beta (while no stable release exists, the
 newest beta is taken anyway), and `--force` installs the requested release even when it is the
-installed one.
+installed one. Without `--version`, an update never goes back: a node on a pre-release stays on it
+until a newer release is out.
 
 While the repository is private, pass a GitHub token that can read it; the script then fetches the
 release files through the API:
@@ -59,6 +60,12 @@ export GITHUB_TOKEN=github_pat_…
 curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
     https://raw.githubusercontent.com/rewindinity/ditchddos/main/install.sh | sudo -E bash
 ```
+
+The script sends the token to GitHub only, never to a mirror named in `DITCHDDOS_DOWNLOAD_BASE`.
+
+`update.sh` runs the `install.sh` beside it only if nobody but root and you can write to that file and
+its directory. Anywhere else, such as in `/tmp`, it downloads the latest one and checks it against
+`SHA256SUMS`.
 
 A release may be skipped: any newer release of the same major version updates in one step and
 migrates the configuration when it loads it. An older release refuses keys a newer one has written,

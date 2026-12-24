@@ -16,6 +16,8 @@ use tokio::time::Instant;
 const MAX_DATAGRAM: usize = 65_535;
 /// Datagrams of one client that wait for its backend; more are lost, as on a full link.
 const QUEUE: usize = 64;
+/// And their bytes, enough for a full queue of ordinary packets.
+const QUEUE_BYTES: usize = 128 * 1024;
 /// Datagrams taken in a row before other work gets a turn.
 const BATCH: usize = 64;
 const BAN_CHECK: Duration = Duration::from_secs(10);
@@ -211,7 +213,7 @@ struct Link {
     opened: Instant,
     backend: OnceLock<UdpSocket>,
     /// What came before the backend was there.
-    waiting: Mutex<Vec<Vec<u8>>>,
+    waiting: Mutex<Waiting>,
     /// Milliseconds since `opened`, of the last datagram either way.
     active: AtomicU64,
     answered: AtomicBool,
@@ -220,6 +222,21 @@ struct Link {
     closed: AtomicBool,
     told_to_leave: AtomicBool,
     leave: Notify,
+}
+
+#[derive(Default)]
+struct Waiting {
+    datagrams: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+impl Waiting {
+    fn hold(&mut self, datagram: &[u8]) {
+        if self.datagrams.len() < QUEUE && self.bytes + datagram.len() <= QUEUE_BYTES {
+            self.bytes += datagram.len();
+            self.datagrams.push(datagram.to_vec());
+        }
+    }
 }
 
 struct Ended<'a>(&'a Link);
@@ -278,8 +295,7 @@ impl Link {
         // Set under the lock, after what waited went out.
         match self.backend.get() {
             Some(backend) => self.send(backend, datagram, stream),
-            None if waiting.len() < QUEUE => waiting.push(datagram.to_vec()),
-            None => {}
+            None => waiting.hold(datagram),
         }
         true
     }
@@ -302,7 +318,7 @@ impl Link {
 
     fn connected(&self, backend: UdpSocket, stream: &Stream) -> Option<&UdpSocket> {
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        for datagram in std::mem::take(&mut *waiting) {
+        for datagram in std::mem::take(&mut waiting.datagrams) {
             self.send(&backend, &datagram, stream);
         }
         let _ = self.backend.set(backend);
@@ -445,4 +461,24 @@ fn answer(
         }
         held
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_waits_for_a_backend_is_capped_in_bytes() {
+        let mut waiting = Waiting::default();
+        for _ in 0..QUEUE + 1 {
+            waiting.hold(&[0; 1_472]);
+        }
+        assert_eq!(waiting.datagrams.len(), QUEUE, "ordinary packets fill it");
+
+        let mut waiting = Waiting::default();
+        for _ in 0..QUEUE {
+            waiting.hold(&[0; MAX_DATAGRAM]);
+        }
+        assert_eq!(waiting.datagrams.len(), QUEUE_BYTES / MAX_DATAGRAM);
+    }
 }

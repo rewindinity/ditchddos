@@ -6,6 +6,69 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.6: reload `ditchddos-xdp@*` for the filter fixes below, which the installer does; L7 alone does
+  not bring them.
+- To v0.0.6: countries, networks and ASNs you let through, uptime monitors, `listeners.trusted_proxies`
+  and resolvers no longer pass the host firewall, the service filters or a target's `allow_only`; they
+  stay exempt from lists and bans. If one of them needs a closed port, add it to
+  `xdp.firewall.admin_networks` or to the `sources` of a rule **before** the update.
+- To v0.0.6: `ditchddos-xdp attach` fully trusts only the private networks of the interfaces it filters.
+  Those of other interfaces, such as container bridges, are exempt from lists and bans only.
+- To v0.0.6: a target on a narrower network also gets the rules of the wider targets around it, for the
+  ports it does not name.
+- To v0.0.6: a preset in observe mode no longer hides the enforced ones, so a node that observes may
+  start to drop what its other presets are set to drop.
+- To v0.0.6: `ditchddos-xdp cidr add` refuses `/0`, and `cidr load` skips it.
+- To v0.0.6: a node with `database_config_url` starts with its own `config.json` when the database does
+  not answer or its row is not valid, where it did not start before. Look for
+  `Starting with the local config.json` in the log if a node seems to ignore the table.
+- To v0.0.6: the waiting room gives one address (an IPv6 /64) at most a quarter of the places once half
+  of the room is taken. If many of your visitors share one address, let it through with a `pass` rule.
+- To v0.0.6: nodes that receive certificates from another one serve a renewed ACME certificate at once.
+  Until now they went on with the old one until a restart, so restart nodes you do not update yet.
+- To v0.0.6: `ditchddos` started by hand as root, on a terminal, refuses a base directory that belongs
+  to the service account; use `systemctl start ditchddos`. `install.sh update` no longer takes a node
+  back from a newer pre-release to the latest stable one; name it with `--version` for that.
+- To v0.0.6: tokens and panel users with `simulation: write` can aim a protection check only at public
+  addresses and at your nodes.
+- To v0.0.6: **API protection** now also covers other spellings of a protected path (`/%61pi`, `//api`,
+  `/API`) and `/api` for `/api/`. In enforce mode a repeated API key or `Authorization` header, a token
+  whose `exp` or `nbf` is not a number, and a JSON body that names a member twice are refused.
+- To v0.0.6: where a domain inspects form bodies or enforces the CRS, a compressed request body is
+  answered with 415 and one that stalls with 408 (rule `body:slow`). The CRS also scores the text
+  fields of multipart forms, and gives five points to a body that claims to be JSON and is not. If
+  uploads or API clients are refused after the update, look for these rules in the log.
+- To v0.0.6: `X-Forwarded-Prefix` from a client reaches the backend only through a trusted proxy or
+  with `pass_client_headers`, and forwarding headers spelled with underscores never do. Requests a
+  cache rule covers also lose `X-Forwarded-Path` and the method override headers; list
+  `X-Forwarded-Prefix` in the rule's `key.headers` if your application needs it there.
+- To v0.0.6: `max_requests_per_backend`, `max_requests_per_client` and adaptive protection count
+  WebSocket handshakes. Open WebSockets no longer use up `max_requests_per_backend`.
+- To v0.0.6: `listeners.max_connections` also caps HTTP/3 connections, counted apart from the TCP ones.
+  An HTTP/3 connection without a request closes after `listeners.http2.idle_timeout_secs`, and holds
+  at most 4 MiB its client has not acknowledged.
+- To v0.0.6: the cache counts what small entries really cost, about 1.5 KiB plus 100 bytes per header,
+  so a cache of many tiny objects holds fewer of them. Raise `global_cache_max_bytes` if the hit rate
+  drops. Answers to requests with an API protection key are shared only if the rule lists that header
+  in `key.headers`, and on cached paths a backend is asked for gzip or no compression.
+- To v0.0.6: a node that joined a cluster with a command from an earlier release still uses the key in
+  that command. Give each such node a new one once, with **New key for this node** on the Clusters
+  page. New joins do it by themselves.
+- To v0.0.6: a push to a node that takes only some scopes carries only those, so the first round after
+  the update may push again to nodes that were in sync. Such a node also refuses feed updates and
+  certificate renewals asked by its source unless it takes `sets_feeds`, `sets_geo_asn` or
+  `certificates`, and a promoted node refuses files until it is given back.
+- To v0.0.6: an event export file may not take the place of a file the node keeps for itself, such as
+  `emergency-off` or `state/bans.json`; such a sink is skipped with an error in the log.
+- To v0.0.6: a panel user has at most 8 sessions and 10 sign-ins a minute, so scripts should keep their
+  session or use an API token. Users and tokens limited to some domains get only their own domain back
+  when they switch Under Attack mode or change its TLS. `created_by` of a ban and `by` of an Under
+  Attack switch name the user or token that did it.
+- To v0.0.6: User-Agent sets of more than 64 categories no longer stop the node; the surplus ones are
+  left out with a warning in the log.
+- To v0.0.6: a token or user with `datasets: write` could replace ACME certificates. If you gave that
+  permission to someone you would not trust with them, look for files you did not expect in
+  `certs/acme/` before you restart, and replace those certificates.
 - To v0.0.6: a static site never serves DitchDDoS' own files: those directly in the base directory
   (`/etc/ditchddos` by default) and everything in its `certs`, `state`, `ipsets`, `agents` and
   `templates`. A directory of yours beside them, such as `/etc/ditchddos/www`, is served as before.

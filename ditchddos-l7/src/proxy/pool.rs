@@ -1,4 +1,5 @@
 use crate::proxy::ProxyError;
+use crate::proxy::body_limit::BodyAbortSignal;
 use crate::server::handler::{BodyError, ReqBody, RespBody};
 use crate::tls::{AcceptAnyServerCert, crypto_provider, system_root_store};
 use arc_swap::ArcSwapOption;
@@ -676,6 +677,9 @@ type TlsConfigMap = Mutex<
 >;
 const TLS_FAILURE_KEPT: Duration = Duration::from_secs(30);
 const DESCRIPTOR_WAIT: Duration = Duration::from_secs(30);
+/// An idle connection is ready at once. One that is not still has work of its own, and whoever
+/// waited for it would be held up for as long as that takes.
+const READY_WAIT: Duration = Duration::from_millis(100);
 const MAX_CA_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Keep-Alive connection pool supporting `http://` and `https://` upstreams with per-request
@@ -796,8 +800,11 @@ impl UpstreamPool {
             return Ok((self.checked_out_h2(origin, sender, share), true));
         }
 
+        // One deadline for all of them, so a run of stuck connections costs one wait.
+        let ready_by = tokio::time::Instant::now() + READY_WAIT;
         while let Some(mut candidate) = origin.pop_fresh_idle(self.idle_timeout) {
-            if candidate.sender.ready().await.is_ok() {
+            let ready = tokio::time::timeout_at(ready_by, candidate.sender.ready()).await;
+            if matches!(ready, Ok(Ok(()))) {
                 let checked = CheckedOutConn {
                     origin: Arc::clone(origin),
                     max_idle: checkout.max_idle,
@@ -807,6 +814,7 @@ impl UpstreamPool {
                         conn_task: Some(candidate.conn_task),
                     },
                     budget: candidate.budget,
+                    upload: None,
                 };
                 return Ok((checked, true));
             }
@@ -820,8 +828,16 @@ impl UpstreamPool {
             return Ok((conn, false));
         }
 
+        let mut connect_timeout = checkout.connect_timeout;
         let _dialing = if origin.speaks_h2.load(Ordering::Relaxed) {
-            let guard = origin.h2_dial.lock().await;
+            // Waiting for another request's dial counts toward the connect timeout, or requests
+            // to an origin that does not answer would dial one after another.
+            let asked = Instant::now();
+            let wait = connect_timeout.unwrap_or(DESCRIPTOR_WAIT);
+            let guard = tokio::time::timeout(wait, origin.h2_dial.lock())
+                .await
+                .map_err(|_| ProxyError::ConnectTimeout)?;
+            connect_timeout = connect_timeout.map(|limit| limit.saturating_sub(asked.elapsed()));
             if let Some(sender) = origin.shared_h2(self.idle_timeout) {
                 return Ok((self.checked_out_h2(origin, sender, share), true));
             }
@@ -830,13 +846,11 @@ impl UpstreamPool {
             None
         };
 
-        let stream = self
-            .dial(&origin.origin, checkout.connect_timeout, true)
-            .await?;
+        let stream = self.dial(&origin.origin, connect_timeout, true).await?;
         if !stream.negotiated_h2() {
             origin.speaks_h2.store(false, Ordering::Relaxed);
             let conn = self
-                .handshake_h1(origin, stream, checkout.connect_timeout, checkout.max_idle)
+                .handshake_h1(origin, stream, connect_timeout, checkout.max_idle, false)
                 .await?;
             return Ok((conn, false));
         }
@@ -848,7 +862,7 @@ impl UpstreamPool {
             .keep_alive_interval(H2_KEEP_ALIVE_INTERVAL)
             .keep_alive_timeout(H2_KEEP_ALIVE_TIMEOUT)
             .handshake(TokioIo::new(stream));
-        let (sender, conn) = match checkout.connect_timeout {
+        let (sender, conn) = match connect_timeout {
             Some(timeout) => tokio::time::timeout(timeout, handshake)
                 .await
                 .map_err(|_| ProxyError::ConnectTimeout)?
@@ -879,6 +893,7 @@ impl UpstreamPool {
                 _share: share,
             },
             budget: Arc::new(IoTimeoutBudget::new()),
+            upload: None,
         }
     }
 
@@ -902,7 +917,19 @@ impl UpstreamPool {
         max_idle: usize,
     ) -> Result<CheckedOutConn, ProxyError> {
         let stream = self.dial(&origin.origin, connect_timeout, false).await?;
-        self.handshake_h1(origin, stream, connect_timeout, max_idle)
+        self.handshake_h1(origin, stream, connect_timeout, max_idle, false)
+            .await
+    }
+
+    /// A connection of its own for a request that may become a WebSocket tunnel. It never goes to
+    /// the pool.
+    pub(crate) async fn connect_upgradable(
+        &self,
+        origin: &Arc<OriginPool>,
+        connect_timeout: Option<Duration>,
+    ) -> Result<CheckedOutConn, ProxyError> {
+        let stream = self.dial(&origin.origin, connect_timeout, false).await?;
+        self.handshake_h1(origin, stream, connect_timeout, 0, true)
             .await
     }
 
@@ -912,6 +939,7 @@ impl UpstreamPool {
         stream: UpstreamStream,
         connect_timeout: Option<Duration>,
         max_idle: usize,
+        upgradable: bool,
     ) -> Result<CheckedOutConn, ProxyError> {
         let budget = Arc::new(IoTimeoutBudget::new());
         let timeout_io = TimeoutIo::new(stream, Arc::clone(&budget));
@@ -929,9 +957,15 @@ impl UpstreamPool {
         };
 
         self.connections_created.fetch_add(1, Ordering::AcqRel);
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let conn_task = if upgradable {
+            tokio::spawn(async move {
+                let _ = conn.with_upgrades().await;
+            })
+        } else {
+            tokio::spawn(async move {
+                let _ = conn.await;
+            })
+        };
 
         Ok(CheckedOutConn {
             origin: Arc::clone(origin),
@@ -942,16 +976,8 @@ impl UpstreamPool {
                 conn_task: Some(conn_task),
             },
             budget,
+            upload: None,
         })
-    }
-
-    /// An HTTP/1.1 stream, as WebSocket tunnels need.
-    pub(crate) async fn dial_stream(
-        &self,
-        origin: &UpstreamOrigin,
-        connect_timeout: Option<Duration>,
-    ) -> Result<UpstreamStream, ProxyError> {
-        self.dial(origin, connect_timeout, false).await
     }
 
     async fn dial(
@@ -1113,6 +1139,8 @@ pub(crate) struct CheckedOutConn {
     idle_timeout: Duration,
     link: Link,
     pub(crate) budget: Arc<IoTimeoutBudget>,
+    /// The request body, when it is streamed to the backend while the client still sends it.
+    pub(crate) upload: Option<Arc<BodyAbortSignal>>,
 }
 
 impl CheckedOutConn {
@@ -1136,6 +1164,28 @@ impl CheckedOutConn {
             Link::H1 { sender, .. } => Some(sender.as_mut()?.send_request(req).await),
             Link::H2 { sender, .. } => Some(sender.send_request(req).await),
         }
+    }
+
+    /// Ends the exchange after the whole response. A backend may answer before it has read the
+    /// request, and until the rest of the upload is through, the connection serves nobody else and
+    /// still counts as `guard` says.
+    fn finish<G: Send + 'static>(self, guard: G) {
+        let Some(upload) = self
+            .upload
+            .as_ref()
+            .filter(|upload| !upload.has_ended())
+            .map(Arc::clone)
+        else {
+            self.return_to_pool();
+            return;
+        };
+        // The backend has nothing left to say, so only the upload's own pace limits it.
+        self.budget.read_timeout_ms.store(0, Ordering::Release);
+        tokio::spawn(async move {
+            let _guard = guard;
+            upload.ended().await;
+            self.return_to_pool();
+        });
     }
 
     pub(crate) fn return_to_pool(mut self) {
@@ -1193,7 +1243,8 @@ impl Drop for CheckedOutConn {
     }
 }
 
-/// `guard` lives until the body is dropped, which hyper does once it has sent the last byte.
+/// `guard` lives until the body is dropped, which hyper does once it has sent the last byte, or
+/// until the request's upload ends if that is later.
 pub(crate) fn wrap_upstream_response_body<G: Send + Sync + Unpin + 'static>(
     incoming: Incoming,
     conn: CheckedOutConn,
@@ -1203,7 +1254,7 @@ pub(crate) fn wrap_upstream_response_body<G: Send + Sync + Unpin + 'static>(
 ) -> RespBody {
     if incoming.is_end_stream() {
         if allow_keepalive {
-            conn.return_to_pool();
+            conn.finish(guard);
         }
         return crate::server::handler::empty_response_body();
     }
@@ -1214,7 +1265,7 @@ pub(crate) fn wrap_upstream_response_body<G: Send + Sync + Unpin + 'static>(
         allow_keepalive,
         read_timeout,
         frame_sleep: Deadline::default(),
-        _guard: guard,
+        guard: Some(guard),
     }
     .boxed()
 }
@@ -1227,16 +1278,20 @@ struct TrackedUpstreamBody<G> {
     allow_keepalive: bool,
     read_timeout: Option<Duration>,
     frame_sleep: Deadline,
-    _guard: G,
+    guard: Option<G>,
 }
 
-impl<G> TrackedUpstreamBody<G> {
+impl<G: Send + 'static> TrackedUpstreamBody<G> {
     fn finish_cleanly(&mut self) {
         if let Ok(slot) = self.conn.get_mut()
             && let Some(conn) = slot.take()
             && self.allow_keepalive
         {
-            conn.return_to_pool();
+            if conn.upload.is_none() {
+                conn.return_to_pool();
+            } else {
+                conn.finish(self.guard.take());
+            }
         }
     }
 
@@ -1249,7 +1304,7 @@ impl<G> TrackedUpstreamBody<G> {
     }
 }
 
-impl<G: Unpin> Body for TrackedUpstreamBody<G> {
+impl<G: Send + Unpin + 'static> Body for TrackedUpstreamBody<G> {
     type Data = Bytes;
     type Error = BodyError;
 
@@ -1365,6 +1420,30 @@ mod share_tests {
             "clearing what was seen leaves a newer connection"
         );
         assert!(origin.shared_h2(idle).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_another_dial_counts_toward_the_connect_timeout() {
+        let pool = UpstreamPool::default();
+        let origin = pool.origin(&UpstreamOrigin {
+            scheme: UpstreamScheme::Https,
+            host: "backend.example".to_string(),
+            port: 443,
+            tls: UpstreamTls::default(),
+        });
+        origin.speaks_h2.store(true, Ordering::Relaxed);
+        let _dialing = origin.h2_dial.lock().await;
+        let checkout = Checkout {
+            connect_timeout: Some(Duration::from_secs(3)),
+            http2: true,
+            max_idle: 1,
+            client: None,
+        };
+        let refused =
+            tokio::time::timeout(Duration::from_secs(4), pool.checkout(&origin, checkout))
+                .await
+                .expect("bounded by the connect timeout");
+        assert!(matches!(refused, Err(ProxyError::ConnectTimeout)));
     }
 
     #[test]

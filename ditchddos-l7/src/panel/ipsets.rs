@@ -67,20 +67,18 @@ fn category_kind(category: IpSetCategory) -> FileKind {
     }
 }
 
+/// An allow list, so that a kind added later, such as one holding keys, stays out of reach of the
+/// datasets permission.
 fn parse_ipset_kind(raw: &str) -> Result<FileKind, Refusal> {
     match FileKind::parse(raw) {
-        Some(kind)
-            if !matches!(
-                kind,
-                FileKind::Template
-                    | FileKind::Bans
-                    | FileKind::UnderAttack
-                    | FileKind::Certificate
-                    | FileKind::Agents
-            ) =>
-        {
-            Ok(kind)
-        }
+        Some(
+            kind @ (FileKind::Geoip
+            | FileKind::Malicious
+            | FileKind::Uptime
+            | FileKind::Proxies
+            | FileKind::Asn
+            | FileKind::Bots),
+        ) => Ok(kind),
         _ => Err(Refusal::not_found("unknown IP set category")),
     }
 }
@@ -474,5 +472,23 @@ impl Panel {
         })
         .await?;
         Ok(self.ip_sets())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_address_lists_are_ip_set_categories() {
+        let accepted: Vec<&str> = FileKind::ALL
+            .into_iter()
+            .map(FileKind::as_str)
+            .filter(|kind| parse_ipset_kind(kind).is_ok())
+            .collect();
+        assert_eq!(
+            accepted,
+            ["geoip", "malicious", "uptime", "proxies", "asn", "bots"]
+        );
     }
 }

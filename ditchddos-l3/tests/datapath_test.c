@@ -256,13 +256,19 @@ static __u64 stat_total(__u32 slot)
 	return total;
 }
 
-static void put_cidr4(const char *addr, __u32 prefixlen, __u8 action, __u8 preset)
+static void put_cidr4_set(const char *addr, __u32 prefixlen, __u8 action, __u8 preset,
+			  __u16 set_id)
 {
 	struct cidr_key_v4 key = { .prefixlen = prefixlen, .addr = v4(addr) };
-	struct cidr_rule rule = { .action = action, .preset_id = preset, .set_id = 7 };
+	struct cidr_rule rule = { .action = action, .preset_id = preset, .set_id = set_id };
 
 	if (bpf_map_update_elem(cidr4, &key, &rule, BPF_ANY))
 		abort();
+}
+
+static void put_cidr4(const char *addr, __u32 prefixlen, __u8 action, __u8 preset)
+{
+	put_cidr4_set(addr, prefixlen, action, preset, 7);
 }
 
 static void del_cidr4(const char *addr, __u32 prefixlen)
@@ -1847,16 +1853,22 @@ static int run_out(const struct frame *in, struct frame *out)
 	return (int)opts.retval;
 }
 
-static int run_tc(int fd, const struct frame *in)
+static int run_tc_from(int fd, const struct frame *in, __u32 ingress_ifindex)
 {
+	struct __sk_buff skb = { .ingress_ifindex = ingress_ifindex };
 	LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = in->bytes, .data_size_in = in->size,
-		    .repeat = 1);
+		    .ctx_in = &skb, .ctx_size_in = sizeof(skb), .repeat = 1);
 
 	if (bpf_prog_test_run_opts(fd, &opts)) {
 		perror("bpf_prog_test_run_opts tc");
 		exit(1);
 	}
 	return (int)opts.retval;
+}
+
+static int run_tc(int fd, const struct frame *in)
+{
+	return run_tc_from(fd, in, 0);
 }
 
 static __u32 sum_bytes(const __u8 *data, __u32 size)
@@ -2722,6 +2734,7 @@ static void test_the_egress_budget_meters_the_kernels_syn_acks(void)
 	reset_synproxy();
 }
 
+static int fw_forwards_map;
 static int fw_config_map, fw_ports_map, fw_src_map, fw_flows_map, proto_config_map, proto_stats_map;
 static int bucket_proto;
 static struct xdp_fw_config firewall;
@@ -2766,6 +2779,7 @@ static void reset_firewall(void)
 	}
 	clear_map(fw_src_map, sizeof(struct fw_src_key));
 	clear_map(fw_flows_map, sizeof(struct fw_flow_key));
+	clear_map(fw_forwards_map, sizeof(struct fw_flow_key));
 	clear_map(bucket_proto, sizeof(struct proto_bucket_key));
 	for (__u32 kind = 0; kind < PROTO_KINDS; kind++) {
 		struct xdp_proto_config off = { 0 };
@@ -2954,6 +2968,26 @@ static void test_replies_pass_only_for_flows_the_host_opened(void)
 	reset_firewall();
 }
 
+static void test_forwarded_flows_stay_out_of_the_hosts_own(void)
+{
+	__u32 server = v4("192.0.2.243");
+	struct fw_flow_key key = { .remote_port = 443, .local_port = HOST_PORT, .proto = IPPROTO_TCP };
+	struct frame f;
+	__u64 seen;
+
+	reset_firewall();
+	firewall.flows_ready = 1;
+	enforce(FW_MODE_ALLOW_SELECTED);
+	key.remote[10] = key.remote[11] = 0xff;
+	memcpy(&key.remote[12], &server, 4);
+	build_outbound(&f, server, IPPROTO_TCP, HOST_PORT, 443);
+	CHECK(run_tc_from(tc_egress, &f, 1) == TC_OK_RESULT);
+	CHECK(bpf_map_lookup_elem(fw_flows_map, &key, &seen) != 0);
+	/* What a container or a network behind this host opened is answered all the same. */
+	CHECK(tcp_ports_v4(server, 443, HOST_PORT, TCP_SYN | TCP_ACK) == XDP_PASS_RESULT);
+	reset_firewall();
+}
+
 static void test_without_flows_replies_pass_into_the_ephemeral_range(void)
 {
 	__u32 remote = v4("192.0.2.244");
@@ -3131,6 +3165,37 @@ static void test_ssh_meters_new_connections_and_bans_a_lasting_excess(void)
 	for (int i = 0; i < 6; i++)
 		CHECK(tcp_v4(v4("192.0.2.181"), SSH_PORT, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
 	del_cidr4("192.0.2.181", 32);
+	reset_firewall();
+}
+
+/* An attacker rotates the addresses of one IPv6 network for free, so it is one source. */
+static void test_ssh_meters_and_bans_an_ipv6_network(void)
+{
+	struct xdp_proto_config config = { .rate_milli = 12 * 1000 / 60, .burst = 2, .ban_after = 3,
+					   .ban_window_secs = 60, .ban_secs = 600 };
+	struct in6_addr source = v6("2001:db8:22:1::"), network = source;
+	struct ban_entry ban;
+	__u8 syn[64], ack[64];
+	__u32 syn_size = l4_tcp(syn, SSH_PORT, TCP_SYN, NULL, 0);
+	__u32 ack_size = l4_tcp(ack, 443, TCP_ACK, NULL, 0);
+	int passed = 0;
+
+	reset_firewall();
+	limits.v6_ban_prefix = 64;
+	push_limits();
+	declare(SSH_PORT, PROTO_SSH, 0, &config);
+	for (int i = 1; i <= 8; i++) {
+		source.s6_addr[15] = i;
+		passed += send_v6(source, IPPROTO_TCP, syn, syn_size) == XDP_PASS_RESULT;
+	}
+	CHECK(passed == 2);
+	CHECK(bpf_map_lookup_elem(auto6, &network, &ban) == 0 && ban.cause == PRESET_PROTOCOL &&
+	      ban.flags == (BAN_FLAG_AUTO | BAN_FLAG_PREFIX) && ban.prefixlen == 64);
+	source.s6_addr[15] = 0x99;
+	CHECK(send_v6(source, IPPROTO_TCP, ack, ack_size) == XDP_DROP_RESULT);
+	CHECK(send_v6(v6("2001:db8:22:2::1"), IPPROTO_TCP, ack, ack_size) == XDP_PASS_RESULT);
+	bpf_map_delete_elem(auto6, &network);
+	reset_limits();
 	reset_firewall();
 }
 
@@ -3547,6 +3612,7 @@ int main(int argc, char **argv)
 	fw_ports_map = map_fd(object, "xdp_fw_ports");
 	fw_src_map = map_fd(object, "xdp_fw_src_rules");
 	fw_flows_map = map_fd(object, "xdp_fw_flows");
+	fw_forwards_map = map_fd(object, "xdp_fw_forwards");
 	proto_config_map = map_fd(object, "xdp_proto_config");
 	proto_stats_map = map_fd(object, "xdp_proto_stats");
 	bucket_proto = map_fd(object, "xdp_bucket_proto");
@@ -3648,10 +3714,12 @@ int main(int argc, char **argv)
 	test_a_scoped_rule_opens_a_port_to_its_sources_only();
 	test_admin_and_trusted_sources_pass_every_rule();
 	test_replies_pass_only_for_flows_the_host_opened();
+	test_forwarded_flows_stay_out_of_the_hosts_own();
 	test_without_flows_replies_pass_into_the_ephemeral_range();
 	test_wireguard_takes_only_its_own_messages();
 	test_dns_takes_queries_and_refuses_reflection();
 	test_ssh_meters_new_connections_and_bans_a_lasting_excess();
+	test_ssh_meters_and_bans_an_ipv6_network();
 	test_a_capture_takes_what_its_filters_name();
 	test_quic_tags_match_the_shared_vector();
 	test_short_headers_need_a_connection_id_we_issued();

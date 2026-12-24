@@ -80,7 +80,8 @@ function apply(waf, { kind, value, action }) {
 async function prepare({ kind, value }, sets) {
   const has = (category) => sets.some((set) => set.category === category && set.name.toLowerCase() === value.toLowerCase());
   if (kind === "country" && !has("geoip")) await fetchCountry(value, new Set());
-  if (kind === "asn" && !has("asn")) await api.addAsn(value, null).catch(() => {});
+  // The rule is saved all the same, but matches nothing until the set is there.
+  if (kind === "asn" && !has("asn")) await api.addAsn(value, null).catch((err) => toast(err.message, "warn"));
 }
 
 function ruleFields(draft) {

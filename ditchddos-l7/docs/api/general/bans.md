@@ -86,7 +86,8 @@ The XDP ban maps of every node.
 }
 ```
 
-`scope` is `"all"` or a list of node IDs; `nodes` lists the IDs a scope can name.
+`scope` is `"all"` or a list of node IDs; `nodes` lists the IDs a scope can name. `created_by` is the
+administrator's name, `user <name>`, `API token <name>`, or `cli`.
 
 ## `POST /api/bans`
 

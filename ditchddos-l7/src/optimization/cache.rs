@@ -5,7 +5,7 @@ use crate::config::{
 };
 use crate::metrics::{CacheSeries, metrics};
 use arc_swap::ArcSwap;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use dashmap::{DashMap, DashSet};
 use http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, ETAG, EXPIRES, HeaderMap, HeaderName,
@@ -140,7 +140,7 @@ impl CacheKey {
         let mut uri = String::with_capacity(path.len() + raw_query.map_or(0, |q| q.len() + 1));
         uri.push_str(path);
         push_normalized_query(&mut uri, Some('?'), raw_query, &key_cfg.query);
-        let mut extra = Vec::with_capacity(2 + key_cfg.headers.len() + key_cfg.cookies.len());
+        let mut extra = Vec::new();
         if !encrypted {
             extra.push(("scheme".to_owned(), "http".to_owned()));
         }
@@ -152,23 +152,38 @@ impl CacheKey {
             label.push_str("h:");
             label.extend(header_name.chars().map(|c| c.to_ascii_lowercase()));
             let mut val = String::new();
-            let values = headers
-                .get_all(header_name.as_str())
-                .iter()
-                .filter_map(|v| v.to_str().ok());
-            for (idx, value) in values.enumerate() {
-                if idx > 0 {
+            let mut given = false;
+            for value in headers.get_all(header_name.as_str()) {
+                if given {
                     val.push(',');
                 }
-                val.push_str(value.trim());
+                push_key_text(&mut val, value.as_bytes().trim_ascii());
+                given = true;
+            }
+            // No header value holds a line break, so an empty one is told from a missing header.
+            if given && val.is_empty() {
+                val.push('\n');
             }
             extra.push((label, val));
         }
         for cookie_name in &key_cfg.cookies {
-            let val = request_cookies(headers)
-                .find(|(name, _)| name == cookie_name)
-                .map_or("", |(_, value)| value);
-            extra.push((format!("c:{cookie_name}"), val.to_owned()));
+            // Backends differ in which of two cookies with one name they read, so all of them
+            // count. No value holds `;`, and a leading one marks a first value that is empty.
+            let mut val = String::new();
+            let mut values = request_cookies(headers)
+                .filter(|(name, _)| *name == cookie_name.as_bytes())
+                .map(|(_, value)| value);
+            if let Some(first) = values.next() {
+                if first.is_empty() {
+                    val.push(';');
+                }
+                push_key_text(&mut val, first);
+                for value in values {
+                    val.push(';');
+                    push_key_text(&mut val, value);
+                }
+            }
+            extra.push((format!("c:{cookie_name}"), val));
         }
         Self::new(domain, host.to_owned(), uri, extra, variant)
     }
@@ -219,6 +234,44 @@ impl CacheKey {
             out.push_str(&format!("|{k}={v}"));
         }
         out
+    }
+}
+
+/// Each byte outside ASCII becomes the character of the same number, so that no two values share
+/// a text.
+fn push_key_text(out: &mut String, value: &[u8]) {
+    match std::str::from_utf8(value) {
+        Ok(text) if text.is_ascii() => out.push_str(text),
+        _ => out.extend(value.iter().map(|byte| char::from(*byte))),
+    }
+}
+
+/// Bodies up to this size are copied for the cache. Larger ones fill most of what they hold.
+const OWNED_BODY_MAX_BYTES: usize = 64 * 1024;
+
+/// An answer's header values and small body are slices of the connection's read buffer, 8 KiB or
+/// more, which an entry would keep alive uncounted for as long as it is stored.
+pub(crate) fn own_header_values(headers: &mut HeaderMap) {
+    let total = headers.values().map(HeaderValue::len).sum();
+    let mut joined = BytesMut::with_capacity(total);
+    for value in headers.values() {
+        joined.extend_from_slice(value.as_bytes());
+    }
+    let mut joined = joined.freeze();
+    for value in headers.values_mut() {
+        if let Ok(mut owned) = HeaderValue::from_maybe_shared(joined.split_to(value.len())) {
+            owned.set_sensitive(value.is_sensitive());
+            *value = owned;
+        }
+    }
+}
+
+/// See [`own_header_values`].
+pub(crate) fn own_body(body: Bytes) -> Bytes {
+    if body.len() <= OWNED_BODY_MAX_BYTES {
+        Bytes::copy_from_slice(&body)
+    } else {
+        body
     }
 }
 
@@ -309,6 +362,11 @@ impl Expiry<CacheKey, Arc<CachedResponse>> for ResponseExpiry {
     }
 }
 
+/// What an entry costs beyond its text: the key, the response, the header table and the cache's own
+/// records. An entry with a 4-byte body and six headers measures 2.5 KiB of resident memory.
+const ENTRY_OVERHEAD_BYTES: usize = 1536;
+const HEADER_OVERHEAD_BYTES: usize = 104;
+
 fn entry_byte_weight(key: &CacheKey, value: &Arc<CachedResponse>) -> u32 {
     let extra_bytes: usize = key
         .extra
@@ -324,19 +382,20 @@ fn entry_byte_weight(key: &CacheKey, value: &Arc<CachedResponse>) -> u32 {
     let header_bytes: usize = value
         .headers
         .iter()
-        .map(|(k, v)| k.as_str().len().saturating_add(v.as_bytes().len()))
+        .map(|(k, v)| k.as_str().len() + v.as_bytes().len() + HEADER_OVERHEAD_BYTES)
         .sum();
     let total = value
         .body
         .len()
         .saturating_add(value.raw_body.as_ref().map_or(0, Bytes::len))
         .saturating_add(key_bytes)
-        .saturating_add(header_bytes);
+        .saturating_add(header_bytes)
+        .saturating_add(ENTRY_OVERHEAD_BYTES);
     total.clamp(1, u32::MAX as usize) as u32
 }
 
 /// A quarter of the RAM or of the service's cgroup limit, whichever is lower, so that the 1 GiB
-/// default cannot push a small VPS into the OOM killer. Entries cost more than their weight.
+/// default cannot push a small VPS into the OOM killer.
 fn memory_ceiling() -> u64 {
     static CEILING: OnceLock<u64> = OnceLock::new();
     *CEILING.get_or_init(|| {
@@ -376,7 +435,10 @@ fn memory_ceiling() -> u64 {
     })
 }
 
-fn build_moka_cache(max_bytes: u64) -> Cache<CacheKey, Arc<CachedResponse>> {
+/// A key hashes as its own seeded 64-bit hash, so what is left to mix needs no strong hasher.
+type EntryCache = Cache<CacheKey, Arc<CachedResponse>, foldhash::fast::RandomState>;
+
+fn build_moka_cache(max_bytes: u64) -> EntryCache {
     let ceiling = memory_ceiling();
     if max_bytes > ceiling {
         tracing::warn!(
@@ -389,13 +451,52 @@ fn build_moka_cache(max_bytes: u64) -> Cache<CacheKey, Arc<CachedResponse>> {
         .max_capacity(max_bytes.min(ceiling))
         .weigher(entry_byte_weight)
         .expire_after(ResponseExpiry)
-        .build()
+        .build_with_hasher(foldhash::fast::RandomState::default())
 }
 
 struct InnerMokaCache {
     max_bytes: u64,
-    cache: Cache<CacheKey, Arc<CachedResponse>>,
+    cache: EntryCache,
 }
+
+/// Purged domains are remembered one by one up to this many, and as a purge of all beyond it.
+const MAX_PURGE_TARGETS: usize = 4096;
+
+/// When each domain was last purged, so that an answer asked for before a purge is not stored
+/// after it.
+#[derive(Default)]
+struct Purges {
+    count: AtomicU64,
+    all: AtomicU64,
+    targets: DashMap<String, u64>,
+}
+
+impl Purges {
+    /// Comes before the purge removes anything: an insert that does not see it yet has put its
+    /// entry where the purge will find it.
+    fn note(&self, target: Option<&str>) {
+        let now = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+        match target {
+            Some(target) if self.targets.len() < MAX_PURGE_TARGETS => {
+                self.targets.insert(target.to_owned(), now);
+            }
+            _ => {
+                self.all.store(now, Ordering::SeqCst);
+                self.targets.clear();
+            }
+        }
+    }
+
+    fn since(&self, mark: PurgeMark, key: &CacheKey) -> bool {
+        let later = |target: &str| self.targets.get(target).is_some_and(|at| *at > mark.0);
+        self.count.load(Ordering::SeqCst) != mark.0
+            && (self.all.load(Ordering::SeqCst) > mark.0 || later(&key.domain) || later(&key.host))
+    }
+}
+
+/// The purges a request knows of, taken before it looks anything up.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PurgeMark(u64);
 
 #[derive(Clone)]
 pub(crate) enum CollapseOutcome {
@@ -566,6 +667,7 @@ pub struct ResponseCache {
     inflight: Arc<DashMap<CacheKey, watch::Sender<CollapseOutcome>>>,
     revalidating: Arc<DashSet<CacheKey>>,
     filling: Arc<AtomicU64>,
+    purges: Arc<Purges>,
     disk: Option<Arc<super::disk::DiskTier>>,
 }
 
@@ -598,6 +700,7 @@ impl ResponseCache {
             inflight: Arc::default(),
             revalidating: Arc::default(),
             filling: Arc::default(),
+            purges: Arc::default(),
             disk: None,
         }
     }
@@ -676,6 +779,46 @@ impl ResponseCache {
             disk.remove(&key);
         }
         cache.insert(key, value);
+    }
+
+    pub(crate) fn purge_mark(&self) -> PurgeMark {
+        PurgeMark(self.purges.count.load(Ordering::SeqCst))
+    }
+
+    /// [`Self::insert`] for what was fetched or derived after `mark`, unless a purge came between.
+    pub(crate) fn insert_since(
+        &self,
+        mark: PurgeMark,
+        key: CacheKey,
+        value: Arc<CachedResponse>,
+        configured_max_bytes: u64,
+    ) {
+        self.insert(key.clone(), value, configured_max_bytes);
+        // Checked after the insert, so that a purge running right now misses it at most here.
+        if self.purges.since(mark, &key) {
+            self.remove(&key);
+        }
+    }
+
+    /// Drops every variant of `key` but `kept`: what the origin says now replaces them.
+    pub(crate) fn discard_variants(&self, key: &CacheKey, kept: Option<CacheVariant>) {
+        for variant in [
+            CacheVariant::Identity,
+            CacheVariant::Gzip,
+            CacheVariant::Brotli,
+            CacheVariant::Zstd,
+        ] {
+            if Some(variant) != kept {
+                self.remove(&key.with_variant(variant));
+            }
+        }
+    }
+
+    fn remove(&self, key: &CacheKey) {
+        if let Some(disk) = &self.disk {
+            disk.remove(key);
+        }
+        self.inner.load().cache.invalidate(key);
     }
 
     pub(crate) fn begin_collapse(&self, key: CacheKey) -> CollapseRole {
@@ -765,6 +908,7 @@ impl ResponseCache {
         if target.is_empty() {
             return;
         }
+        self.purges.note(Some(&target));
         if let Some(disk) = &self.disk {
             disk.remove_matching(|k, _| *k.domain == *target || k.host == target);
         }
@@ -780,8 +924,8 @@ impl ResponseCache {
         if target.is_empty() {
             return;
         }
-        let urls: Vec<(Option<String>, String)> =
-            req.urls.iter().map(|u| split_url_target(u)).collect();
+        self.purges.note(Some(&target));
+        let urls: Vec<PurgedUrl> = req.urls.iter().map(|url| PurgedUrl::parse(url)).collect();
         let prefixes: Vec<(Option<String>, String)> =
             req.prefixes.iter().map(|p| split_url_target(p)).collect();
         let tags: Vec<String> = req
@@ -815,10 +959,7 @@ impl ResponseCache {
             }) {
                 return true;
             }
-            urls.iter().any(|(host, pq)| {
-                host.as_deref().is_none_or(|h| h == k.host)
-                    && (k.uri == *pq || (!pq.contains('?') && k.path() == pq.as_str()))
-            })
+            urls.iter().any(|url| url.matches(k))
         });
         if let Some(disk) = &self.disk {
             disk.remove_matching(|k, entry_tags| matches(k, entry_tags));
@@ -873,6 +1014,7 @@ impl ResponseCache {
     }
 
     pub fn invalidate_all(&self) {
+        self.purges.note(None);
         if let Some(disk) = &self.disk {
             disk.remove_matching(|_, _| true);
         }
@@ -920,6 +1062,44 @@ impl ResponseCache {
         });
         self.inner.store(Arc::clone(&rebuilt));
         rebuilt
+    }
+}
+
+/// A URL to purge, read as cache keys hold URLs.
+struct PurgedUrl {
+    host: Option<String>,
+    path: String,
+    /// The query's parameters in key order, or `None` for every entry of the path.
+    params: Option<Vec<String>>,
+}
+
+impl PurgedUrl {
+    fn parse(raw: &str) -> Self {
+        let (host, target) = split_url_target(raw);
+        let (path, params) = match target.split_once('?') {
+            Some((path, query)) => {
+                let sorted = normalize_query(Some(query), &QueryKey::Include);
+                let params = sorted.split('&').filter(|param| !param.is_empty());
+                (path.to_owned(), Some(params.map(str::to_owned).collect()))
+            }
+            None => (target, None),
+        };
+        Self { host, path, params }
+    }
+
+    /// The rule that made the key may have left parameters out, so a key matches when it holds no
+    /// parameter the URL lacks.
+    fn matches(&self, key: &CacheKey) -> bool {
+        let (path, query) = key.uri.split_once('?').unwrap_or((&key.uri, ""));
+        self.host.as_deref().is_none_or(|host| host == key.host)
+            && path == self.path
+            && self.params.as_ref().is_none_or(|params| {
+                let mut params = params.iter();
+                query
+                    .split('&')
+                    .filter(|kept| !kept.is_empty())
+                    .all(|kept| params.any(|param| param == kept))
+            })
     }
 }
 
@@ -982,6 +1162,11 @@ fn push_normalized_query(
     if *key == QueryKey::Ignore {
         return;
     }
+    if *key == QueryKey::Include && is_normalized_query(raw) {
+        out.extend(lead);
+        out.push_str(raw);
+        return;
+    }
     let mut pairs: Vec<(&str, Option<&str>)> = raw
         .split('&')
         .filter(|part| !part.is_empty())
@@ -1017,30 +1202,49 @@ fn push_normalized_query(
     }
 }
 
-/// Name and value of each request cookie, borrowed from the headers.
-fn request_cookies(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
+/// Whether every parameter is there already in key order, as for most URLs.
+fn is_normalized_query(raw: &str) -> bool {
+    let mut last = "";
+    raw.split('&').all(|part| {
+        let name = part.split_once('=').map_or(part, |(name, _)| name);
+        let ordered = !part.is_empty() && last <= name;
+        last = name;
+        ordered
+    })
+}
+
+/// Name and value of each request cookie, borrowed from the headers. In bytes, since the backend
+/// gets a field with bytes outside ASCII as well; a cookie without `=` has an empty value.
+fn request_cookies(headers: &HeaderMap) -> impl Iterator<Item = (&[u8], &[u8])> {
     headers
         .get_all(COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|raw| raw.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .map(|(name, value)| (name.trim(), value.trim()))
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b';'))
+        .map(<[u8]>::trim_ascii)
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.iter().position(|byte| *byte == b'=') {
+            Some(at) => (pair[..at].trim_ascii(), pair[at + 1..].trim_ascii()),
+            None => (pair, &[][..]),
+        })
 }
 
 #[must_use]
 pub fn cookie_matches_pattern(cookie_name: &str, pattern: &str) -> bool {
+    cookie_name_matches(cookie_name.as_bytes(), pattern)
+}
+
+fn cookie_name_matches(cookie_name: &[u8], pattern: &str) -> bool {
     let pat = pattern.trim();
     if let Some(prefix) = pat.strip_suffix('*') {
-        cookie_name.starts_with(prefix)
+        cookie_name.starts_with(prefix.as_bytes())
     } else {
-        cookie_name == pat
+        cookie_name == pat.as_bytes()
     }
 }
 
 #[must_use]
 pub fn has_application_cookies(headers: &HeaderMap) -> bool {
-    request_cookies(headers).any(|(name, _)| !name.starts_with("__ditch_"))
+    request_cookies(headers).any(|(name, _)| !name.starts_with(b"__ditch_"))
 }
 
 enum PathCondition {
@@ -1189,23 +1393,19 @@ impl CompiledCacheRule {
         }
 
         for cond in &when.headers {
-            let mut values = headers
-                .get_all(cond.name.as_str())
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .peekable();
+            let mut values = headers.get_all(cond.name.as_str()).iter().peekable();
             if values.peek().is_none() {
                 return false;
             }
             if let Some(expected) = &cond.equals
-                && !values.any(|v| v == expected)
+                && !values.any(|v| v.as_bytes() == expected.as_bytes())
             {
                 return false;
             }
         }
 
         when.cookies.iter().all(|required| {
-            request_cookies(headers).any(|(name, _)| cookie_matches_pattern(name, required))
+            request_cookies(headers).any(|(name, _)| cookie_name_matches(name, required))
         })
     }
 }
@@ -1282,11 +1482,13 @@ pub fn should_bypass_on_cookies(headers: &HeaderMap, bypass_patterns: &[String])
         && request_cookies(headers).any(|(name, _)| {
             bypass_patterns
                 .iter()
-                .any(|pat| cookie_matches_pattern(name, pat))
+                .any(|pat| cookie_name_matches(name, pat))
         })
 }
 
-const UNKEYED_POISON_HEADERS: [&str; 7] = [
+/// Headers a backend may build links, redirects or another method's answer from. They reach it
+/// only when the rule keys them.
+const UNKEYED_POISON_HEADERS: [&str; 12] = [
     "x-forwarded-host",
     "x-host",
     "x-forwarded-server",
@@ -1294,6 +1496,11 @@ const UNKEYED_POISON_HEADERS: [&str; 7] = [
     "x-rewrite-url",
     "x-original-host",
     "x-forwarded-scheme",
+    "x-forwarded-prefix",
+    "x-forwarded-path",
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
 ];
 
 pub fn strip_unkeyed_poison_headers(headers: &mut HeaderMap, keyed_headers: &[String]) {
@@ -1357,8 +1564,7 @@ pub(crate) fn evaluate_rule_policy(
     let mut has_set_cookie = false;
     for val in resp_headers.get_all(SET_COOKIE) {
         has_set_cookie = true;
-        let raw = val.to_str().unwrap_or("");
-        if raw.trim_start().starts_with("__ditch_") {
+        if val.as_bytes().trim_ascii_start().starts_with(b"__ditch_") {
             return None;
         }
     }
@@ -1547,7 +1753,7 @@ fn lookup_status_ttl(status_ttl: &BTreeMap<String, u64>, status: StatusCode) -> 
     None
 }
 
-fn vary_is_allowed(headers: &HeaderMap, key_headers: &[String]) -> bool {
+pub(crate) fn vary_is_allowed(headers: &HeaderMap, key_headers: &[String]) -> bool {
     for val in headers.get_all(VARY) {
         let Ok(raw) = val.to_str() else {
             return false;
@@ -2113,6 +2319,118 @@ mod tests {
         for (key, golden) in cases {
             assert_eq!(key.display_key(), golden);
         }
+    }
+
+    #[test]
+    fn values_outside_ascii_and_repeated_ones_are_keyed_and_seen() {
+        let headers = |lines: &[(&'static str, &[u8])]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in lines {
+                headers.append(*name, HeaderValue::from_bytes(value).expect("value"));
+            }
+            headers
+        };
+        let session = headers(&[("cookie", b"session=1; name=Zo\xc3\xab")]);
+        assert!(should_bypass_on_cookies(&session, &["session".to_owned()]));
+        assert!(has_application_cookies(&session));
+        assert!(!has_application_cookies(&headers(&[(
+            "cookie",
+            b"__ditch_a=1;"
+        )])));
+
+        let key_cfg = CacheKeyConfig {
+            headers: vec!["X-Lang".to_owned()],
+            cookies: vec!["lang".to_owned()],
+            ..CacheKeyConfig::default()
+        };
+        let shapes: [&[(&'static str, &[u8])]; 12] = [
+            &[],
+            &[("x-lang", b"")],
+            &[("x-lang", b"pl")],
+            &[("x-lang", b"pl\xff")],
+            &[("x-lang", b"pl\xfe")],
+            &[("x-lang", b"pl\xc3\xbf")],
+            &[("cookie", b"lang=")],
+            &[("cookie", b"lang=en")],
+            &[("cookie", b"lang=en\xff")],
+            &[("cookie", b"lang=en; lang=xx")],
+            &[("cookie", b"lang=en"), ("cookie", b"lang=xy")],
+            &[("cookie", b"lang=; lang=")],
+        ];
+        let keys: Vec<CacheKey> = shapes
+            .iter()
+            .map(|lines| {
+                CacheKey::build(
+                    "site.example".into(),
+                    "site.example",
+                    "/",
+                    None,
+                    &headers(lines),
+                    &key_cfg,
+                    CacheVariant::Identity,
+                )
+            })
+            .collect();
+        for (at, key) in keys.iter().enumerate() {
+            for (other_at, other) in keys.iter().enumerate() {
+                assert_eq!(
+                    key == other,
+                    at == other_at,
+                    "{:?} against {:?}",
+                    shapes[at],
+                    shapes[other_at]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_purged_url_matches_whatever_the_order_of_its_query() {
+        let stored = |cache: &ResponseCache, query: &str, key: QueryKey| {
+            let key = CacheKey::build(
+                "site.example".into(),
+                "site.example",
+                "/list",
+                Some(query),
+                &HeaderMap::new(),
+                &CacheKeyConfig {
+                    query: key,
+                    ..CacheKeyConfig::default()
+                },
+                CacheVariant::Identity,
+            );
+            let entry = CachedResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::from_static(b"list"),
+                raw_body: None,
+                ttl: Duration::from_secs(60),
+                store_ttl: Duration::from_secs(60),
+                created_at: Instant::now(),
+                tags: Vec::new(),
+                rule_id: "all".to_owned(),
+            };
+            cache.insert(key.clone(), Arc::new(entry), 1 << 20);
+            key
+        };
+        let cache = ResponseCache::new(1 << 20);
+        let sorted = stored(&cache, "z=1&a=2", QueryKey::Include);
+        let filtered = stored(
+            &cache,
+            "utm=x&b=3",
+            QueryKey::Except(vec!["utm".to_owned()]),
+        );
+        let other = stored(&cache, "a=3&z=1", QueryKey::Include);
+        cache.purge(
+            "site.example",
+            &PurgeRequest {
+                urls: vec!["/list?z=1&a=2".to_owned(), "/list?utm=x&b=3".to_owned()],
+                ..PurgeRequest::default()
+            },
+        );
+        assert!(cache.get(&sorted, 1 << 20).is_none());
+        assert!(cache.get(&filtered, 1 << 20).is_none());
+        assert!(cache.get(&other, 1 << 20).is_some());
     }
 
     #[test]

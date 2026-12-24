@@ -17,7 +17,7 @@ with the domain; there is no route of its own.
 |---|---|---|
 | `mode` | `off` | `off`, `oidc` or `client_certificate` |
 | `public_paths` | `[]` | Path prefixes anyone may reach, ending at a `/`. Only a plain path matches: an encoded one needs a sign-in |
-| `user_header` | `X-Access-User` | Names the visitor to the backend; the client's own is removed |
+| `user_header` | `X-Access-User` | Names the visitor to the backend; the client's own is removed. `check-config` warns about a name the proxy sets or removes itself, such as `X-Forwarded-For` |
 | `oidc.issuer` | — | `https://`; its settings are read from `/.well-known/openid-configuration` |
 | `oidc.client_id`, `oidc.client_secret` | — | Without a secret, only PKCE is used |
 | `oidc.scopes` | `openid email profile` | Has to hold `openid` |

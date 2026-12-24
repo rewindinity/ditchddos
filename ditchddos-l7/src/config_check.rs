@@ -1,8 +1,8 @@
 use crate::cli::OperatingMode;
 use crate::cluster::check_cluster_config;
 use crate::config::{
-    DitchConfig, MAX_RENEW_BEFORE_DAYS, PanelTlsConfig, TlsCertConfig, normalize_domain,
-    validate_limits, validate_quic, validate_synproxy,
+    DitchConfig, DomainConfig, MAX_RENEW_BEFORE_DAYS, PanelTlsConfig, PathMatchType, TlsCertConfig,
+    normalize_domain, validate_limits, validate_quic, validate_synproxy,
 };
 use crate::edge::Edge;
 use crate::layout::DirectoryLayout;
@@ -10,13 +10,14 @@ use crate::metrics::{MetricsError, check_metrics_config, has_usable_token};
 use crate::panel::{check_panel_config, validate_panel_secrets};
 use crate::postgres_tls::PostgresUrl;
 use crate::tls::{CertRegistry, is_valid_dns_domain_or_wildcard};
-use crate::waf::WafEngine;
+use crate::waf::{PathMatcher, WafEngine};
 use std::net::{IpAddr, SocketAddr};
 
 /// What every node checks before taking a configuration from anywhere: the panel, a cluster push,
 /// a `ditch_configs` row, or `config.json` itself. It reads no files, because a pushed
 /// configuration may name certificates that only other nodes hold.
 pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
+    crate::config::check_durations(config)?;
     WafEngine::validate(config).map_err(|err| err.to_string())?;
     Edge::validate(config).map_err(|err| err.to_string())?;
     check_renewal_windows(config)?;
@@ -428,10 +429,100 @@ pub fn missing_xdp_maps(pin_dir: &std::path::Path) -> Option<String> {
     })
 }
 
+const MAX_PATH_RULES: usize = 256;
+const MAX_PATH_RULE_BYTES: usize = 32 << 20;
+
+type PathPattern<'a> = (&'a PathMatchType, &'a str);
+
+/// The path patterns that header rules depend on.
+fn conditions(rules: &[crate::config::HeaderRule]) -> Vec<PathPattern<'_>> {
+    rules
+        .iter()
+        .filter_map(|rule| rule.when.as_ref())
+        .filter_map(|when| Some((when.match_type.as_ref()?, when.pattern.as_deref()?)))
+        .collect()
+}
+
+/// The lists of path patterns of a domain that have no other bound.
+fn path_rules(domain: &DomainConfig) -> [(&'static str, Vec<PathPattern<'_>>); 5] {
+    [
+        (
+            "waf.path_filter.custom_rules",
+            (domain.waf.path_filter.custom_rules.iter())
+                .map(|rule| (&rule.match_type, rule.pattern.as_str()))
+                .collect(),
+        ),
+        (
+            "waf.rate_limit.path_rules",
+            (domain.waf.rate_limit.path_rules.iter())
+                .map(|rule| (&rule.match_type, rule.pattern.as_str()))
+                .collect(),
+        ),
+        (
+            "cors.paths",
+            (domain.cors.paths.iter())
+                .map(|rule| (&rule.match_type, rule.pattern.as_str()))
+                .collect(),
+        ),
+        ("headers.request", conditions(&domain.headers.request)),
+        ("headers.response", conditions(&domain.headers.response)),
+    ]
+}
+
+/// Refuses path rules that an edit adds past what one domain may hold: their patterns stay
+/// compiled in the memory that every domain shares, and someone limited to one domain may write
+/// them. Not part of [`validate_config`], so that a configuration saved before still loads.
+///
+/// # Errors
+/// Too many rules in a list, or patterns that take too much memory.
+pub fn check_added_path_rules(before: &DitchConfig, next: &DitchConfig) -> Result<(), String> {
+    for domain in &next.domains {
+        let rules = path_rules(domain);
+        let held = (before.domains.iter())
+            .find(|old| old.domain == domain.domain)
+            .map(path_rules)
+            .unwrap_or_default();
+        if held == rules {
+            continue;
+        }
+        let name = &domain.domain;
+        for ((list, new), (_, old)) in rules.iter().zip(&held) {
+            if new.len() > MAX_PATH_RULES && new.len() > old.len() {
+                return Err(format!(
+                    "{name}: {list} holds more than {MAX_PATH_RULES} rules"
+                ));
+            }
+        }
+        let held: std::collections::HashSet<_> =
+            held.into_iter().flat_map(|(_, old)| old).collect();
+        let mut added = false;
+        let mut bytes = 0;
+        for pattern in rules.into_iter().flat_map(|(_, new)| new) {
+            let old = held.contains(&pattern);
+            added |= !old;
+            bytes += match PathMatcher::cost(pattern.0, pattern.1) {
+                Some(cost) => cost,
+                None if old => 1 << 20,
+                // A pattern that is no regex at all is refused with its reason by the WAF.
+                None => match regex::Regex::new(pattern.1) {
+                    Err(regex::Error::Syntax(_)) => 0,
+                    _ => return Err(format!("{name}: the pattern `{}` is too large", pattern.1)),
+                },
+            };
+            if added && bytes > MAX_PATH_RULE_BYTES {
+                return Err(format!(
+                    "{name}: the path rules take too much memory; use fewer or simpler regexes"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{CertPairConfig, DomainConfig, PathMatchType};
+    use crate::config::CertPairConfig;
     use tempfile::TempDir;
 
     fn layout() -> (TempDir, DirectoryLayout) {
@@ -710,5 +801,35 @@ mod tests {
             check_config(&missing_cert, &layout, OperatingMode::PanelOnly),
             Ok(())
         );
+    }
+
+    #[test]
+    fn path_rules_are_bounded_when_they_are_added_and_not_when_they_are_loaded() {
+        let config = |patterns: Vec<String>| -> DitchConfig {
+            serde_json::from_value(serde_json::json!({ "domains": [{
+                "domain": "a.example",
+                "mode": crate::config::DomainMode::proxy("http://127.0.0.1:9"),
+                "waf": { "path_filter": { "custom_rules": patterns.iter().map(|pattern| serde_json::json!({
+                    "id": "r", "match_type": "regex", "pattern": pattern, "action": "drop",
+                })).collect::<Vec<_>>() } }
+            }] }))
+            .expect("config")
+        };
+        let empty = config(Vec::new());
+        let plain = config((0..MAX_PATH_RULES).map(|n| format!("^/a{n}$")).collect());
+        assert_eq!(check_added_path_rules(&empty, &plain), Ok(()));
+
+        let many = config((0..=MAX_PATH_RULES).map(|n| format!("^/a{n}$")).collect());
+        assert!(check_added_path_rules(&empty, &many).is_err());
+        assert!(check_added_path_rules(&many, &plain).is_ok());
+        let mut other = many.clone();
+        other.domains[0].waf.path_filter.custom_rules.pop();
+        assert!(check_added_path_rules(&other, &other.clone()).is_ok());
+
+        let huge = config(vec![r"(\w{200}){20}".to_string()]);
+        assert!(check_added_path_rules(&empty, &huge).is_err());
+        let costly = config((0..200).map(|n| format!(r"^/{n}/\w{{40}}$")).collect());
+        assert!(check_added_path_rules(&empty, &costly).is_err());
+        assert!(check_added_path_rules(&costly, &empty).is_ok());
     }
 }

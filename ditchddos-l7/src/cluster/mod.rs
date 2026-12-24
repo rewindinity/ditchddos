@@ -2,6 +2,7 @@ mod client;
 pub(crate) mod files;
 pub mod join;
 mod manager;
+mod pending;
 pub mod scopes;
 pub(crate) mod tls;
 pub(crate) mod tunnel;
@@ -154,4 +155,14 @@ pub(crate) fn check_cluster_config(
         client::ClusterClient::from_config(config, base_dir)?;
     }
     Ok(())
+}
+/// Whether the configuration names a node by `ip`: one it pushes to or its source.
+pub(crate) fn names_address(cluster: &crate::config::ClusterConfig, ip: std::net::IpAddr) -> bool {
+    cluster
+        .worker_nodes
+        .iter()
+        .chain(cluster.source.as_ref().map(|source| &source.url))
+        .filter_map(|url| client::NodeAddress::parse(url).ok())
+        .filter_map(|node| node.host().parse::<std::net::IpAddr>().ok())
+        .any(|node| node.to_canonical() == ip.to_canonical())
 }

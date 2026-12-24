@@ -17,7 +17,7 @@ use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct HeldCertificate {
@@ -191,6 +191,7 @@ impl Panel {
         &self,
         name: &str,
         update: TlsPolicyUpdate,
+        grant: Option<&TokenGrant>,
     ) -> Result<serde_json::Value, Refusal> {
         if update
             .renew_before_days
@@ -249,6 +250,9 @@ impl Panel {
         })
         .await?;
         self.context.manager.request_sync();
+        if grant.is_some_and(TokenGrant::is_limited) {
+            return Ok(json!({ "domains": [self.domain_certificate(name)?] }));
+        }
         Ok(self.certificate_overview().await)
     }
 }
@@ -267,6 +271,22 @@ struct NodeCertificates {
     node: String,
     certificates: Option<Vec<RenewalStatus>>,
     error: Option<String>,
+}
+
+/// Taken back on drop, also when the client goes away while the order runs.
+struct Renewing<'a> {
+    panel: &'a Panel,
+    domain: String,
+}
+
+impl Drop for Renewing<'_> {
+    fn drop(&mut self) {
+        self.panel
+            .renewing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.domain);
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -317,6 +337,21 @@ impl Panel {
             .collect()
     }
 
+    /// An order holds up those of the other domains, so each domain waits for one at a time.
+    fn start_renewal(&self, domain: &str) -> Result<Renewing<'_>, Refusal> {
+        let mut renewing = self.renewing.lock().unwrap_or_else(PoisonError::into_inner);
+        if !renewing.insert(domain.to_owned()) {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                format!("a certificate for {domain} is already being ordered"),
+            ));
+        }
+        Ok(Renewing {
+            panel: self,
+            domain: domain.to_owned(),
+        })
+    }
+
     pub(super) async fn renew_certificate(&self, name: &str) -> Result<Vec<NodeRenewal>, Refusal> {
         let config = self.context.engine.snapshot();
         let configured = &config.domains[find_domain_index(&config, name)?];
@@ -327,6 +362,7 @@ impl Panel {
             )));
         }
         let domain = normalize_domain(&configured.domain).into_owned();
+        let _renewing = self.start_renewal(&domain)?;
 
         let local = async {
             match self.local_acme() {

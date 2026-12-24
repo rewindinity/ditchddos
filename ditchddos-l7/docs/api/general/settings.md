@@ -165,7 +165,7 @@ The `listeners` object as `GET /api/settings/node` returns it. `panel_bind`, `ac
 |---|---|---|
 | `http_bind` | `0.0.0.0:80` | Restart needed |
 | `https_bind` | `0.0.0.0:443` | TCP and QUIC. Restart needed |
-| `max_connections` | `null` | Across both listeners; `null` derives it from the open-file limit and memory, and the reply's `max_connections_effective` shows the number in force |
+| `max_connections` | `null` | Across both TCP listeners, and as many again for HTTP/3; `null` derives it from the open-file limit and memory, and the reply's `max_connections_effective` shows the number in force |
 | `max_connections_per_ip` | `256` | Per address or IPv6 client prefix; `0` unlimited |
 | `connection_flood_ban` | `{ "factor": 0, "ban_secs": 600 }` | Bans an address under the `ratelimit` preset once its refused connections reach `factor` times `max_connections_per_ip`; `factor: 0` is off |
 | `http1` | | `header_read_timeout_secs`, `keep_alive_timeout_secs`, `max_requests_per_connection` |

@@ -9,7 +9,12 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 `database_config_url` keeps its configuration in PostgreSQL's `ditch_configs` and follows changes.
 As with a cluster push, a row never replaces the node's own settings, such as `node_id`, `role`,
 `database_config_url`, `panel` (credentials and API tokens), `cluster`, `metrics`, `cache`, `reports`,
-the bind addresses and the notification channels stay as config.json has them.
+the bind addresses and the notification channels stay as config.json has them. At the start a row
+that is not valid, or a database that does not answer, leaves the node on its config.json with a
+warning; it follows the table as soon as it can.
+
+No duration (`*_ms`, `*_secs`, `*_minutes`, `*_hours`, `*_days`) can be over 100 years. A longer one
+that is already in the file counts as 100 years, with a warning in the log.
 
 | Section                  | What it holds                                                                                                                                                                       |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -50,12 +55,21 @@ HTTP/2, so a 1 GB VPS gets about 8000. `check-config` and the panel show the num
 three quarters of it, the HTTP/1.1 header and keep-alive timeouts and the HTTP/2 idle timeout are
 halved, as nginx does under load, until open connections fall under seven tenths.
 
-L7 uses the system allocator, with one glibc arena per CPU core it may use (`MALLOC_ARENA_MAX` in
-the unit's environment overrides that), and hands memory a flood left free back to the system every
-30 seconds. Measured locally after HTTP/2 and HTTP/3 floods of 100 000 to 180 000 requests a second,
-RSS peaked near 100 MB and settled at 85 to 90 MB a minute later, against 43 MB idle. On a host with
-1 or 2 GB, give the unit a drop-in with `MemoryHigh=` at about 70 % of the RAM, so that the kernel
-reclaims from L7 first.
+HTTP/3 has a budget of its own of the same size, so a flood over QUIC cannot take the places of TCP
+visitors or the other way round; a QUIC connection past it is refused before its handshake. An HTTP/3
+connection with no request in flight is closed after `http2.idle_timeout_secs` (60 s, `0` is off),
+whatever keep-alive packets the client sends. After a response the close can come up to a quarter of
+that later, because a client that is still receiving the end of it is not cut off. One HTTP/3
+connection holds at most 2 MiB the client sent that nothing has read yet, and 4 MiB sent to the
+client and not acknowledged.
+
+L7 allocates with mimalloc, built into the binary, which hands memory a flood left free back to the
+system on its own. The C libraries it links keep the system allocator, with one glibc arena per CPU
+core (`MALLOC_ARENA_MAX` in the unit's environment overrides that) and a trim every 30 seconds.
+Measured locally with 2 000 connections sending as fast as they could, plain and over TLS, RSS peaked
+near 245 MB and was 220 MB half a minute later, against 60 MB idle. On a host with 1 or 2 GB,
+give the unit a drop-in with `MemoryHigh=` at about 70 % of the RAM, so that the kernel reclaims
+from L7 first.
 Never set `MemoryMax=`, which kills the node in the middle of the attack it is filtering.
 
 A listener on `[::]` always takes IPv4 too, whatever `net.ipv6.bindv6only` says, and IPv4 clients
@@ -111,14 +125,16 @@ the handshake, while the key exchange protects what was recorded.
 `any`, or per listener as `{ "http": …, "https": … }`).
 
 Backends get `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `X-Forwarded-Host` written by
-DitchDDoS, never a client's `Forwarded`. `X-Forwarded-Port`, `X-Forwarded-Scheme`, `X-Forwarded-Ssl`,
-`X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`, `X-Cluster-Client-IP` and `Fastly-Client-IP`
-pass only from a trusted proxy, and `X-Original-URL`, `X-Rewrite-URL` and `X-Original-Host` never,
-since proxies relay them as the client wrote them. A proxy domain's `pass_client_headers` lets named
-ones through from anyone. A request with a body that a reused backend connection drops is sent again
-on a new connection only for idempotent methods, or when none of it was written. The panel on
-`0.0.0.0` does the same, and `panel.allowed_networks` covers both families; `ipv6.prefer` only
-decides it for the metrics and cluster listeners.
+DitchDDoS, never a client's `Forwarded`. `X-Forwarded-Prefix`, `X-Forwarded-Port`,
+`X-Forwarded-Scheme`, `X-Forwarded-Ssl`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`,
+`X-Cluster-Client-IP` and `Fastly-Client-IP` pass only from a trusted proxy, and `X-Original-URL`,
+`X-Rewrite-URL` and `X-Original-Host` never, since proxies relay them as the client wrote them. A
+proxy domain's `pass_client_headers` lets named ones through from anyone. Spellings with
+underscores, such as `X_Real_IP`, are dropped too, since some backends read them as the same header.
+A request with a body that a reused backend connection drops is sent again on a new connection only
+for idempotent methods, or when none of it was written. The panel on `0.0.0.0` does the same, and
+`panel.allowed_networks` covers both families; `ipv6.prefer` only decides it for the metrics and
+cluster listeners.
 
 `panel.tls` is `{ "mode": "self_signed" }`, `{ "mode": "acme", "domain": … }` or
 `{ "mode": "custom", "cert_path": …, "key_path": … }`. A panel on an IP address takes `self_signed` or
@@ -181,7 +197,7 @@ Each entry of `domains`:
 | Field             | What it holds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `domain`          | The name, or `*.example.com` for one label; an exact match wins over a wildcard.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `mode`            | `{ "type": "static", "root_dir": … }` (dot-files other than `/.well-known` are never served, nor are DitchDDoS' own files: a directory that holds the base directory is refused for a new site) or `{ "type": "proxy", "backend_url": … }`, or `backends` with `url`, `weight`, `backup`, plus `balancing` (`round_robin`, `least_connections`, `ip_hash`), `health_path`, `max_fails`, `verify_tls`, `ca_path`, `sni`, `http2` (HTTP/2 to HTTPS backends that offer it, on by default), `keepalive_connections` (idle HTTP/1.1 connections kept per backend, 64), `pass_client_headers` (below), `max_requests_per_backend` (requests in flight to one backend; more wait up to the connect timeout, then get `503`; unlimited by default) and `max_requests_per_client` (requests in flight from one client to the domain's backends, 256; more get `503`), and `routes`, paths with their own backends as in nginx `location` blocks. |
+| `mode`            | `{ "type": "static", "root_dir": … }` (dot-files other than `/.well-known` are never served, nor are DitchDDoS' own files: a directory that holds the base directory is refused for a new site) or `{ "type": "proxy", "backend_url": … }`, or `backends` with `url`, `weight`, `backup`, plus `balancing` (`round_robin`, `least_connections`, `ip_hash`), `health_path`, `max_fails`, `verify_tls`, `ca_path`, `sni`, `http2` (HTTP/2 to HTTPS backends that offer it, on by default), `keepalive_connections` (idle HTTP/1.1 connections kept per backend, 64), `pass_client_headers` (below), `max_requests_per_backend` (requests in flight to one backend; more wait up to the connect timeout, then get `503`; open WebSocket tunnels do not count, only their handshakes; unlimited by default) and `max_requests_per_client` (requests in flight from one client to the domain's backends, 256; more get `503`), and `routes`, paths with their own backends as in nginx `location` blocks. |
 | `tls`             | `{ "mode": "acme" }` (default), `{ "mode": "custom", "cert_path", "key_path", "sync_to_workers" }`, or `{ "mode": "none" }` (plain HTTP until a certificate is uploaded).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `protocols`       | `http1`, `http2`, `http3`, `tls12`, `tls13`, all on.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `limits`          | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection. `write_timeout_ms` (30 s) also closes a connection, or resets an HTTP/3 stream, whose client takes nothing of a response for that long, and `max_response_secs` bounds a whole response (unlimited). A request body must keep `body_min_rate_bytes` (512 B/s) on average after `body_grace_secs` (10 s), or it gets a 408 and the connection is closed, since `read_timeout_ms` alone only bounds the gap between two pieces. A client must also take a response at `send_min_rate_bytes` (1 KiB/s) on average, measured over each 30 seconds spent waiting on it after the same grace, or its connection is reset (the HTTP/3 stream reset); waiting on the backend does not count.                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |

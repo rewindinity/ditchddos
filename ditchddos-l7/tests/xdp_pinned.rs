@@ -131,6 +131,24 @@ fn an_ipv6_ban_covers_the_client_prefix_that_xdp_masks_to() {
 
 #[test]
 #[ignore = "needs CAP_BPF and pinned maps"]
+fn unbanning_an_ipv6_address_lifts_its_own_ban_and_that_of_its_network() {
+    let maps = maps();
+    let single = ip("2001:db8:1:2::77");
+    ban(&maps, "2001:db8:1:2::77", LIVE, BanPreset::Manual);
+    maps.ban_for_rule(
+        BanRequest {
+            ip: ip("2001:db8:1:2::1"),
+            duration: LIVE,
+            preset: BanPreset::RateLimit,
+        },
+        "rate-limit:hard",
+    );
+    assert!(maps.unban(single));
+    assert_eq!(maps.live_ban(single), None, "neither ban may outlive it");
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
 fn a_mapped_client_is_banned_in_the_v4_map_that_xdp_reads() {
     let maps = maps();
     ban(&maps, "::ffff:192.0.2.11", LIVE, BanPreset::DitchDdos);

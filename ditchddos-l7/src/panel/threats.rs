@@ -206,6 +206,8 @@ impl Panel {
             ));
         }
 
+        // Held from read to reload, so that two promotions keep each other's addresses.
+        let _serialized = self.blocklist_edits.lock().await;
         let name = format!("{LOCAL_BLOCKLIST}.cidr");
         let read_name = name.clone();
         let existing = self

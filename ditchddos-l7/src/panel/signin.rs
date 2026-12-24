@@ -1,7 +1,9 @@
 use super::Panel;
 use super::activity::ActivityKind;
 use super::api::{host_of, json_body, with_header};
-use super::auth::{SESSION_COOKIE, credential, same_text, user_credential, verify_password};
+use super::auth::{
+    MAX_USER_SIGN_INS, SESSION_COOKIE, credential, same_text, user_credential, verify_password,
+};
 use crate::server::admin::{ApiResponse, Refusal, json_response, reply};
 use http::header::{HeaderValue, SET_COOKIE};
 use http::{Request, StatusCode};
@@ -37,9 +39,12 @@ impl Panel {
         let (username, user) = match &signed {
             None => (None, None),
             Some(super::api::Signed::Admin) => (Some(config.panel.admin_username.clone()), None),
-            Some(super::api::Signed::User(user)) => (
-                Some(user.username.clone()),
-                Some(json!({ "permissions": user.permissions, "domains": user.domains })),
+            Some(super::api::Signed::User(grant)) => (
+                Some(grant.token.name.clone()),
+                Some(json!({
+                    "permissions": grant.token.permissions,
+                    "domains": grant.token.domains,
+                })),
             ),
         };
         json!({
@@ -210,6 +215,13 @@ impl Panel {
         now: Instant,
         user_agent: &str,
     ) -> ApiResponse {
+        // Counted by successes alone, so a stranger who tries the name cannot lock the user out.
+        if self.user_sign_ins.is_over(&user.id, MAX_USER_SIGN_INS, now) {
+            return reply(Err::<(), _>(Refusal::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many sign-ins; wait a minute and try again",
+            )));
+        }
         let bound = user_credential(user);
         // An address outside their networks gets the answer a wrong password gets, after the same
         // hashing, so it cannot tell when it guessed right.
@@ -233,7 +245,8 @@ impl Panel {
             }
             Err(refusal) => return reply(Err::<(), _>(refusal)),
         }
-        self.throttle.clear(client);
+        // The failures of this network stay: they may be guesses at the administrator's password.
+        self.user_sign_ins.count(&user.id, now);
         self.begin_session(
             client,
             user_agent,

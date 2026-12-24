@@ -12,6 +12,9 @@ so that the traffic between panel and workers can be audited. Setting up a clust
 - **The node's key**: `Authorization: Bearer <key>`, compared with the worker's `cluster.api_key`
   in constant time. A worker without a key refuses everything. A wrong key: `401 invalid API key`,
   checked before the body is read.
+- **What the node takes** (`cluster.accept`): files, feed updates and certificate renewals of a scope
+  it does not take answer `403`, and a promoted node answers `409` to every file. A protection check
+  against the node itself, or against a machine a limited source may not name, answers `422`.
 
 Bodies and answers are JSON, with the same error shape as the panel API (`{"error": "…"}`). Types
 are in `src/cluster/wire.rs`. A panel and its workers may run different releases during a rollout,

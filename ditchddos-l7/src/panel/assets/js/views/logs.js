@@ -270,9 +270,18 @@ export function logViewer({ domain = null, ip = "" } = {}) {
   let rows = [];
   let sets = [];
 
-  function drawRows() {
-    clear(results);
+  // Built when it is opened, since most rows never are.
+  function requestCell(row) {
+    const cell = el("details.log-request", el("summary", el("span.mono", `${row.method} ${row.url_path}`)));
+    cell.addEventListener("toggle", () => {
+      for (const part of [reason(row), quickActions(row, sets), detailRow(row)]) cell.append(part);
+    }, { once: true });
+    return cell;
+  }
+
+  function drawRows(fresh) {
     if (rows.length === 0) {
+      clear(results);
       results.append(empty(t("No requests match"), t("Change the filters, or record in Full mode under Settings to keep request logs.")));
       return;
     }
@@ -290,14 +299,7 @@ export function logViewer({ domain = null, ip = "" } = {}) {
         {
           title: t("Request"),
           card: "head",
-          cell: (row) =>
-            el(
-              "details.log-request",
-              el("summary", el("span.mono", `${row.method} ${row.url_path}`)),
-              reason(row),
-              quickActions(row, sets),
-              detailRow(row),
-            ),
+          cell: requestCell,
         },
         {
           title: t("Result"),
@@ -317,8 +319,14 @@ export function logViewer({ domain = null, ip = "" } = {}) {
             }),
         },
       ].filter(Boolean),
-      rows,
+      fresh,
     );
+    const drawn = fresh.length < rows.length && results.querySelector("tbody");
+    if (drawn) {
+      drawn.append(...frame.querySelectorAll("tbody > tr"));
+      return;
+    }
+    clear(results);
     frame.classList.add("table-sticky");
     results.append(frame);
   }
@@ -339,7 +347,7 @@ export function logViewer({ domain = null, ip = "" } = {}) {
     try {
       const page = await api.logs(query);
       rows = older ? [...rows, ...page.rows] : page.rows;
-      drawRows();
+      drawRows(page.rows);
       more.replaceChildren(
         page.rows.length === PAGE_SIZE
           ? button(t("Show older requests"), () => search({ older: true }))

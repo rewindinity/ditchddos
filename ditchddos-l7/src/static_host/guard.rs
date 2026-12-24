@@ -20,6 +20,8 @@ struct Place {
     config: PathBuf,
     trees: Vec<PathBuf>,
     state: PathBuf,
+    /// What this node itself keeps in `base` and `state`.
+    own: Vec<PathBuf>,
 }
 
 impl Place {
@@ -37,6 +39,7 @@ impl Place {
             .map(real)
             .to_vec(),
             state: real(layout.state_dir()),
+            own: layout.own_files().iter().map(|path| real(path)).collect(),
         }
     }
 
@@ -45,6 +48,28 @@ impl Place {
             || path.parent() == Some(&self.base) && !path.is_dir()
             || self.trees.iter().any(|tree| path.starts_with(tree))
             || self.is_config(path)
+    }
+
+    /// One of [`DirectoryLayout::own_files`], something in one that is a directory, or a copy
+    /// beside it such as `activity.jsonl.1`.
+    fn is_own(&self, path: &Path) -> bool {
+        let copy = |own: &Path| {
+            // Without an extension it is a directory or a marker, and `reports.jsonl` no copy of
+            // `reports`.
+            own.extension().is_some()
+                && path.parent() == own.parent()
+                && path
+                    .file_name()
+                    .zip(own.file_name())
+                    .is_some_and(|(name, own)| {
+                        name.as_encoded_bytes()
+                            .strip_prefix(own.as_encoded_bytes())
+                            .is_some_and(|rest| rest.starts_with(b"."))
+                    })
+        };
+        self.own
+            .iter()
+            .any(|own| path.starts_with(own) || copy(own))
     }
 
     /// The configuration, and copies of it beside it such as `config.json.bak`.
@@ -104,7 +129,8 @@ pub(super) fn reaches_protected(root: &Path) -> bool {
 }
 
 /// Whether an exported event file here would write over the configuration, a certificate or a set
-/// this node loads. The base directory itself and `state` may hold one.
+/// this node loads, or a file that steers it, such as the emergency marker. The base directory
+/// itself and `state` may hold one under a name of its own.
 pub(crate) fn holds_what_is_loaded(path: &Path) -> bool {
     let path = real(path);
     PLACES
@@ -113,6 +139,7 @@ pub(crate) fn holds_what_is_loaded(path: &Path) -> bool {
         .iter()
         .any(|place| {
             place.is_config(&path)
+                || place.is_own(&path)
                 || place
                     .trees
                     .iter()
@@ -186,10 +213,31 @@ mod tests {
             assert!(!is_protected(&base.join(file)), "{file}");
         }
         assert!(is_protected(Path::new("/proc/self/environ")));
-        for file in ["config.json", "certs/custom/a.key", "ipsets/geoip/PL.cidr"] {
+        for file in [
+            "config.json",
+            "certs/custom/a.key",
+            "ipsets/geoip/PL.cidr",
+            "emergency-off",
+            "./emergency-off",
+            "setup-token",
+            "panel-initial-password",
+            "state/bans.json",
+            "state/under_attack.json",
+            "state/cluster-sync.json",
+            "state/activity.jsonl",
+            "state/activity.jsonl.1",
+            "state/reports/new.jsonl",
+        ] {
             assert!(holds_what_is_loaded(&base.join(file)), "{file}");
         }
-        for file in ["events.jsonl", "state/events.jsonl", "www/events.jsonl"] {
+        for file in [
+            "events.jsonl",
+            "events",
+            "state/events.jsonl",
+            "state/events.json",
+            "state/reports.jsonl",
+            "www/events.jsonl",
+        ] {
             assert!(!holds_what_is_loaded(&base.join(file)), "{file}");
         }
 

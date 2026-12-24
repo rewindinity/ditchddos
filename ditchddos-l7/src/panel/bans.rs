@@ -203,7 +203,8 @@ impl Panel {
             }
         }
 
-        let creator = self.context.engine.load().panel.admin_username.clone();
+        let creator = super::activity::acting_label()
+            .unwrap_or_else(|| self.context.engine.load().panel.admin_username.clone());
         let view = self
             .edit_bans(move |bans, now| {
                 if bans.iter().any(|existing| existing.target == target) {

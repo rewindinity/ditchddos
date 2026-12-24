@@ -115,7 +115,7 @@ scenario_standalone() {
 		xdp_limits xdp_amp_ports xdp_synproxy_config xdp_synproxy_keys xdp_synproxy_ports \
 		xdp_synproxy_stats xdp_syn_validated xdp_syn_validated_v4 xdp_syn_validated_nets \
 		xdp_autoban_v4 xdp_autoban_v6 xdp_bucket_synproxy xdp_quic_config xdp_quic_keys \
-		xdp_icmp_budget xdp_fw_config xdp_fw_ports xdp_fw_src_rules xdp_fw_flows \
+		xdp_icmp_budget xdp_fw_config xdp_fw_ports xdp_fw_src_rules xdp_fw_flows xdp_fw_forwards \
 		xdp_stage_config xdp_observed xdp_targets xdp_profiles xdp_target_lists \
 		xdp_target_stats xdp_service_config xdp_service_stats xdp_local_addrs xdp_tcp_flows \
 		xdp_tcp_half xdp_service_pending xdp_signatures xdp_signature_stats xdp_samples \
@@ -268,8 +268,13 @@ scenario_standalone() {
 		output_has '^10.99.0.2 .*auto:drop_byte_rate' xdp bans
 	check "and is cut off" unreachable
 	xdp unban 10.99.0.2
+	client ping -6 -c 40 -i 0.01 -W 1 -q fd99::1 >/dev/null 2>&1
+	check "an IPv6 source is banned with its network" output_has '^fd99::/64 .*auto:' xdp bans
+	check "which unbanning the address lifts" \
+		output_has 'unbanned its network fd99::/64' xdp unban fd99::2
 	xdp guard pps 100000 pps_burst 200000 ban_after 3000 ban_window_secs 10 ban_secs 600
 	check "and can be unbanned" reachable
+	check "over IPv6 too" reachable_v6_again
 	check "a fragmented ping survives the fragment filter" \
 		client ping -c 1 -W 2 -q -s 4000 10.99.0.1
 	check "an IPv6 fragmented ping survives too" client ping -6 -c 1 -W 2 -q -s 4000 fd99::1
@@ -1003,6 +1008,44 @@ refused() { ! serves "$1"; }
 fails() { ! "$@"; }
 reaches_client() { [ "$(curl -s --max-time 2 "http://10.99.0.2:$1/")" = ok ]; }
 
+# In a namespace of its own, as at boot: the loader runs before the network has any address.
+scenario_early_attach() {
+	local early="nsenter --net=/run/netns/early $BIN/ditchddos-xdp -d /sys/fs/bpf/early"
+
+	ip netns add early
+	ip -n early link set lo up
+	check "the filter attaches before the network is up" \
+		output_has 'lo: attached' $early attach -m 16 -o "$OBJECT" lo
+	check "every address counts as local until one is configured" \
+		output_has 'local addresses: not known' $early status
+	ip -n early link add x0 type veth peer name x1
+	ip -n early addr add 172.30.0.1/16 dev x0
+	ip -n early link set x0 up
+	$early synproxy on >/dev/null
+	check "switching the SYN proxy on reads the addresses again" \
+		output_has 'any other is forwarded' $early status
+	$early synproxy off >/dev/null
+	check "a private network of an unfiltered interface skips lists and bans only" \
+		output_has 'trusted: 172.30.0.0/16 (lists and bans only)' $early attach -m 16 -o "$OBJECT" lo
+	check "one of a filtered interface is trusted" \
+		output_has 'trusted: 172.30.0.0/16$' $early attach -m 16 -o "$OBJECT" x0
+
+	check "a list of every address is refused" \
+		output_has 'is every address' $early cidr add geoblock 0.0.0.0/0
+	{
+		printf '#%4000s\n' ' 10.77.0.0/24'
+		printf '10.78.0.0/24\n::/0\n'
+	} >/tmp/long.cidr
+	check "a long comment is not read as a prefix, nor every address loaded" \
+		output_has 'loaded 1 prefixes .*1 invalid' $early cidr load malicious 2 /tmp/long.cidr
+	check "service port del takes both protocols" \
+		eval "$early service port add minecraft 9090 && $early service port del tcp_udp 9090 &&
+			! $early firewall status | grep -q 9090"
+	$early detach >/dev/null
+	rm -rf /sys/fs/bpf/early /tmp/long.cidr
+	ip netns del early
+}
+
 scenario_firewall() {
 	xdp attach -B -o "$OBJECT" v0 >/dev/null 2>&1
 	"$BIN/synproxy_peer" serve 2222 >/dev/null 2>&1 &
@@ -1275,6 +1318,7 @@ run manual_bans
 run l7_synproxy_and_quic
 run xdp_only_feed
 run planted_pin_dir
+run early_attach
 run emergency
 run virtio
 run large_startup

@@ -25,6 +25,10 @@ With `from` (a URL from `cluster.worker_nodes`), that worker runs `checks` over 
 against `target` (an address), `http_port` (80) and `https_port` (443), which does pass the
 target's XDP filter. The L3 self-test cannot run this way.
 
+`domain` has to be a configured one. A token or panel user can name as `target` a public address, an
+address of this node or one that `cluster` names a node by; only the administrator can aim a worker
+at another private address.
+
 ## The L3 self-test
 
 It sends nothing. It runs crafted frames through the attached XDP program with

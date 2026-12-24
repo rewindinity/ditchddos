@@ -87,6 +87,7 @@ enum Node {
 struct Rule {
     id: super::RuleId,
     observe: bool,
+    reads_path: bool,
     when: Node,
     then: ExprAction,
     otherwise: Option<ExprAction>,
@@ -110,6 +111,7 @@ impl ExpressionPolicy {
                     Ok(when) => rules.push(Rule {
                         id: format!("expr:{}", rule.name.trim()).into(),
                         observe: rule.observe,
+                        reads_path: reads_path(&rule.when),
                         when,
                         then: rule.then,
                         otherwise: rule.otherwise,
@@ -195,6 +197,14 @@ fn merge_negations(of: &[Condition]) -> Vec<Condition> {
         }
     }
     merged
+}
+
+fn reads_path(condition: &Condition) -> bool {
+    match condition {
+        Condition::All { of } | Condition::Any { of } => of.iter().any(reads_path),
+        Condition::Not { of } => reads_path(of),
+        Condition::Match(predicate) => predicate.field == ExprField::UriPath,
+    }
 }
 
 fn compile_node(condition: &Condition) -> Result<Node, String> {
@@ -646,6 +656,9 @@ pub struct ExpressionFilter;
 impl WafRule for ExpressionFilter {
     fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision> {
         let policy = &request.policy?.expression;
+        // The normalized path is the most lenient reading, which is right for blocking and wrong
+        // for letting past: `/login.php/%252e%252e/hook` reads as `/hook` and may run `login.php`.
+        let ambiguous = request.path.path_traversal || request.path.over_encoded;
         for rule in &policy.rules {
             let action = if rule.when.holds(request, &policy.lfi) {
                 Some(rule.then)
@@ -653,6 +666,9 @@ impl WafRule for ExpressionFilter {
                 rule.otherwise
             };
             let Some(action) = action else { continue };
+            if action == ExprAction::Pass && ambiguous && rule.reads_path {
+                continue;
+            }
             if rule.observe {
                 observe(rule, action, request);
                 continue;
@@ -977,6 +993,27 @@ mod tests {
         let challenged = run(plan_rules(), "/", "Mozilla", "198.51.100.1:1").expect("challenged");
         assert_eq!(challenged.rule_id, "expr:suspect");
         assert_eq!(challenged.verdict, WafVerdict::Challenge(None));
+    }
+
+    #[test]
+    fn a_pass_by_path_needs_a_path_with_one_meaning() {
+        let hook = json!([{ "name": "hook", "when": m("uri_path", "starts_with", json!("/api/hook")), "then": "pass" }]);
+        let not_admin = json!([{ "name": "public", "when": m("uri_path", "ne", json!("/admin")), "then": "pass" }]);
+        let office = json!([{ "name": "office", "when": m("client_ip", "eq", json!("203.0.113.5")), "then": "pass" }]);
+        let passes = |rules: &serde_json::Value, uri: &str| {
+            run(rules.clone(), uri, "x", "203.0.113.5:1")
+                .is_some_and(|decision| decision.verdict == WafVerdict::Bypass)
+        };
+        assert!(passes(&hook, "/api/hook"));
+        assert!(passes(&hook, "/%61pi//hook"));
+        let around = "/wp-login.php/%252e%252e/%252e%252e/api/hook";
+        assert!(!passes(&hook, around));
+        assert!(!passes(&hook, "/wp-login.php/../api/hook"));
+        assert!(!passes(&not_admin, "/admin/x/%2e%2e/%2e%2e/y"));
+        assert!(
+            passes(&office, around),
+            "a pass by address holds for any path"
+        );
     }
 
     #[test]

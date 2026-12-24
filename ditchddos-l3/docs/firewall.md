@@ -16,8 +16,13 @@ A port firewall in XDP for hosts that run more than the web stack. It has three 
 
 A rule names `tcp`, `udp` or `tcp_udp`, one port or a range, and optionally a source prefix: a rule
 with a source applies to that source alone ("3306 only from 10.8.0.0/24"). Drops count as
-`drop_firewall`. Sources with `trust` or `pass` in the CIDR tries, and prefixes added with
-`firewall admin add`, pass every rule in every mode. `icmp deny` drops echo requests only; ICMP
+`drop_firewall`. These sources pass every rule in every mode: what an operator added with `cidr add
+trust`, `cidr add pass` or `firewall admin add`, the private networks of the filtered interfaces, and
+L7's administrator networks, cluster peers and backends. The other `trust` entries L7 writes (pass
+sets of countries, networks and ASNs, uptime monitors, trusted proxies, resolvers) are exempt from
+lists and bans only: a CDN or a country let through a geoblock has no business at a closed port. Name
+such a network in a rule with a source when it needs one. An IPv6 packet whose extension headers hide
+its port is dropped while the firewall is enforced. `icmp deny` drops echo requests only; ICMP
 errors always pass, since dropping them breaks path MTU discovery.
 
 **Lock-out guard.** Nothing is enforced until an SSH port is set: `firewall status` shows
@@ -33,6 +38,8 @@ flow the host opens from a closed port (protocol, local port, remote address and
 map `xdp_fw_flows`, and in `allow_selected` an inbound packet that is not a bare SYN passes when it
 matches a recorded flow; UDP flows expire `flow_ttl_secs` (300) after their last packet out. Flows
 from open ports, such as web responses, are never recorded, so the busiest path pays no map update.
+Flows this host only forwards go to `xdp_fw_forwards`, a table of their own, so that a client behind
+this host cannot push out the host's flows by opening many.
 Where TC could not attach, `status` says `replies by the ephemeral range`: TCP without SYN, and UDP
 from ports 53 and 123, then pass into `ip_local_port_range`.
 
@@ -65,6 +72,10 @@ lookup the firewall makes anyway. Drops count as `drop_protocol`, and per filter
 | DNS (UDP) | At least 12 bytes, QR = 0 (a response to a server port is reflection), opcode QUERY, one question and no answers; a per-source query bucket; optionally no `ANY`; a `resolver` answers only its `clients`. TCP keeps the existing SYN limits. Response rate limiting is outbound and is left to the DNS server. |
 | FTP control (TCP) | New connections per source, with an automatic ban after a sustained excess; the passive range is opened in the firewall |
 | SSH and SFTP (TCP) | New connections per source (12 a minute, burst 20), banned after 5 excess within a minute; no payload is read |
+
+A source is an IPv4 address or an IPv6 network of `v6_prefix` bits (/64 by default), since one host
+can use every address of its /64. The automatic ban covers the IPv6 network of `v6_ban_prefix` bits,
+and names it in `bans`.
 
 A declared DNS port receives queries from ephemeral ports, which the anti-amplification preset
 leaves alone, so the two do not conflict.

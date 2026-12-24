@@ -31,7 +31,10 @@ pub(crate) struct Member {
     url: String,
     weight: u32,
     backup: bool,
+    /// Requests in flight, which `max_requests_per_backend` bounds.
     active: AtomicUsize,
+    /// Open WebSocket tunnels, which have their own per-client cap instead.
+    tunnels: AtomicUsize,
     /// Wakes a request waiting for `max_requests_per_backend`.
     freed: Notify,
     fails: AtomicU32,
@@ -44,6 +47,10 @@ impl Member {
     pub(crate) fn connections(&self, pool: &UpstreamPool) -> &Arc<OriginPool> {
         self.connections
             .get_or_init(|| pool.origin(&self.target.origin))
+    }
+
+    fn load(&self) -> usize {
+        self.active.load(Ordering::Relaxed) + self.tunnels.load(Ordering::Relaxed)
     }
 }
 
@@ -116,6 +123,7 @@ impl Group {
                     weight: weight.max(1),
                     backup,
                     active: AtomicUsize::new(0),
+                    tunnels: AtomicUsize::new(0),
                     freed: Notify::new(),
                     fails: AtomicU32::new(0),
                     down_until_ms: AtomicU64::new(0),
@@ -174,65 +182,70 @@ impl Group {
             return (exclude != Some(0)).then_some(0);
         }
         let now = self.now_ms();
-        let eligible = |backup: bool, healthy: bool| -> Vec<usize> {
-            self.members
-                .iter()
-                .enumerate()
-                .filter(|&(index, member)| {
-                    Some(index) != exclude
-                        && member.backup == backup
-                        && (!healthy || self.is_up(member, now))
-                })
-                .map(|(index, _)| index)
-                .collect()
+        let eligible = |index: usize, backup: bool, healthy: bool| {
+            let member = &self.members[index];
+            Some(index) != exclude
+                && member.backup == backup
+                && (!healthy || self.is_up(member, now))
         };
-        let candidates = [(false, true), (true, true), (false, false), (true, false)]
+        let all = 0..self.members.len();
+        let (backup, healthy, first) = [(false, true), (true, true), (false, false), (true, false)]
             .into_iter()
-            .map(|(backup, healthy)| eligible(backup, healthy))
-            .find(|candidates| !candidates.is_empty())?;
+            .find_map(|(backup, healthy)| {
+                let first = all
+                    .clone()
+                    .find(|&index| eligible(index, backup, healthy))?;
+                Some((backup, healthy, first))
+            })?;
+        let candidates = all.filter(|&index| eligible(index, backup, healthy));
 
         let turn = self.next.fetch_add(1, Ordering::Relaxed);
-        Some(match self.config.balancing {
-            Balancing::RoundRobin => self.weighted_turn(&candidates, turn),
-            Balancing::LeastConnections => self.least_connections(&candidates, turn),
-            Balancing::IpHash => self.rendezvous(&candidates, client),
+        let picked = match self.config.balancing {
+            Balancing::RoundRobin => self.weighted_turn(candidates, turn),
+            Balancing::LeastConnections => self.least_connections(candidates, turn),
+            Balancing::IpHash => self.rendezvous(candidates, client),
+        };
+        // Health may change between two passes over the members, which can leave a pass empty.
+        Some(picked.unwrap_or(first))
+    }
+
+    fn weighted_turn(
+        &self,
+        mut candidates: impl Iterator<Item = usize> + Clone,
+        turn: usize,
+    ) -> Option<usize> {
+        let weight = |index: usize| self.members[index].weight as usize;
+        let total: usize = candidates.clone().map(weight).sum();
+        let mut slot = turn % total.max(1);
+        candidates.find(|&index| {
+            let weight = weight(index);
+            let taken = slot < weight;
+            slot = slot.saturating_sub(weight);
+            taken
         })
     }
 
-    fn weighted_turn(&self, candidates: &[usize], turn: usize) -> usize {
-        let total: usize = candidates
-            .iter()
-            .map(|&index| self.members[index].weight as usize)
-            .sum();
-        let mut slot = turn % total.max(1);
-        for &index in candidates {
-            let weight = self.members[index].weight as usize;
-            if slot < weight {
-                return index;
-            }
-            slot -= weight;
-        }
-        candidates[0]
-    }
-
     /// Fewest requests in flight per unit of weight. Ties rotate, so an idle group still spreads.
-    fn least_connections(&self, candidates: &[usize], turn: usize) -> usize {
-        let start = turn % candidates.len();
-        candidates[start..]
-            .iter()
-            .chain(&candidates[..start])
-            .copied()
+    fn least_connections(
+        &self,
+        candidates: impl Iterator<Item = usize> + Clone,
+        turn: usize,
+    ) -> Option<usize> {
+        let start = turn % candidates.clone().count().max(1);
+        candidates
+            .clone()
+            .skip(start)
+            .chain(candidates.take(start))
             .min_by(|&a, &b| {
                 let (a, b) = (&self.members[a], &self.members[b]);
-                let load_a = a.active.load(Ordering::Relaxed) as u128 * u128::from(b.weight);
-                let load_b = b.active.load(Ordering::Relaxed) as u128 * u128::from(a.weight);
+                let load_a = a.load() as u128 * u128::from(b.weight);
+                let load_b = b.load() as u128 * u128::from(a.weight);
                 load_a.cmp(&load_b)
             })
-            .unwrap_or(candidates[0])
     }
 
     /// Weighted rendezvous hashing: losing a backend moves only the clients that were on it.
-    fn rendezvous(&self, candidates: &[usize], client: IpAddr) -> usize {
+    fn rendezvous(&self, candidates: impl Iterator<Item = usize>, client: IpAddr) -> Option<usize> {
         let client = rate_bucket(client.to_canonical());
         let score = |index: usize| {
             let member = &self.members[index];
@@ -242,10 +255,9 @@ impl Group {
             -unit.ln() / f64::from(member.weight)
         };
         candidates
-            .iter()
-            .map(|&index| (score(index), index))
+            .map(|index| (score(index), index))
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map_or(candidates[0], |(_, index)| index)
+            .map(|(_, index)| index)
     }
 
     pub(crate) fn report(&self, index: usize, ok: bool) {
@@ -270,16 +282,6 @@ impl Group {
                 cooldown_secs = self.config.fail_cooldown_secs,
                 "Taking a failing backend out"
             );
-        }
-    }
-
-    /// Not held to `max_requests_per_backend`, which WebSocket tunnels use because they have
-    /// their own per-client cap.
-    pub(crate) fn begin(self: &Arc<Self>, index: usize) -> ActiveRequest {
-        self.members[index].active.fetch_add(1, Ordering::AcqRel);
-        ActiveRequest {
-            group: Arc::clone(self),
-            index,
         }
     }
 
@@ -354,16 +356,17 @@ impl Group {
     }
 }
 
-/// Counts toward least-connections balancing and `max_requests_per_backend` until the response or
-/// WebSocket tunnel ends.
-pub(crate) struct ActiveRequest {
+/// An open WebSocket tunnel. It counts toward least-connections balancing only.
+pub(crate) struct ActiveTunnel {
     group: Arc<Group>,
     index: usize,
 }
 
-impl Drop for ActiveRequest {
+impl Drop for ActiveTunnel {
     fn drop(&mut self) {
-        self.group.end(self.index);
+        self.group.members[self.index]
+            .tunnels
+            .fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -418,6 +421,14 @@ impl RequestSlot {
         share.group.end(self.index);
         share
     }
+
+    /// Frees the slot and the client share of a request that became a tunnel.
+    pub(crate) fn into_tunnel(self) -> ActiveTunnel {
+        let index = self.index;
+        let group = Arc::clone(&self.release().group);
+        group.members[index].tunnels.fetch_add(1, Ordering::AcqRel);
+        ActiveTunnel { group, index }
+    }
 }
 
 impl Drop for RequestSlot {
@@ -467,7 +478,7 @@ impl Group {
                     weight: member.weight,
                     backup: member.backup,
                     up: self.is_up(member, now),
-                    active_requests: member.active.load(Ordering::Acquire),
+                    active_requests: member.load(),
                     cooling_down_secs: (down_until > now)
                         .then(|| (down_until - now).div_ceil(1000)),
                     probe_healthy: (self.config.health_path.is_some() && fresh)
@@ -883,8 +894,29 @@ mod tests {
             .find(|candidates| !candidates.is_empty())?;
         let turn = group.next.fetch_add(1, Ordering::Relaxed);
         Some(match group.config.balancing {
-            Balancing::RoundRobin => group.weighted_turn(&candidates, turn),
-            Balancing::LeastConnections => group.least_connections(&candidates, turn),
+            Balancing::RoundRobin => {
+                let turns: Vec<usize> = candidates
+                    .iter()
+                    .flat_map(|&index| {
+                        std::iter::repeat_n(index, group.members[index].weight as usize)
+                    })
+                    .collect();
+                turns[turn % turns.len()]
+            }
+            Balancing::LeastConnections => {
+                let start = turn % candidates.len();
+                candidates[start..]
+                    .iter()
+                    .chain(&candidates[..start])
+                    .copied()
+                    .min_by(|&a, &b| {
+                        let (a, b) = (&group.members[a], &group.members[b]);
+                        let load_a = a.load() as u128 * u128::from(b.weight);
+                        let load_b = b.load() as u128 * u128::from(a.weight);
+                        load_a.cmp(&load_b)
+                    })
+                    .unwrap_or(candidates[0])
+            }
             Balancing::IpHash => {
                 let client = rate_bucket(client.to_canonical());
                 let score = |index: usize| {
@@ -1044,19 +1076,33 @@ mod tests {
         assert_eq!(counts(&group, 10, "192.0.2.1"), [5, 5]);
     }
 
-    #[test]
-    fn least_connections_prefers_the_least_loaded_per_weight() {
+    #[tokio::test]
+    async fn a_tunnel_leaves_its_request_slot_and_still_counts_as_load() {
+        let group = capped(1, 1);
+        let slot = acquire(&group, 0, Duration::ZERO).await.expect("free");
+        let tunnel = slot.into_tunnel();
+        assert_eq!(group.members[0].load(), 1);
+        assert_eq!(group.snapshot("a").backends[0].active_requests, 1);
+
+        let next = acquire(&group, 0, Duration::ZERO).await.expect("free");
+        assert_eq!(group.members[0].load(), 2);
+        drop((tunnel, next));
+        assert_eq!(group.members[0].load(), 0);
+        assert!(group.clients.is_empty());
+    }
+
+    #[tokio::test]
+    async fn least_connections_prefers_the_least_loaded_per_weight() {
         let group = group(
             Balancing::LeastConnections,
             &[("http://a", 1, false), ("http://b", 2, false)],
         );
 
-        let held: Vec<_> = (0..6)
-            .map(|_| {
-                let index = group.pick(ip("192.0.2.1"), None).expect("pick");
-                group.begin(index)
-            })
-            .collect();
+        let mut held = Vec::new();
+        for _ in 0..6 {
+            let index = group.pick(ip("192.0.2.1"), None).expect("pick");
+            held.push(acquire(&group, index, Duration::ZERO).await);
+        }
 
         assert_eq!(group.members[0].active.load(Ordering::Relaxed), 2);
         assert_eq!(group.members[1].active.load(Ordering::Relaxed), 4);
