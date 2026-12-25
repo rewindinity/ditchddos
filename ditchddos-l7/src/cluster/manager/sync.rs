@@ -9,7 +9,7 @@ use crate::cluster::wire::{
 };
 use crate::config::{DitchConfig, PeerOptions, SyncScope, normalize_domain};
 use bytes::Bytes;
-use futures_util::future::join_all;
+use futures_util::future::{BoxFuture, join_all};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -318,8 +318,10 @@ impl ClusterManager {
     }
 
     /// Runs one round against every configured worker and returns where they ended up.
-    pub async fn sync_now(&self) -> Vec<NodeStatus> {
-        self.round(None).await
+    ///
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn sync_now(&self) -> BoxFuture<'_, Vec<NodeStatus>> {
+        Box::pin(self.round(None))
     }
 
     /// Runs a round against `url` alone and returns where it ended up, or `None` when it is no

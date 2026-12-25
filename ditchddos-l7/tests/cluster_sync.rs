@@ -2242,12 +2242,13 @@ async fn a_fifty_megabyte_set_reaches_the_worker_compressed() {
     use std::fmt::Write as _;
     let worker = Worker::start("edge-1").await;
     let panel = Panel::new(&[&worker]);
+    // Long comments: the size is what this is about, and each entry costs far more than a byte.
     let mut list = String::with_capacity(52 * 1024 * 1024);
     let mut entry = 0u32;
     while list.len() < 50 * 1024 * 1024 {
         let _ = writeln!(
             list,
-            "45.{}.{}.{}/32 # {:0>80}",
+            "45.{}.{}.{}/32 # {:0>1000}",
             entry >> 16,
             (entry >> 8) & 255,
             entry & 255,

@@ -43,6 +43,7 @@ pub(crate) struct Listening {
     pub(crate) resolver: Arc<ClientResolver>,
     pub(crate) alt_svc: HeaderValue,
     pub(crate) handshake_timeout: Duration,
+    pub(crate) send_rate_window: Duration,
     pub(crate) under_attack: crate::under_attack::UnderAttack,
     pub(crate) runtimes: Arc<crate::server::runtime::RuntimeCache>,
 }

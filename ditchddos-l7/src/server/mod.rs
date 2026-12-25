@@ -28,6 +28,7 @@ use crate::under_attack::UnderAttack;
 use crate::waf::{BanSink, NoopBanSink, WafConfigError, WafEngine};
 use crate::xdp::BanBackend;
 use crate::xdp::quic::QuicCidKeys;
+use futures_util::future::BoxFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -92,6 +93,7 @@ pub struct L7ServerBuilder {
     ban_sink: Option<Arc<dyn BanSink>>,
     detection_bans: Option<BanBackend>,
     handshake_timeout: Duration,
+    send_rate_window: Duration,
     http_bind_override: Option<SocketAddr>,
     https_bind_override: Option<SocketAddr>,
     quic_cids: Option<QuicCidKeys>,
@@ -118,6 +120,7 @@ impl L7ServerBuilder {
             ban_sink: None,
             detection_bans: None,
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+            send_rate_window: connection::SEND_RATE_WINDOW,
             http_bind_override: None,
             https_bind_override: None,
             quic_cids: None,
@@ -295,6 +298,14 @@ impl L7ServerBuilder {
         self
     }
 
+    /// How much waiting on a client one measure of its reading rate covers. Whole seconds; tests
+    /// shorten it.
+    #[must_use]
+    pub const fn send_rate_window(mut self, window: Duration) -> Self {
+        self.send_rate_window = window;
+        self
+    }
+
     #[must_use]
     pub const fn http_bind(mut self, addr: SocketAddr) -> Self {
         self.http_bind_override = Some(addr);
@@ -307,7 +318,12 @@ impl L7ServerBuilder {
         self
     }
 
-    pub async fn bind_and_spawn(mut self) -> Result<L7Server, ServerError> {
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn bind_and_spawn(self) -> BoxFuture<'static, Result<L7Server, ServerError>> {
+        Box::pin(self.start())
+    }
+
+    async fn start(mut self) -> Result<L7Server, ServerError> {
         let cert_registry = self
             .cert_registry
             .unwrap_or_else(|| Arc::new(CertRegistry::new()));
@@ -411,6 +427,7 @@ impl L7ServerBuilder {
             resolver: Arc::new(forwarded::ClientResolver::new(self.ip_sets.clone())),
             alt_svc: handler::alt_svc_value(quic_port),
             handshake_timeout: self.handshake_timeout,
+            send_rate_window: self.send_rate_window,
             under_attack: under_attack.clone(),
             runtimes: Arc::default(),
         });

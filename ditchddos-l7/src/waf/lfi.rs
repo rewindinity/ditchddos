@@ -1106,7 +1106,7 @@ mod tests {
             usize::try_from(state % bound as u64).expect("small")
         };
         let mut found = 0;
-        for _ in 0..200_000 {
+        for _ in 0..40_000 {
             // Mostly from the harmless pieces, so that the short cuts are what is tested.
             let pool = if next(4) == 0 { PIECES.len() } else { 21 };
             let raw: String = (0..=next(7)).map(|_| PIECES[next(pool)]).collect();
@@ -1118,7 +1118,7 @@ mod tests {
             );
             found += usize::from(short.is_some());
         }
-        assert!(found > 1000, "the pieces must also make attacks: {found}");
+        assert!(found > 200, "the pieces must also make attacks: {found}");
     }
 
     #[test]

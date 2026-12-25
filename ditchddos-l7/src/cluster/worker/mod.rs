@@ -23,6 +23,7 @@ use crate::server::L7Server;
 use crate::server::admin::{AdminLimits, Admission, run_admin_listener};
 use crate::tls::{AcmeManager, CertRegistry};
 use crate::xdp::XdpControl;
+use futures_util::future::BoxFuture;
 use ring::hmac;
 use serde::Serialize;
 use std::net::SocketAddr;
@@ -141,7 +142,15 @@ impl WorkerApi {
     /// Without an API key there is nothing to authenticate against, so no port is opened: the node
     /// then serves traffic and cannot be managed. Any other unusable setting is an error, as
     /// silently running without the API would look like a network problem from the panel.
-    pub async fn start(context: WorkerApiContext) -> Result<Option<Self>, ClusterError> {
+    ///
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn start(
+        context: WorkerApiContext,
+    ) -> BoxFuture<'static, Result<Option<Self>, ClusterError>> {
+        Box::pin(Self::bind_and_spawn(context))
+    }
+
+    async fn bind_and_spawn(context: WorkerApiContext) -> Result<Option<Self>, ClusterError> {
         let config = context.engine.snapshot();
         let cluster = &config.cluster;
         let Some(api_key) = cluster.api_key.as_deref() else {

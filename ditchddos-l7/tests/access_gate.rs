@@ -75,19 +75,20 @@ impl Edge {
         let tmp = TempDir::new().expect("tempdir");
         let layout = DirectoryLayout::new(tmp.path());
         layout.ensure_directories().expect("directories");
-        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
         let domains: Vec<DomainConfig> = domains
             .into_iter()
             .map(|domain| serde_json::from_value(domain).expect("domain"))
             .collect();
-        engine
-            .save_local(DitchConfig {
-                server_secret_key: "a-test-secret-that-is-long-enough-000".to_string(),
-                allow_private_outbound: true,
-                domains,
-                ..DitchConfig::default()
-            })
-            .expect("save config");
+        let config = DitchConfig {
+            server_secret_key: "a-test-secret-that-is-long-enough-000".to_string(),
+            allow_private_outbound: true,
+            domains,
+            ..DitchConfig::default()
+        };
+        // Written before the engine loads it: loading a default first would switch the
+        // process-wide outbound policy back off under another test's sign-in.
+        ConfigEngine::write_file(layout.config_file(), &config).expect("write config");
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
         let (cert, key, root) = common::generate_test_cert(&[SITE, OTHER_SITE]);
         let registry = Arc::new(CertRegistry::new());
         for name in [SITE, OTHER_SITE] {

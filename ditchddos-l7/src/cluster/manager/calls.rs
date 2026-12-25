@@ -10,7 +10,7 @@ use crate::tls::RenewalStatus;
 use crate::waf::BanPreset;
 use crate::xdp::BanList;
 use bytes::Bytes;
-use futures_util::future::join_all;
+use futures_util::future::{BoxFuture, join_all};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::IpAddr;
@@ -387,7 +387,13 @@ impl ClusterManager {
     /// refuses the first step puts everything back. Nodes that cannot take part (unreachable,
     /// before v0.0.5, or with certificates of their own) stop it unless `force`; they then need a
     /// new join command.
-    pub async fn rotate_ca(&self, force: bool) -> CaRotation {
+    ///
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn rotate_ca(&self, force: bool) -> BoxFuture<'_, CaRotation> {
+        Box::pin(self.switch_ca(force))
+    }
+
+    async fn switch_ca(&self, force: bool) -> CaRotation {
         use crate::setup::cluster_ca;
         let config = self.inner.engine.snapshot();
         let base = self.inner.layout.base_dir().to_path_buf();

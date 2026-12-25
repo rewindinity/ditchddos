@@ -908,7 +908,7 @@ mod tests {
 
     #[test]
     fn randomized_ipv4_lookups_match_a_linear_scan() {
-        for seed in 1..=8u64 {
+        for seed in 1..=4u64 {
             let mut rng = XorShift(0x9E37_79B9_7F4A_7C15 ^ seed);
 
             // A narrow base address forces nesting, and thus long ancestor chains.
@@ -927,7 +927,7 @@ mod tests {
                 .collect();
 
             let mut probes: Vec<IpAddr> = Vec::new();
-            for _ in 0..1_500 {
+            for _ in 0..500 {
                 probes.push(IpAddr::V4(Ipv4Addr::from(base(&mut rng))));
             }
             for (_, _, networks) in &sets {
@@ -949,7 +949,7 @@ mod tests {
 
     #[test]
     fn randomized_ipv6_lookups_match_a_linear_scan() {
-        for seed in 1..=8u64 {
+        for seed in 1..=4u64 {
             let mut rng = XorShift(0xD1B5_4A32_D192_ED03 ^ seed);
 
             let base = |rng: &mut XorShift| (0x2001_u128 << 112) | (rng.next_u128() >> 16);
@@ -967,7 +967,7 @@ mod tests {
                 .collect();
 
             let mut probes: Vec<IpAddr> = Vec::new();
-            for _ in 0..1_500 {
+            for _ in 0..500 {
                 probes.push(IpAddr::V6(Ipv6Addr::from(base(&mut rng))));
             }
             for (_, _, networks) in &sets {

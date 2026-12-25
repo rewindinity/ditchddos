@@ -975,21 +975,24 @@ fn served_worker(page: &str) -> &str {
 }
 
 /// Runs what the browser would run, because a Rust solver cannot prove the served JavaScript right.
-fn run_worker(worker: &str, salt: &str, zeros: usize) -> Option<String> {
+/// Every `(salt, zeros)` gets a worker of its own, in one process: starting node costs far more
+/// than solving. Returns their nonces in the same order.
+fn run_worker(worker: &str, puzzles: &[(String, usize)]) -> Option<Vec<String>> {
     const HARNESS: &str = r"
         const vm = require('node:vm');
         class WorkerGlobalScope {}
-        const scope = { WorkerGlobalScope, self: new WorkerGlobalScope(), onmessage: null, postMessage: (nonce) => console.log(nonce) };
-        vm.createContext(scope);
-        vm.runInContext(process.env.WORKER, scope);
-        scope.onmessage({ data: { salt: process.env.SALT, zeros: Number(process.env.ZEROS) } });
+        for (const [salt, zeros] of JSON.parse(process.env.PUZZLES)) {
+            const scope = { WorkerGlobalScope, self: new WorkerGlobalScope(), onmessage: null, postMessage: (nonce) => console.log(nonce) };
+            vm.createContext(scope);
+            vm.runInContext(process.env.WORKER, scope);
+            scope.onmessage({ data: { salt, zeros } });
+        }
     ";
 
     let output = Command::new("node")
         .args(["-e", HARNESS])
         .env("WORKER", worker)
-        .env("SALT", salt)
-        .env("ZEROS", zeros.to_string())
+        .env("PUZZLES", serde_json::to_string(puzzles).expect("json"))
         .output();
     match output {
         Ok(output) => {
@@ -998,8 +1001,10 @@ fn run_worker(worker: &str, salt: &str, zeros: usize) -> Option<String> {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let nonce = String::from_utf8(output.stdout).expect("utf8");
-            Some(nonce.trim().to_string())
+            let nonces = String::from_utf8(output.stdout).expect("utf8");
+            let nonces: Vec<String> = nonces.lines().map(str::to_string).collect();
+            assert_eq!(nonces.len(), puzzles.len(), "one nonce for each puzzle");
+            Some(nonces)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             eprintln!("skipped: node is not installed, so the worker script was not exercised");
@@ -1017,11 +1022,13 @@ async fn the_served_worker_solves_a_puzzle_the_edge_accepts() {
     let page = client.get(&edge, "/", None).await;
     let puzzle = page.puzzle();
 
-    let Some(nonce) = run_worker(served_worker(page.text()), &puzzle.salt, puzzle.zeros) else {
+    let puzzles = [(puzzle.salt.clone(), puzzle.zeros)];
+    let Some(nonces) = run_worker(served_worker(page.text()), &puzzles) else {
         return;
     };
+    let nonce = &nonces[0];
 
-    let verified = client.post(&edge, puzzle.form(&nonce)).await;
+    let verified = client.post(&edge, puzzle.form(nonce)).await;
     client
         .get(&edge, "/", Some(verified.cookie_pair()))
         .await
@@ -1035,14 +1042,15 @@ async fn the_served_worker_agrees_with_sha256_at_every_block_boundary() {
     let page = Client::browser(&edge).get(&edge, "/", None).await;
     let worker = served_worker(page.text());
 
-    for length in 1..=200 {
-        let salt = "s".repeat(length);
+    let puzzles: Vec<(String, usize)> = (1..=200).map(|length| ("s".repeat(length), 2)).collect();
 
-        let Some(nonce) = run_worker(worker, &salt, 2) else {
-            return;
-        };
+    let Some(nonces) = run_worker(worker, &puzzles) else {
+        return;
+    };
 
-        assert!(hex_zeros(&salt, &nonce) >= 2, "length {length}: {nonce}");
+    for ((salt, zeros), nonce) in puzzles.iter().zip(&nonces) {
+        let length = salt.len();
+        assert!(hex_zeros(salt, nonce) >= *zeros, "length {length}: {nonce}");
     }
 }
 
@@ -1053,18 +1061,19 @@ async fn the_served_worker_counts_zeros_in_hex_digits_across_word_boundaries() {
     let page = Client::browser(&edge).get(&edge, "/", None).await;
     let worker = served_worker(page.text());
 
-    for zeros in 0..=5 {
-        let salt = format!("zeros-{zeros}");
+    // Five zeros take a million hashes and go through the same code as four.
+    let puzzles: Vec<(String, usize)> = (0..=4).map(|n| (format!("zeros-{n}"), n)).collect();
 
-        let Some(nonce) = run_worker(worker, &salt, zeros) else {
-            return;
-        };
+    let Some(nonces) = run_worker(worker, &puzzles) else {
+        return;
+    };
 
-        assert!(hex_zeros(&salt, &nonce) >= zeros, "{zeros}: {nonce}");
+    for ((salt, zeros), nonce) in puzzles.iter().zip(&nonces) {
+        assert!(hex_zeros(salt, nonce) >= *zeros, "{zeros}: {nonce}");
         let first = (0u64..)
             .map(|nonce| nonce.to_string())
-            .find(|nonce| hex_zeros(&salt, nonce) >= zeros)
+            .find(|nonce| hex_zeros(salt, nonce) >= *zeros)
             .expect("a nonce exists");
-        assert_eq!(nonce, first, "the worker skipped a valid nonce");
+        assert_eq!(*nonce, first, "the worker skipped a valid nonce");
     }
 }

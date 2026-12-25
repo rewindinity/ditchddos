@@ -3,7 +3,7 @@ use ditchddos_l7::config::{
     ConfigEngine, ConnectionFloodBan, DitchConfig, DomainConfig, ListenerConfig,
 };
 use ditchddos_l7::layout::DirectoryLayout;
-use ditchddos_l7::server::L7Server;
+use ditchddos_l7::server::{L7Server, L7ServerBuilder};
 use ditchddos_l7::tls::{CertRegistry, crypto_provider, load_certified_key_from_pem_bytes};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink};
 use http::Request;
@@ -62,7 +62,10 @@ fn site(tmp: &TempDir, name: &str) -> DomainConfig {
         domain.limits.max_concurrent_streams = Some(2);
     }
     if name == PACED {
-        fs::write(root.join("big.bin"), vec![b'x'; 32 * 1024 * 1024]).expect("big file");
+        // Sparse, since every test here makes this site and one reads the file.
+        fs::File::create(root.join("big.bin"))
+            .and_then(|file| file.set_len(32 * 1024 * 1024))
+            .expect("big file");
         domain.limits.write_timeout_ms = 0;
         domain.limits.send_min_rate_bytes = 256 * 1024;
         domain.limits.body_grace_secs = 1;
@@ -71,6 +74,13 @@ fn site(tmp: &TempDir, name: &str) -> DomainConfig {
 }
 
 async fn start(listeners: impl FnOnce(&mut ListenerConfig)) -> Edge {
+    start_with(listeners, |server| server).await
+}
+
+async fn start_with(
+    listeners: impl FnOnce(&mut ListenerConfig),
+    adjust: impl FnOnce(L7ServerBuilder) -> L7ServerBuilder,
+) -> Edge {
     let tmp = TempDir::new().expect("tempdir");
     let layout = DirectoryLayout::new(tmp.path());
     layout.ensure_directories().expect("dirs");
@@ -100,10 +110,8 @@ async fn start(listeners: impl FnOnce(&mut ListenerConfig)) -> Edge {
         .cert_registry(registry)
         .ban_sink(sink.clone())
         .http_bind("127.0.0.1:0".parse().expect("addr"))
-        .https_bind("127.0.0.1:0".parse().expect("addr"))
-        .bind_and_spawn()
-        .await
-        .expect("bind edge");
+        .https_bind("127.0.0.1:0".parse().expect("addr"));
+    let server = adjust(server).bind_and_spawn().await.expect("bind edge");
 
     Edge {
         _tmp: tmp,
@@ -321,7 +329,9 @@ async fn time_until_closed(stream: &mut TcpStream) -> Duration {
 
 #[tokio::test]
 async fn a_client_reading_below_the_rate_is_reset_and_a_fast_one_is_not() {
-    let edge = start(|_| {}).await;
+    // The unit tests of the pace run against the default window of 30 seconds.
+    const WINDOW: Duration = Duration::from_secs(3);
+    let edge = start_with(|_| {}, |server| server.send_rate_window(WINDOW)).await;
     let get = format!("GET /big.bin HTTP/1.1\r\nHost: {PACED}\r\n\r\n");
 
     let socket = TcpSocket::new_v4().expect("socket");
@@ -343,13 +353,13 @@ async fn a_client_reading_below_the_rate_is_reset_and_a_fast_one_is_not() {
             Err(err) => break Err(err.kind()),
         }
         assert!(
-            started.elapsed() < Duration::from_secs(45),
+            started.elapsed() < Duration::from_secs(15),
             "a slow reader was kept"
         );
     };
     // A reset, so that the kernel does not go on feeding it what was buffered.
     assert_eq!(ended, Err(std::io::ErrorKind::ConnectionReset));
-    assert!(started.elapsed() >= Duration::from_secs(30));
+    assert!(started.elapsed() >= WINDOW);
 
     let mut fast = connect_from("127.0.0.32", edge.server.http_addr()).await;
     fast.write_all(get.as_bytes()).await.expect("write");
@@ -726,9 +736,14 @@ impl ServerCertVerifier for SlowVerifier {
     }
 }
 
+/// The fewest of three handshakes, as a busy machine makes QUIC repeat some datagrams.
 async fn received_datagrams(edge: &Edge) -> u64 {
-    let (_endpoint, quic) = quic_connect(edge, OPEN).await.expect("quic");
-    quic.stats().udp_rx.datagrams
+    let mut fewest = u64::MAX;
+    for _ in 0..3 {
+        let (_endpoint, quic) = quic_connect(edge, OPEN).await.expect("quic");
+        fewest = fewest.min(quic.stats().udp_rx.datagrams);
+    }
+    fewest
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

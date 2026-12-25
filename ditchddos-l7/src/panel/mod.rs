@@ -54,6 +54,7 @@ use crate::server::admin::{AdminLimits, Admission, run_admin_listener};
 use crate::tls::load_certified_key_from_pem_files;
 use crate::xdp::{XdpControl, XdpMaps};
 use auth::{LoginThrottle, Sessions, hash_password, random_hex};
+use futures_util::future::BoxFuture;
 use rustls::server::ResolvesServerCert;
 use stats::Stats;
 use std::net::SocketAddr;
@@ -236,7 +237,16 @@ impl PanelServer {
         .await
     }
 
-    pub async fn start_with_options(
+    /// Boxed so that this crate compiles the panel once. The body of a plain `async fn` is compiled
+    /// again in every crate that awaits it, which here means each test binary.
+    pub fn start_with_options(
+        context: PanelContext,
+        options: PanelOptions,
+    ) -> BoxFuture<'static, Result<Self, PanelError>> {
+        Box::pin(Self::bind_and_spawn(context, options))
+    }
+
+    async fn bind_and_spawn(
         context: PanelContext,
         options: PanelOptions,
     ) -> Result<Self, PanelError> {

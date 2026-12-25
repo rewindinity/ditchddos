@@ -49,6 +49,7 @@ async fn edge(waf: Value) -> (TempDir, L7Server) {
         ..DitchConfig::default()
     };
     config.allow_private_outbound = true;
+    config.listeners.http1.header_read_timeout_secs = 1;
     ConfigEngine::write_file(layout.config_file(), &config).expect("write");
     let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("engine");
     let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");

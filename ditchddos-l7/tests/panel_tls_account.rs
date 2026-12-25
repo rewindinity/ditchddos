@@ -355,7 +355,7 @@ async fn wait_for_a_fresh_step() {
         .expect("clock")
         .as_secs()
         % 30;
-    if into_step >= 20 {
+    if into_step >= 25 {
         tokio::time::sleep(Duration::from_secs(31 - into_step)).await;
     }
 }

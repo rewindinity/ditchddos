@@ -76,18 +76,19 @@ pub(crate) struct SendLimits {
     pub(crate) pace: Option<SendPace>,
 }
 
-/// The slowest a client may take a response once `grace` has passed.
+/// The slowest a client may take a response once `grace` has passed, measured over each `window`
+/// spent waiting on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SendPace {
     pub(crate) min_rate_bytes: u64,
     pub(crate) grace: Duration,
+    pub(crate) window: Duration,
 }
 
 impl SendPace {
     /// What a client must take in one window spent waiting on it.
     pub(crate) fn per_window(self) -> u64 {
-        self.min_rate_bytes
-            .saturating_mul(SEND_RATE_WINDOW.as_secs())
+        self.min_rate_bytes.saturating_mul(self.window.as_secs())
     }
 }
 
@@ -115,7 +116,7 @@ impl PaceMeter {
         let now = Instant::now();
         self.waited += now.saturating_duration_since(started.max(self.from));
         self.taken = self.taken.saturating_add(bytes);
-        if self.waited < SEND_RATE_WINDOW {
+        if self.waited < self.pace.window {
             return true;
         }
         let kept_up = self.taken >= self.pace.per_window();
@@ -130,7 +131,7 @@ impl PaceMeter {
 }
 
 impl SendLimits {
-    pub(crate) fn of(limits: &DomainLimits) -> Self {
+    pub(crate) fn of(limits: &DomainLimits, rate_window: Duration) -> Self {
         Self {
             stall: (limits.write_timeout_ms > 0)
                 .then(|| Duration::from_millis(limits.write_timeout_ms)),
@@ -139,6 +140,7 @@ impl SendLimits {
             pace: (limits.send_min_rate_bytes > 0).then(|| SendPace {
                 min_rate_bytes: limits.send_min_rate_bytes,
                 grace: Duration::from_secs(limits.body_grace_secs),
+                window: rate_window,
             }),
         }
     }
@@ -146,7 +148,7 @@ impl SendLimits {
 
 impl Default for SendLimits {
     fn default() -> Self {
-        Self::of(&DomainLimits::default())
+        Self::of(&DomainLimits::default(), SEND_RATE_WINDOW)
     }
 }
 
@@ -336,11 +338,11 @@ impl Activity {
             window.written = self.written.load(Ordering::Acquire);
         }
         if waiting == 0 {
-            let left = SEND_RATE_WINDOW.saturating_sub(window.waited);
+            let left = pace.window.saturating_sub(window.waited);
             return Some((now.max(window.from) + left, TOO_SLOW));
         }
         let origin = self.instant_of(waiting).max(window.from);
-        let full = origin + SEND_RATE_WINDOW.saturating_sub(window.waited);
+        let full = origin + pace.window.saturating_sub(window.waited);
         if full > now {
             return Some((full, TOO_SLOW));
         }
@@ -354,7 +356,7 @@ impl Activity {
             written,
             anchored: true,
         };
-        Some((now + SEND_RATE_WINDOW, TOO_SLOW))
+        Some((now + pace.window, TOO_SLOW))
     }
 
     /// Adds a finished wait on the client to its window.
@@ -1138,6 +1140,7 @@ mod tests {
         pace: Some(SendPace {
             min_rate_bytes: 1024,
             grace: Duration::from_secs(10),
+            window: SEND_RATE_WINDOW,
         }),
     };
 

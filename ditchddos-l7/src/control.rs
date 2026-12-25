@@ -8,6 +8,7 @@ use crate::feeds::{Feeds, RunSummary};
 use crate::tls::{AcmeManager, RenewalStatus};
 use crate::under_attack::{ALL_DOMAINS, DomainStatus, Scope, Switch, UnderAttack};
 use crate::xdp::{BanBackend, BanList, XdpControl};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::io;
@@ -186,7 +187,18 @@ impl ControlServer {
         path: impl Into<PathBuf>,
         targets: ControlTargets,
     ) -> Result<Self, ControlError> {
-        let path = path.into();
+        Self::bind_and_spawn(path.into(), targets).await
+    }
+
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    fn bind_and_spawn(
+        path: PathBuf,
+        targets: ControlTargets,
+    ) -> BoxFuture<'static, Result<Self, ControlError>> {
+        Box::pin(Self::listen(path, targets))
+    }
+
+    async fn listen(path: PathBuf, targets: ControlTargets) -> Result<Self, ControlError> {
         let io_error = |source| ControlError::Io {
             path: path.clone(),
             source,

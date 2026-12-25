@@ -823,13 +823,9 @@ mod tests {
     #[test]
     fn a_feed_sized_list_passes_where_an_upload_would_not() {
         let (_tmp, files) = files();
-        let lines = crate::ipset::MAX_SET_PREFIXES + 1;
-        let mut list = String::with_capacity(lines * 16);
-        for index in 0..lines {
-            let index = u32::try_from(index).expect("fits");
-            let [_, b, c, d] = index.to_be_bytes();
-            list.push_str(&format!("10.{b}.{c}.{d}\n"));
-        }
+        // 254 prefixes a line, so that few lines have to be read and stored.
+        let list = "::1-ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe\n"
+            .repeat(crate::ipset::MAX_SET_PREFIXES / 254 + 1);
         assert_eq!(crate::ipset::cidr_list_prefixes(&list), None);
 
         files

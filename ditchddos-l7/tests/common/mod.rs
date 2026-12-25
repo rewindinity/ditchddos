@@ -163,6 +163,25 @@ pub async fn backend() -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, seen)
 }
 
+/// Gives the panel a password as its first start would, but hashed with a single round. The panel's
+/// own hash takes 600,000, which was nearly all the CPU time of tests that only want to sign in.
+/// A panel started without this generates its password itself.
+pub fn seed_panel_password(layout: &DirectoryLayout, config: &mut DitchConfig) {
+    const PASSWORD: &str = "0123456789abcdef0123456789abcdef";
+    const SALT: [u8; 16] = [7; 16];
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let mut hash = [0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        std::num::NonZeroU32::MIN,
+        &SALT,
+        PASSWORD.as_bytes(),
+        &mut hash,
+    );
+    config.panel.password_hash = Some(format!("pbkdf2-sha256$1${}${}", hex(&SALT), hex(&hash)));
+    std::fs::write(layout.base_dir().join("panel-initial-password"), PASSWORD).expect("password");
+}
+
 pub async fn connect(url: &str) -> Client {
     let (client, connection) = tokio_postgres::connect(url, NoTls).await.expect("connect");
     tokio::spawn(connection);

@@ -6,6 +6,7 @@ use crate::server::admin::{AdminLimits, ApiResponse, run_admin_listener};
 use crate::tls::{CertRegistry, CertSource};
 use crate::xdp::{BanBackend, DROP_SLOTS as XDP_DROP_SLOTS, PASSED_SLOTS as XDP_PASSED_SLOTS};
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
@@ -69,7 +70,15 @@ pub struct MetricsServer {
 
 impl MetricsServer {
     /// `None` while `metrics.enabled` is off.
-    pub async fn start(sources: MetricsSources) -> Result<Option<Self>, MetricsError> {
+    ///
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn start(
+        sources: MetricsSources,
+    ) -> BoxFuture<'static, Result<Option<Self>, MetricsError>> {
+        Box::pin(Self::bind_and_spawn(sources))
+    }
+
+    async fn bind_and_spawn(sources: MetricsSources) -> Result<Option<Self>, MetricsError> {
         let config = sources.engine.snapshot();
         if !config.metrics.enabled {
             return Ok(None);

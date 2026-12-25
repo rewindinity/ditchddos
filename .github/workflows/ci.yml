@@ -20,7 +20,8 @@ env:
   # The toolchain the code is tested with locally; a new stable can bring lints that fail the gate.
   RUST_TOOLCHAIN: "1.100.0"
   CARGO_TERM_COLOR: always
-  # With debug info the ~50 test binaries take over 30 GB, more than a runner's disk holds.
+  # With debug info the ~50 test binaries take over 30 GB, more than a runner's disk holds;
+  # without it the whole target directory takes about 6 GB.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
@@ -34,8 +35,25 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          # The pull request's merge commit and its parents, to list what it changes.
+          fetch-depth: 2
+
+      # Most pull requests leave the filter alone, and its build needs nothing from L7.
+      - name: Look for changes to L3
+        id: l3
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = pull_request ] &&
+            git diff --quiet HEAD^1 HEAD -- ditchddos-l3 scripts/install-clang.sh .github/workflows/ci.yml
+          then
+            echo "Nothing under ditchddos-l3 changed; skipping its build and tests"
+          else
+            echo "changed=true" >>"$GITHUB_OUTPUT"
+          fi
 
       - name: Install build dependencies
+        if: steps.l3.outputs.changed
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
@@ -43,11 +61,13 @@ jobs:
           sudo scripts/install-clang.sh
 
       - name: Build the BPF object, loader and test runner
+        if: steps.l3.outputs.changed
         run: make -C ditchddos-l3 LIBBPF=bundled CLANG=clang-18 all build/datapath_test
 
       # BPF_PROG_TEST_RUN runs the program on crafted packets in the runner's kernel; it attaches
       # to no interface, so the runner's network is never filtered.
       - name: Datapath tests
+        if: steps.l3.outputs.changed
         run: |
           uname -r
           sudo ditchddos-l3/build/datapath_test ditchddos-l3/build/ditchddos_kern.o
@@ -73,15 +93,6 @@ jobs:
       run:
         working-directory: ditchddos-l7
     steps:
-      # The image ships SDKs this job never uses; removing them frees about 25 GB.
-      - name: Free disk space
-        working-directory: /
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
-
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
@@ -94,12 +105,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ditchddos-l7
+          # Compiled dependencies are worth keeping when a test fails, too.
+          cache-on-failure: true
 
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      # Without the examples, which clippy has already checked. Many tests mostly wait, so more of
+      # them run at once than the runner has cores.
       - name: Tests
-        run: cargo test --locked
+        env:
+          RUST_TEST_THREADS: "8"
+        run: cargo test --locked --tests
 
       - name: PostgreSQL tests
         env:

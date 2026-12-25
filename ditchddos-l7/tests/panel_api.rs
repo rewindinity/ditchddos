@@ -28,6 +28,9 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 
+mod common;
+use common::seed_panel_password;
+
 const HEADER: &str = "x-ditch-panel";
 
 struct Harness {
@@ -52,6 +55,14 @@ fn password_in(dir: &TempDir) -> String {
 }
 
 async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
+    start_with(|layout, config| {
+        adjust(config);
+        seed_panel_password(layout, config);
+    })
+    .await
+}
+
+async fn start_with(adjust: impl FnOnce(&DirectoryLayout, &mut DitchConfig)) -> Harness {
     let tmp = TempDir::new().expect("tempdir");
     let layout = DirectoryLayout::new(tmp.path());
     layout.ensure_directories().expect("directories");
@@ -63,7 +74,7 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
         ..DitchConfig::default()
     };
     config.listeners.panel_bind = "127.0.0.1:0".to_string();
-    adjust(&mut config);
+    adjust(&layout, &mut config);
     // Loopback mocks; written before loading, since a default load would turn the
     // process-wide outbound policy back off under another test.
     config.allow_private_outbound = true;
@@ -547,7 +558,7 @@ async fn a_password_change_needs_the_current_one_and_a_long_enough_new_one() {
 
 #[tokio::test]
 async fn the_generated_password_is_private_and_the_hash_survives_a_restart() {
-    let harness = start(|_| {}).await;
+    let harness = start_with(|_, _| {}).await;
 
     #[cfg(unix)]
     {

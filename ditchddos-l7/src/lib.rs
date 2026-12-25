@@ -45,6 +45,7 @@ pub mod waf;
 pub mod waiting_room;
 pub mod xdp;
 
+use futures_util::future::BoxFuture;
 use std::sync::Arc;
 use thiserror::Error;
 use tracing::{error, info, warn};
@@ -135,7 +136,13 @@ pub struct RuntimeContext {
 
 impl RuntimeContext {
     /// Initializes directory layout, loads lock-free configuration, and verifies eBPF maps when XDP is required.
-    pub async fn bootstrap(args: &CliArgs) -> Result<Self, BootstrapError> {
+    ///
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn bootstrap(args: &CliArgs) -> BoxFuture<'_, Result<Self, BootstrapError>> {
+        Box::pin(Self::prepare(args))
+    }
+
+    async fn prepare(args: &CliArgs) -> Result<Self, BootstrapError> {
         let mode = args.operating_mode();
         let xdp_active = args.requires_xdp();
 

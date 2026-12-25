@@ -8,6 +8,10 @@ license = "MIT"
 authors = ["DitchDDoS Contributors"]
 description = "DitchDDoS L7 WAF, Reverse Proxy, and Control Plane"
 
+# There are no doc tests, and looking for them parses the whole crate again.
+[lib]
+doctest = false
+
 [[bin]]
 name = "ditchddos"
 path = "src/main.rs"
@@ -115,9 +119,33 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 tempfile = "3.12"
 tokio = { version = "1.40", features = ["test-util"] }
 
-# PBKDF2 at 600,000 iterations takes ~1.6 s per hash unoptimized; panel tests sign in often.
+# Tests hash passwords (600,000 rounds of PBKDF2 each), and every process that builds a WAF compiles
+# hundreds of regular expressions. Unoptimized, these crates take most of the tests' CPU time.
 [profile.dev.package.ring]
 opt-level = 3
+codegen-units = 1
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.regex-syntax]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.aho-corasick]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.memchr]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.zlib-rs]
+opt-level = 2
+debug-assertions = false
 
 [profile.release]
 lto = "fat"

@@ -15,6 +15,9 @@ use std::net::SocketAddr;
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 
+mod common;
+use common::seed_panel_password;
+
 struct Client {
     addr: SocketAddr,
     cookie: Option<String>,
@@ -65,6 +68,7 @@ async fn start(tmp: &TempDir) -> (PanelServer, String) {
           "tls": { "mode": "none" } }
     ]))
     .expect("domains");
+    seed_panel_password(&layout, &mut config);
     engine.save_local(config).expect("save");
     let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
     let server = PanelServer::start(PanelContext {

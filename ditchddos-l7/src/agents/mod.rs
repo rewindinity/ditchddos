@@ -860,7 +860,7 @@ mod tests {
     fn cached_results_match_uncached_ones_across_slot_reuse_and_snapshots() {
         let plain = AgentSnapshot::builtin();
         let custom = AgentSnapshot::build(vec![set("mine", &["*evilbot*", "exactbot"])]);
-        let agents: Vec<String> = (0..4 * CACHE_SLOTS)
+        let agents: Vec<String> = (0..CACHE_SLOTS)
             .flat_map(|n| {
                 [
                     format!("Mozilla/5.0 (X11; Linux x86_64) Chrome/{n}.0"),

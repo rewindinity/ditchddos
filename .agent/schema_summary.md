@@ -233,13 +233,13 @@ POST    /cluster/v1/simulation/abort -> abort (L127)
 
 ### First-run setup, `/api/setup/` (ditchddos-l7/src/setup/web.rs)
 
-POST    /api/setup/session -> exchange (L374)
-GET     /api/setup/state -> is_empty (L384)
-POST    /api/setup/check-host -> check_host (L400)
-POST    /api/setup/test-postgres -> probe (L408)
-POST    /api/setup/test-discord -> probe (L412)
-POST    /api/setup/totp -> totp_setup (L416)
-POST    /api/setup/apply -> apply (L417)
+POST    /api/setup/session -> exchange (L386)
+GET     /api/setup/state -> is_empty (L396)
+POST    /api/setup/check-host -> check_host (L412)
+POST    /api/setup/test-postgres -> probe (L420)
+POST    /api/setup/test-discord -> probe (L424)
+POST    /api/setup/totp -> totp_setup (L428)
+POST    /api/setup/apply -> apply (L429)
 
 ### Fixed paths and prefixes
 

@@ -25,7 +25,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 mod common;
-use common::{connect_from, eventually};
+use common::connect_from;
 
 const BROWSER: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0 Safari/537.36";
@@ -170,22 +170,40 @@ impl Edge {
     }
 
     /// `bots` addresses that each ask for the slow page over and over, below any limit on the
-    /// number of requests, for `secs`. Returns the statuses they got.
-    async fn flood(&self, bots: u8, secs: u64) -> Vec<StatusCode> {
+    /// number of requests, until `done` or for 15 s. Returns the statuses they got.
+    async fn flood_until(&self, bots: u8, done: impl AsyncFn() -> bool) -> Vec<StatusCode> {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (statuses, ()) = tokio::join!(self.flood(bots, 15, stopped), async {
+            while !done().await && !stop.is_closed() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let _ = stop.send(true);
+        });
+        statuses
+    }
+
+    async fn flood(
+        &self,
+        bots: u8,
+        secs: u64,
+        stopped: tokio::sync::watch::Receiver<bool>,
+    ) -> Vec<StatusCode> {
         let addr = self.server.http_addr();
         let host = self.host;
         let until = tokio::time::Instant::now() + Duration::from_secs(secs);
         let mut tasks = tokio::task::JoinSet::new();
         for bot in 0..bots {
+            let stopped = stopped.clone();
             tasks.spawn(async move {
                 let mut statuses = Vec::new();
-                while tokio::time::Instant::now() < until {
+                while tokio::time::Instant::now() < until && !*stopped.borrow() {
                     statuses.push(get(addr, host, &format!("127.0.2.{}", bot + 1), "/slow").await);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 statuses
             });
         }
+        drop(stopped);
         tasks.join_all().await.into_iter().flatten().collect()
     }
 }
@@ -227,7 +245,17 @@ async fn few_but_expensive_requests_are_held_back_and_open_an_incident() {
         ]);
     })
     .await;
-    let flood = edge.flood(80, 9).await;
+    let flood = edge
+        .flood_until(80, async || {
+            edge.hits(adaptive::BACKEND_RULE_ID) > 0
+                && edge
+                    .server
+                    .detector()
+                    .incidents(now())
+                    .iter()
+                    .any(|incident| incident.strained)
+        })
+        .await;
 
     assert!(edge.hits(adaptive::BACKEND_RULE_ID) > 0, "{flood:?}");
     assert!(flood.contains(&StatusCode::SERVICE_UNAVAILABLE));
@@ -240,7 +268,8 @@ async fn few_but_expensive_requests_are_held_back_and_open_an_incident() {
     );
 
     backend.most_at_once.store(0, Ordering::SeqCst);
-    let (limited, refused) = tokio::join!(edge.flood(80, 4), async {
+    let (_stop, never) = tokio::sync::watch::channel(false);
+    let (limited, refused) = tokio::join!(edge.flood(80, 4, never), async {
         for _ in 0..200 {
             if edge.get("127.0.7.1", "/cached").await == StatusCode::SERVICE_UNAVAILABLE {
                 return true;
@@ -340,11 +369,11 @@ async fn an_overloaded_backend_turns_under_attack_on() {
         config.repeat_bans = RepeatBansConfig::default();
     })
     .await;
-    edge.flood(80, 9).await;
-
-    eventually("Under Attack", async || {
-        edge.get("127.0.6.1", "/").await != StatusCode::OK
+    edge.flood_until(80, async || {
+        edge.get("127.0.6.1", "/").await != StatusCode::OK && edge.hits("under-attack") > 0
     })
     .await;
+
+    assert_ne!(edge.get("127.0.6.2", "/").await, StatusCode::OK);
     assert!(edge.hits("under-attack") > 0);
 }

@@ -123,6 +123,9 @@ Layer-specific notes: [ditchddos-l3/AGENTS.md](ditchddos-l3/AGENTS.md),
   changes go through `ConfigEngine` save paths, never by writing `config.json` directly.
 - Imports: `crate::` paths inside the crate; tests/binary use `ditchddos_l7::` and the lib.rs re-exports.
 - Visibility: smallest that works (`pub(super)` for panel handlers, `pub(crate)` across modules).
+- Tests must stay cheap to compile and run: see "Keeping the tests cheap" in
+  [docs/development.md](docs/development.md). A public entry point that starts a server returns a
+  `BoxFuture`, not a plain `async fn`.
 - Async: tokio; blocking file or map work goes in `spawn_blocking`. Logs: `tracing` with structured fields.
 - Panel JS: plain ES modules, no build step, no framework, no HTML from strings (strict CSP), DOM via `dom.js` `el`.
 - Comments: only reasons and constraints, never restatements. Prose style: full sentences, plain words.
@@ -143,7 +146,7 @@ Releases are SemVer tags `vMAJOR.MINOR.PATCH`; pushing one runs `.github/workflo
 (no checks, only the x86_64 package on Ubuntu 22.04: `ditchddos-linux-x86_64.tar.gz`,
 `ditchddos-l7-linux-x86_64`, `install.sh`, `update.sh`, `SHA256SUMS` and build provenance
 attestations). CI runs on every pull request and holds only the basic checks: L3 build +
-`datapath_test`, L7 clippy + tests (with PostgreSQL), `cargo audit`, the code map; KVM kernels, install-test,
+`datapath_test` (only when L3 changed), L7 clippy + tests (with PostgreSQL), `cargo audit`, the code map; KVM kernels, install-test,
 shellcheck and `make audit` run locally before tagging. Set `version`
 in `ditchddos-l7/Cargo.toml` to the tag first: the release job refuses a mismatch. `install.sh` (repo root) installs or updates a server from a
 release: it checks `config.json` with the new binary (`check-config`), reloads `ditchddos-xdp@*`,

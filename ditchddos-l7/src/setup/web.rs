@@ -14,6 +14,7 @@ use crate::server::admin::{
     run_admin_listener,
 };
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, HeaderValue, ORIGIN,
     REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
@@ -111,7 +112,18 @@ pub struct SetupServer {
 }
 
 impl SetupServer {
-    pub async fn start(
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn start(
+        layout: &DirectoryLayout,
+        bind: SocketAddr,
+        base: DitchConfig,
+        mode_hint: Option<OperatingMode>,
+        discord: Discord,
+    ) -> BoxFuture<'_, Result<Self, SetupServerError>> {
+        Box::pin(Self::bind_and_spawn(layout, bind, base, mode_hint, discord))
+    }
+
+    async fn bind_and_spawn(
         layout: &DirectoryLayout,
         bind: SocketAddr,
         base: DitchConfig,

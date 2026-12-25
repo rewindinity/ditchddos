@@ -99,10 +99,27 @@ the code (through `.agent/schema_summary.md`) and those pages into
 `ditchddos-l7/docs/api/openapi.yaml`; it reports routes without documentation. Never edit
 `openapi.yaml` by hand.
 
+## Keeping the tests cheap
+
+Compiling the crate and its ~50 test binaries costs more than running them. What keeps both low:
+
+- **Async entry points that tests or `main.rs` await return a `BoxFuture`** (`PanelServer::start_with_options`,
+  `L7ServerBuilder::bind_and_spawn`, `WorkerApi::start`). The body of a public `async fn` is compiled
+  again in every crate that awaits it; for the panel that was 10 seconds in each of 12 binaries.
+- **Panel tests that only need to sign in** call `common::seed_panel_password`. The panel's own
+  password hash takes 600,000 rounds.
+- **Crates that burn CPU time in tests are optimized** in the dev profile (`Cargo.toml`).
+- **Compile expensive fixtures once** (`LazyLock`), start a helper process once for all cases, and
+  wait for a condition (`common::eventually`), not for a fixed time.
+- **Write `config.json` before loading it** in tests that set `allow_private_outbound`: loading a
+  default resets that process-wide setting under the other tests.
+
+`cargo test --timings --no-run` shows what each binary costs to compile.
+
 ## Continuous integration and releases
 
-- **Pull requests** (`.github/workflows/ci.yml`): L3 build and datapath tests, L7 clippy and tests
-  with PostgreSQL, `cargo audit`, and a check that `.codemap/`, `.agent/schema_summary.md` and
+- **Pull requests** (`.github/workflows/ci.yml`): L3 build and datapath tests (skipped when the pull
+  request changes nothing under `ditchddos-l3/`), L7 clippy and tests with PostgreSQL, `cargo audit`, and a check that `.codemap/`, `.agent/schema_summary.md` and
   `openapi.yaml` are current and the spec is valid. It also runs by hand on any branch (**Actions > CI > Run workflow**).
 - **Before tagging, locally**: KVM kernels, the installer test, shellcheck and `make audit`
   ([installing.md](../ditchddos-l7/docs/installing.md#release-builds)).

@@ -1,4 +1,8 @@
 use super::*;
+use std::sync::LazyLock;
+
+/// Compiled once: that takes far longer than any request scored against it.
+static RULES: LazyLock<Ruleset> = LazyLock::new(|| Ruleset::compile(BUNDLED, BUNDLED_VERSION));
 
 fn request(method: &str, uri: &str, headers: &[(&str, &str)]) -> Request<()> {
     let mut builder = Request::builder().method(method).uri(uri);
@@ -11,7 +15,7 @@ fn request(method: &str, uri: &str, headers: &[(&str, &str)]) -> Request<()> {
 const BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
 fn score(uri: &str, body: Option<(&str, &str)>, paranoia: u8) -> Outcome {
-    let rules = Ruleset::compile(BUNDLED, BUNDLED_VERSION);
+    let rules = &*RULES;
     let mut headers = vec![
         ("user-agent", BROWSER),
         (
@@ -48,7 +52,7 @@ fn score(uri: &str, body: Option<(&str, &str)>, paranoia: u8) -> Outcome {
 
 #[test]
 fn every_bundled_rule_compiles() {
-    let rules = Ruleset::compile(BUNDLED, BUNDLED_VERSION);
+    let rules = &*RULES;
     assert!(rules.skipped.is_empty(), "{:?}", rules.skipped);
     assert!(rules.len() >= 35, "{}", rules.len());
 }
@@ -182,7 +186,7 @@ fn normal_requests_score_nothing() {
 
 #[test]
 fn paranoia_exclusions_and_thresholds_decide() {
-    let rules = Ruleset::compile(BUNDLED, BUNDLED_VERSION);
+    let rules = &*RULES;
     let req = request("GET", "/s?q=%22onmouseover=x", &[]);
     let values = head_values(&req);
     let mut config = CrsConfig {
@@ -294,7 +298,7 @@ fn values_keep_their_decoding_and_lossy_names() {
 
 #[test]
 fn exclusions_remove_exactly_the_rules_they_cover() {
-    let rules = Ruleset::compile(BUNDLED, BUNDLED_VERSION);
+    let rules = &*RULES;
     let exclusion = |rules: &str, path: Option<&str>| crate::config::CrsExclusion {
         rules: rules.into(),
         path: path.map(Into::into),
@@ -342,10 +346,10 @@ fn exclusions_remove_exactly_the_rules_they_cover() {
 }
 
 fn score_body(uri: &str, kind: &str, body: &[u8], whole: bool) -> Outcome {
-    let rules = Ruleset::compile(BUNDLED, BUNDLED_VERSION);
+    let rules = &*RULES;
     let req = request("POST", uri, &[("content-type", kind)]);
     let kind = body_kind(&req).expect("an inspected type");
-    score_with_body(&rules, &CrsConfig::default(), &req, &kind, body, whole)
+    score_with_body(rules, &CrsConfig::default(), &req, &kind, body, whole)
 }
 
 #[test]
@@ -413,7 +417,7 @@ fn only_a_body_that_is_not_json_at_all_is_unreadable() {
     );
     assert_eq!(outcome.score, 0, "a file is data: {outcome:?}");
 
-    let rules = Ruleset::compile(BUNDLED, BUNDLED_VERSION);
+    let rules = &*RULES;
     let config = CrsConfig {
         exclusions: vec![crate::config::CrsExclusion {
             rules: "200002".into(),
@@ -423,7 +427,7 @@ fn only_a_body_that_is_not_json_at_all_is_unreadable() {
     };
     let refused = |uri: &str| {
         let req = request("POST", uri, &[]);
-        score_with_body(&rules, &config, &req, &BodyKind::Json, b"q=1", true)
+        score_with_body(rules, &config, &req, &BodyKind::Json, b"q=1", true)
             .rules
             .contains(&UNREADABLE_BODY_ID)
     };
@@ -471,7 +475,7 @@ fn a_comment_mark_hides_nothing_from_a_rule_that_reads_past_comments() {
 
 #[test]
 fn padding_in_the_request_head_hides_nothing() {
-    let rules = Ruleset::compile(BUNDLED, BUNDLED_VERSION);
+    let rules = &*RULES;
     let hits = |uri: &str, header: &str| {
         let req = request(
             "GET",

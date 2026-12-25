@@ -659,7 +659,7 @@ async fn dispatch(
         let ctx =
             RequestContext::with_runtime(connection, runtime, host, Some(idx)).with_client(client);
         let domain_cfg = &ctx.config().domains[idx];
-        *limits = SendLimits::of(&domain_cfg.limits);
+        *limits = SendLimits::of(&domain_cfg.limits, shared.send_rate_window);
         live.saw(
             &domain_cfg.domain,
             ctx.client_ip(),
@@ -993,6 +993,7 @@ mod tests {
         HeadersConfig, OptimizationConfig, TlsCertConfig, UptimeMonitorConfig,
     };
     use crate::proxy::body_limit::{BODY_LIMIT_RULE_ID, INVALID_LENGTH_RULE_ID};
+    use crate::server::connection::SEND_RATE_WINDOW;
     use crate::server::forwarded::ClientResolver;
     use tempfile::TempDir;
 
@@ -1106,6 +1107,7 @@ mod tests {
             resolver: Arc::new(ClientResolver::default()),
             alt_svc: alt_svc_value(8443),
             handshake_timeout: Duration::from_secs(10),
+            send_rate_window: SEND_RATE_WINDOW,
             under_attack: crate::under_attack::UnderAttack::default(),
             runtimes: Arc::default(),
         };
@@ -1383,6 +1385,7 @@ mod tests {
             resolver: Arc::new(ClientResolver::default()),
             alt_svc: alt_svc_value(443),
             handshake_timeout: Duration::from_secs(10),
+            send_rate_window: SEND_RATE_WINDOW,
             under_attack: crate::under_attack::UnderAttack::default(),
             runtimes: Arc::default(),
         };
