@@ -32,6 +32,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     crate::config::validate_threats(&config.threats)?;
     config.scan_protection.validate("scan_protection")?;
     config.adaptive.validate("adaptive")?;
+    config.pentest_guard.validate("pentest_guard")?;
     config.repeat_bans.validate("repeat_bans")?;
     crate::feeds::validate_feeds(&config.feeds)?;
     crate::feeds::validate_agent_sources(&config.agents, &config.feeds)?;
@@ -73,6 +74,11 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
             .adaptive
             .resolve(&config.adaptive)
             .validate(&format!("{}: adaptive", domain.domain))?;
+        domain
+            .waf
+            .pentest_guard
+            .resolve(&config.pentest_guard)
+            .validate(&format!("{}: pentest_guard", domain.domain))?;
         crate::config::validate_cache(&domain.optimization, &domain.domain)?;
         crate::edge::validate_redirects(&domain.redirects, &domain.domain)?;
         crate::waiting_room::validate_waiting_room(&domain.waiting_room, &domain.domain)?;

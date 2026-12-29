@@ -103,6 +103,7 @@ pub mod login;
 pub mod model;
 mod notify;
 pub mod panel;
+mod pentest;
 pub mod postgres;
 mod shield;
 pub mod streams;
@@ -124,6 +125,7 @@ use tracing::{debug, info, warn};
 
 pub use access::*;
 pub use adaptive::*;
+pub use pentest::*;
 pub use agents::*;
 pub use api::*;
 pub use cache::*;

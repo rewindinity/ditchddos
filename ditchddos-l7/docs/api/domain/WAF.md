@@ -70,6 +70,7 @@ Most rules take an **action**, written in one of three forms:
 | `rate_limit` | | See [Rate limit](#rate-limit) |
 | `scan_protection` | `{}` | See [Scan protection](#scan-protection) |
 | `adaptive` | `{}` | See [Adaptive protection](#adaptive-protection) |
+| `pentest_guard` | `{}` | See [Pentest guard](#pentest-guard) |
 | `decoys` | `{}` | See [Decoys](#decoys) |
 | `under_attack` | `{}` | Overrides of the global Under Attack settings ([under-attack.md](under-attack.md)) |
 
@@ -306,6 +307,17 @@ value. The rules it names are `adaptive:backend`, `adaptive:cost`, `adaptive:cos
 
 ```json
 { "adaptive": { "mode": "enforce", "client_backend_secs": 60 } }
+```
+
+## Pentest guard
+
+Overrides of the global pentest guard ([waf.md](../../waf.md#pentest-guard)), field by field: `mode`,
+`score` (1 to 1000), `window_secs` (up to a day) and `ban_secs` (up to 30 days, `0` for no ban). A
+field left out follows the global value. The rules it names are `pentest:agent`,
+`pentest:bait-secret` and `pentest:behaviour`. The bait secrets need `decoys.bait_files`.
+
+```json
+{ "pentest_guard": { "mode": "enforce", "ban_secs": 86400 }, "decoys": { "bait_files": true } }
 ```
 
 ## Decoys

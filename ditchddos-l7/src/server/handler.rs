@@ -486,6 +486,22 @@ impl DefaultL7Handler {
             }
         }
 
+        let req = if self
+            .waf
+            .may_carry_bait(&req, &ctx, enforcement.decision.as_ref())
+        {
+            match Box::pin(self.waf.inspect_bait_use(req, &ctx)).await {
+                Ok(req) => req,
+                Err(refused) => {
+                    let (response, decision) = *refused;
+                    self.waf.note_violation(&ctx);
+                    return (response, Some(decision), Source::Error);
+                }
+            }
+        } else {
+            req
+        };
+
         let req = match self
             .waf
             .inspect_form_body(req, &ctx, enforcement.decision.as_ref())
@@ -549,6 +565,7 @@ impl DefaultL7Handler {
             req.extensions_mut().insert(admission);
         }
         let foreign = crate::waf::chosen_by_another_page(req.headers());
+        let path = crate::adaptive::hash(req.uri().path().as_bytes());
         let proxied = ctx
             .domain()
             .is_some_and(|domain| matches!(domain.mode, DomainMode::Proxy(_)));
@@ -583,6 +600,14 @@ impl DefaultL7Handler {
         }
         if response.status().is_client_error() && source == Source::Content && !foreign {
             crate::adaptive::note_refused(&ctx);
+        }
+        // A 500 may be a payload that broke the application. Other 5xx say the backend is away.
+        if (response.status().is_client_error()
+            || response.status() == StatusCode::INTERNAL_SERVER_ERROR)
+            && source == Source::Content
+            && !foreign
+        {
+            self.waf.note_error_path(&ctx, path);
         }
         let held_back = response
             .extensions()

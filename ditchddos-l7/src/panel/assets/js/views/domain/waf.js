@@ -28,6 +28,7 @@ import { securityLevel } from "./level.js";
 import { expressionSection, modeSwitch, useAgentCategories } from "./expressions.js";
 import { loginSection } from "./login.js";
 import { domainAdaptive } from "../adaptive.js";
+import { domainPentest } from "../pentest.js";
 import { t } from "../../i18n.js";
 
 // Filled by render from /api/agents: categories without an action field of their own.
@@ -757,8 +758,9 @@ export async function render(root, { domain: name, params }) {
         key: "attacks",
         label: t("Attack protection"),
         hint: t("Looks inside requests for injections, file probes and known attack patterns."),
-        build: (view, touch) => [
+        build: (view, touch, context) => [
           ...inspectionGroup(view, touch),
+          domainPentest(view, touch, context.redraw, shared.pentest_guard),
           fold(
             t("More attack protection"),
             t("Decoys that waste an attacker's time, and the OWASP rule set."),

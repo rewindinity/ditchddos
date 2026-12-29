@@ -324,6 +324,7 @@ impl SetupAnswers {
         if !base.setup_completed {
             config.adaptive.mode = crate::config::AdaptiveMode::Enforce;
             config.repeat_bans.enabled = true;
+            config.pentest_guard.mode = crate::config::AdaptiveMode::Enforce;
         }
         config.setup_completed = true;
         config.role = Some(RoleConfig {
@@ -785,6 +786,10 @@ mod tests {
         assert!(config.setup_completed);
         assert_eq!(config.adaptive.mode, crate::config::AdaptiveMode::Enforce);
         assert!(config.repeat_bans.enabled);
+        assert_eq!(
+            config.pentest_guard.mode,
+            crate::config::AdaptiveMode::Enforce
+        );
         let again = answers
             .apply(&DitchConfig::default(), &layout)
             .expect("a setup run on a server that is already set up");

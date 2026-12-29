@@ -33,21 +33,21 @@ const REFUSED: u32 = 30;
 const REFUSED_POINTS: u64 = 40;
 
 /// Seeded at random, so nobody can pick values that share a bit.
-fn hash(value: &[u8]) -> u64 {
+pub(crate) fn hash(value: &[u8]) -> u64 {
     static SEED: LazyLock<foldhash::quality::RandomState> = LazyLock::new(Default::default);
     SEED.hash_one(value)
 }
 
 /// Counts distinct values up to several times its number of bits, by how many bits stay clear.
 #[derive(Debug, Clone, Copy, Default)]
-struct Distinct([u64; 4]);
+pub(crate) struct Distinct([u64; 4]);
 
 impl Distinct {
-    fn add(&mut self, hash: u64) {
+    pub(crate) fn add(&mut self, hash: u64) {
         self.0[(hash >> 6) as usize % 4] |= 1 << (hash % 64);
     }
 
-    fn clear_bits(&self) -> u32 {
+    pub(crate) fn clear_bits(&self) -> u32 {
         self.0.iter().map(|word| word.count_zeros()).sum()
     }
 }

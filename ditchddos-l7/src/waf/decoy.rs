@@ -8,6 +8,7 @@ use crate::config::DecoyConfig;
 use crate::server::handler::{ReqBody, RespBody, empty_response_body};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
+use ring::hmac;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::OnceLock;
@@ -148,9 +149,10 @@ pub fn respond(
     req: &Request<ReqBody>,
     host: &str,
     tarpit_secs: u32,
+    server_secret: &str,
 ) -> (Response<RespBody>, WafDecision) {
     let path = req.uri().path();
-    let mut rng = Rng::for_request(host, path);
+    let mut rng = Rng::for_request(host, path, BaitKey::new(server_secret));
     let (content_type, body): (&'static str, Vec<u8>) = match decoy {
         Decoy::Bait(bait) => bait_file(bait, host, &mut rng),
         Decoy::Labyrinth => (
@@ -271,16 +273,76 @@ mod tarpit {
     }
 }
 
+/// Marks the secrets in bait files, so that any node of the cluster knows one when it is used, after
+/// a restart too, without keeping what it handed out.
+pub(super) struct BaitKey(hmac::Key);
+
+impl BaitKey {
+    const TAG: usize = 10;
+    const LEN: std::ops::RangeInclusive<usize> = 16..=80;
+    const ALPHABETS: &[&[u8]] = &[ALNUM, UPPER32, BASE64, HEX, PASSWORD];
+    /// What the kinds of key start with ahead of the part drawn here.
+    const PREFIXES: &[&str] = &[
+        "ghp_", "glpat-", "npm_", "AKIA", "pk_live_", "sk_live_", "base64:",
+    ];
+    const PATH_PREFIXES: &[&str] = &["admin-", "backup-"];
+
+    pub(super) fn new(server_secret: &str) -> Self {
+        let mut material = b"ditchddos bait\0".to_vec();
+        material.extend_from_slice(server_secret.as_bytes());
+        Self(hmac::Key::new(hmac::HMAC_SHA256, &material))
+    }
+
+    pub(super) fn sign(&self, head: &str, alphabet: &[u8]) -> String {
+        let tag = hmac::sign(&self.0, head.as_bytes());
+        let tail = tag.as_ref()[..Self::TAG]
+            .iter()
+            .map(|&byte| char::from(alphabet[usize::from(byte) % alphabet.len()]));
+        head.chars().chain(tail).collect()
+    }
+
+    /// The cheap test ahead of [`Self::issued`], on a value that may still be percent-encoded.
+    pub(super) fn may_be_issued(value: &str) -> bool {
+        (*Self::LEN.start()..=3 * (Self::LEN.end() + 8)).contains(&value.len())
+    }
+
+    pub(super) fn issued(&self, value: &str) -> bool {
+        let value = Self::PREFIXES
+            .iter()
+            .find_map(|prefix| value.strip_prefix(prefix))
+            .unwrap_or(value);
+        if !value.is_ascii() || !Self::LEN.contains(&value.len()) {
+            return false;
+        }
+        let (head, tail) = value.split_at(value.len() - Self::TAG);
+        let tag = hmac::sign(&self.0, head.as_bytes());
+        Self::ALPHABETS.iter().any(|alphabet| {
+            tag.as_ref()
+                .iter()
+                .zip(tail.as_bytes())
+                .all(|(&byte, &shown)| alphabet[usize::from(byte) % alphabet.len()] == shown)
+        })
+    }
+
+    /// Only the made-up directories that bait files point to.
+    pub(super) fn issued_path(&self, segment: &str) -> bool {
+        Self::PATH_PREFIXES
+            .iter()
+            .find_map(|prefix| segment.strip_prefix(prefix))
+            .is_some_and(|rest| self.issued(rest.strip_suffix(".php").unwrap_or(rest)))
+    }
+}
+
 /// SplitMix64: fast, and good enough to make text that only has to look varied.
-struct Rng(u64);
+struct Rng(u64, BaitKey);
 
 impl Rng {
-    fn for_request(host: &str, path: &str) -> Self {
+    fn for_request(host: &str, path: &str, key: BaitKey) -> Self {
         static KEY: OnceLock<RandomState> = OnceLock::new();
         let mut hasher = KEY.get_or_init(RandomState::new).build_hasher();
         host.to_ascii_lowercase().hash(&mut hasher);
         path.hash(&mut hasher);
-        Self(hasher.finish())
+        Self(hasher.finish(), key)
     }
 
     fn next(&mut self) -> u64 {
@@ -307,6 +369,12 @@ impl Rng {
         (0..len)
             .map(|_| char::from(alphabet[self.below(alphabet.len())]))
             .collect()
+    }
+
+    /// Like [`Self::chars`], for what an attacker would try to sign in with.
+    fn secret(&mut self, alphabet: &[u8], len: usize) -> String {
+        let head = self.chars(alphabet, len - BaitKey::TAG);
+        self.1.sign(&head, alphabet)
     }
 }
 
@@ -352,7 +420,7 @@ fn bait_file(bait: Bait, host: &str, rng: &mut Rng) -> (&'static str, Vec<u8>) {
         .pick(&["forge", "app", "admin", "root", site.as_str()])
         .to_owned();
     let password_len = rng.range(16, 24);
-    let db_password = rng.chars(PASSWORD, password_len);
+    let db_password = rng.secret(PASSWORD, password_len);
     let text = match bait {
         Bait::Dotenv => dotenv(&site, host, &db_user, &db_password, rng),
         Bait::GitConfig => format!(
@@ -360,7 +428,7 @@ fn bait_file(bait: Bait, host: &str, rng: &mut Rng) -> (&'static str, Vec<u8>) {
              logallrefupdates = true\n[remote \"origin\"]\n\turl = https://{user}:ghp_{token}@github.com/{site}-dev/{site}.git\n\t\
              fetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\t\
              merge = refs/heads/main\n[user]\n\tname = {user}\n\temail = {user}@{host}\n",
-            token = rng.chars(ALNUM, 36),
+            token = rng.secret(ALNUM, 36),
         ),
         Bait::GitHead => "ref: refs/heads/main\n".to_owned(),
         Bait::GitObject => {
@@ -372,8 +440,8 @@ fn bait_file(bait: Bait, host: &str, rng: &mut Rng) -> (&'static str, Vec<u8>) {
         }
         Bait::GitCredentials => format!(
             "https://{user}:ghp_{}@github.com\nhttps://{db_user}:glpat-{}@gitlab.com\n",
-            rng.chars(ALNUM, 36),
-            rng.chars(ALNUM, 20),
+            rng.secret(ALNUM, 36),
+            rng.secret(ALNUM, 20),
         ),
         Bait::Htpasswd => {
             let mut out = String::new();
@@ -390,21 +458,21 @@ fn bait_file(bait: Bait, host: &str, rng: &mut Rng) -> (&'static str, Vec<u8>) {
         Bait::Htaccess => format!(
             "Options -Indexes\nRewriteEngine On\n\n<Files \"admin-{panel}.php\">\n  AuthType Basic\n  \
              AuthName \"Restricted\"\n  AuthUserFile /var/www/{site}/.htpasswd\n  Require valid-user\n</Files>\n\n\
-             RewriteRule ^backup/(.*)$ /storage/backup-{stamp}/$1 [L]\nRewriteCond %{{REQUEST_FILENAME}} !-f\n\
+             RewriteRule ^backup/(.*)$ /storage/backup-{backup}/$1 [L]\nRewriteCond %{{REQUEST_FILENAME}} !-f\n\
              RewriteRule ^ index.php [L]\n",
-            panel = rng.chars(HEX, 8),
-            stamp = 2024 + rng.below(2),
+            panel = rng.secret(HEX, 20),
+            backup = rng.secret(HEX, 20),
         ),
         Bait::WpConfig => wp_config(&site, &db_user, &db_password, rng),
         Bait::SqlDump => sql_dump(&site, host, rng),
         Bait::AwsCredentials => format!(
             "[default]\naws_access_key_id = AKIA{}\naws_secret_access_key = {}\nregion = {}\n\n\
              [backup]\naws_access_key_id = AKIA{}\naws_secret_access_key = {}\n",
-            rng.chars(UPPER32, 16),
-            rng.chars(BASE64, 40),
+            rng.secret(UPPER32, 16),
+            rng.secret(BASE64, 40),
             rng.pick(&["eu-central-1", "us-east-1", "eu-west-1"]),
-            rng.chars(UPPER32, 16),
-            rng.chars(BASE64, 40),
+            rng.secret(UPPER32, 16),
+            rng.secret(BASE64, 40),
         ),
         Bait::PrivateKey => {
             let mut out = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
@@ -421,8 +489,8 @@ fn bait_file(bait: Bait, host: &str, rng: &mut Rng) -> (&'static str, Vec<u8>) {
         Bait::Npmrc => format!(
             "registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken=npm_{}\n\
              @{site}:registry=https://npm.pkg.github.com/\n//npm.pkg.github.com/:_authToken=ghp_{}\n",
-            rng.chars(ALNUM, 36),
-            rng.chars(ALNUM, 36),
+            rng.secret(ALNUM, 36),
+            rng.secret(ALNUM, 36),
         ),
     };
     (TEXT, text.into_bytes())
@@ -441,7 +509,7 @@ fn dotenv(site: &str, host: &str, db_user: &str, db_password: &str, rng: &mut Rn
         .collect();
     format!(
         "APP_NAME={title}\nAPP_ENV=production\nAPP_KEY=base64:{app_key}=\nAPP_DEBUG=false\n\
-         APP_URL=https://{domain}\n\nDB_CONNECTION={driver}\nDB_HOST={db_host}\nDB_PORT={port}\n\
+         APP_URL=https://{domain}\nADMIN_URL=https://{domain}/admin-{admin}\n\nDB_CONNECTION={driver}\nDB_HOST={db_host}\nDB_PORT={port}\n\
          DB_DATABASE={site}_prod\nDB_USERNAME={db_user}\nDB_PASSWORD={db_password}\n\n\
          REDIS_HOST={redis}\nREDIS_PASSWORD={redis_password}\nREDIS_PORT=6379\n\n\
          MAIL_MAILER=smtp\nMAIL_HOST=smtp.{mail}\nMAIL_PORT=587\nMAIL_USERNAME=postmaster@mg.{domain}\n\
@@ -449,20 +517,21 @@ fn dotenv(site: &str, host: &str, db_user: &str, db_password: &str, rng: &mut Rn
          AWS_DEFAULT_REGION=eu-central-1\nAWS_BUCKET={site}-backups\n\n\
          STRIPE_KEY=pk_live_{stripe_public}\nSTRIPE_SECRET=sk_live_{stripe_secret}\n\
          JWT_SECRET={jwt}\nSENTRY_LARAVEL_DSN=https://{sentry}@o{org}.ingest.sentry.io/{project}\n",
-        app_key = rng.chars(BASE64, 43),
+        admin = rng.secret(HEX, 20),
+        app_key = rng.secret(BASE64, 43),
         driver = rng.pick(&["mysql", "pgsql"]),
         db_host = private_ip(rng),
         port = rng.pick(&["3306", "5432"]),
         redis = private_ip(rng),
-        redis_password = rng.chars(ALNUM, 32),
+        redis_password = rng.secret(ALNUM, 32),
         mail = rng.pick(&["mailgun.org", "sendgrid.net", "eu.mailgun.org"]),
-        mail_password = rng.chars(HEX, 32),
-        aws_id = rng.chars(UPPER32, 16),
-        aws_secret = rng.chars(BASE64, 40),
-        stripe_public = rng.chars(ALNUM, 24),
-        stripe_secret = rng.chars(ALNUM, 24),
-        jwt = rng.chars(HEX, 64),
-        sentry = rng.chars(HEX, 32),
+        mail_password = rng.secret(HEX, 32),
+        aws_id = rng.secret(UPPER32, 16),
+        aws_secret = rng.secret(BASE64, 40),
+        stripe_public = rng.secret(ALNUM, 24),
+        stripe_secret = rng.secret(ALNUM, 24),
+        jwt = rng.secret(HEX, 64),
+        sentry = rng.secret(HEX, 32),
         org = rng.range(100_000, 999_999),
         project = rng.range(1_000_000, 9_999_999),
     )
@@ -485,7 +554,7 @@ fn wp_config(site: &str, db_user: &str, db_password: &str, rng: &mut Rng) -> Str
         "LOGGED_IN_SALT",
         "NONCE_SALT",
     ] {
-        let _ = writeln!(out, "define( '{key}', '{}' );", rng.chars(PASSWORD, 64));
+        let _ = writeln!(out, "define( '{key}', '{}' );", rng.secret(PASSWORD, 64));
     }
     let _ = write!(
         out,
@@ -521,7 +590,7 @@ fn sql_dump(site: &str, host: &str, rng: &mut Rng) -> String {
             out,
             "({id},'{name}@{domain}','$2y$10${}','{role}','{}'){}",
             rng.chars(BCRYPT, 53),
-            rng.chars(HEX, 64),
+            rng.secret(HEX, 64),
             if id == rows { ";\n" } else { "," }
         );
     }
@@ -842,6 +911,8 @@ mod tests {
     use super::*;
     use http::Request;
 
+    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
     fn request(path: &str) -> Request<ReqBody> {
         Request::builder()
             .uri(path)
@@ -1008,7 +1079,13 @@ mod tests {
     #[tokio::test]
     async fn a_bait_file_is_the_same_on_every_ask_and_differs_by_site() {
         let req = request("/.env");
-        let (first, decision) = respond(Decoy::Bait(Bait::Dotenv), &req, "shop.example.com", 0);
+        let (first, decision) = respond(
+            Decoy::Bait(Bait::Dotenv),
+            &req,
+            "shop.example.com",
+            0,
+            SECRET,
+        );
         assert_eq!(first.status(), StatusCode::OK);
         assert_eq!(decision.rule_id.as_str(), BAIT_RULE_ID);
         assert_eq!(first.headers()[CACHE_CONTROL], "no-store");
@@ -1018,12 +1095,66 @@ mod tests {
         assert!(first.contains("DB_PASSWORD="));
         assert!(first.contains("AWS_ACCESS_KEY_ID=AKIA"));
 
-        let again =
-            body_of(respond(Decoy::Bait(Bait::Dotenv), &req, "shop.example.com", 0).0).await;
+        let again = body_of(
+            respond(
+                Decoy::Bait(Bait::Dotenv),
+                &req,
+                "shop.example.com",
+                0,
+                SECRET,
+            )
+            .0,
+        )
+        .await;
         assert_eq!(first, again);
-        let other =
-            body_of(respond(Decoy::Bait(Bait::Dotenv), &req, "blog.example.com", 0).0).await;
+        let other = body_of(
+            respond(
+                Decoy::Bait(Bait::Dotenv),
+                &req,
+                "blog.example.com",
+                0,
+                SECRET,
+            )
+            .0,
+        )
+        .await;
         assert_ne!(first, other);
+    }
+
+    #[tokio::test]
+    async fn the_secrets_in_a_bait_file_are_known_again() {
+        let key = BaitKey::new(SECRET);
+        let body = body_of(
+            respond(
+                Decoy::Bait(Bait::Dotenv),
+                &request("/.env"),
+                "example.com",
+                0,
+                SECRET,
+            )
+            .0,
+        )
+        .await;
+        for name in [
+            "DB_PASSWORD",
+            "REDIS_PASSWORD",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "STRIPE_SECRET",
+            "JWT_SECRET",
+        ] {
+            let value = body
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+                .expect(name);
+            assert!(key.issued(value), "{name}={value}");
+            assert!(!BaitKey::new("another secret").issued(value));
+        }
+        let admin = body
+            .lines()
+            .find_map(|line| line.strip_prefix("ADMIN_URL=https://example.com/"))
+            .expect("admin");
+        assert!(key.issued_path(admin), "{admin}");
     }
 
     #[tokio::test]
@@ -1042,7 +1173,13 @@ mod tests {
             "/.npmrc",
         ] {
             let bait = bait_for(path).expect(path);
-            let (resp, _) = respond(Decoy::Bait(bait), &request(path), "a-b.example.com", 0);
+            let (resp, _) = respond(
+                Decoy::Bait(bait),
+                &request(path),
+                "a-b.example.com",
+                0,
+                SECRET,
+            );
             assert!(body_of(resp).await.len() > 16, "{path}");
         }
     }
@@ -1050,7 +1187,7 @@ mod tests {
     #[tokio::test]
     async fn the_labyrinth_links_only_to_more_of_itself() {
         let req = request("/research/latent-ledger-1a2b3c");
-        let (resp, decision) = respond(Decoy::Labyrinth, &req, "example.com", 0);
+        let (resp, decision) = respond(Decoy::Labyrinth, &req, "example.com", 0, SECRET);
         assert_eq!(decision.rule_id.as_str(), LABYRINTH_RULE_ID);
         assert_eq!(resp.headers()["x-robots-tag"], "noindex, nofollow");
         let page = body_of(resp).await;
@@ -1073,9 +1210,10 @@ mod tests {
     #[tokio::test]
     async fn a_tarpit_spreads_the_answer_over_time_and_keeps_it_whole() {
         let req = request("/.env");
-        let whole = body_of(respond(Decoy::Bait(Bait::Dotenv), &req, "example.com", 0).0).await;
+        let whole =
+            body_of(respond(Decoy::Bait(Bait::Dotenv), &req, "example.com", 0, SECRET).0).await;
         let started = std::time::Instant::now();
-        let (resp, _) = respond(Decoy::Bait(Bait::Dotenv), &req, "example.com", 1);
+        let (resp, _) = respond(Decoy::Bait(Bait::Dotenv), &req, "example.com", 1, SECRET);
         assert_eq!(
             http_body::Body::size_hint(resp.body()).exact(),
             Some(whole.len() as u64)
@@ -1093,7 +1231,7 @@ mod tests {
             .uri("/.env")
             .body(empty_response_body())
             .expect("request");
-        let (resp, _) = respond(Decoy::Bait(Bait::Dotenv), &req, "example.com", 0);
+        let (resp, _) = respond(Decoy::Bait(Bait::Dotenv), &req, "example.com", 0, SECRET);
         assert!(body_of(resp).await.is_empty());
     }
 }

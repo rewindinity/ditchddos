@@ -40,6 +40,7 @@ sections in [system.md](system.md).
   "scan_protection": { "enabled": true, "threshold": 50, "window_secs": 60, "ban_secs": 3600 },
   "adaptive": { "mode": "observe", "protect_backend": true, "client_backend_secs": 30, "behaviour_score": 100 },
   "repeat_bans": { "enabled": false, "factor": 4, "memory_secs": 86400, "max_ban_secs": 604800 },
+  "pentest_guard": { "mode": "observe", "score": 100, "window_secs": 1800, "ban_secs": 3600 },
   "pages": { "language": "en" }
 }
 ```
@@ -90,13 +91,15 @@ Reply: the new object. Errors: `422` a zero value while enabled.
 
 Limits that follow what requests cost and how a client behaves
 ([waf.md](../../waf.md#adaptive-protection)). Domains can override each field of `adaptive` in
-`waf.adaptive` ([WAF.md](../domain/WAF.md#adaptive-protection)). Both objects are required; a field
-left out of one takes its default.
+`waf.adaptive` ([WAF.md](../domain/WAF.md#adaptive-protection)). `adaptive` and `repeat_bans` are required, and a
+field left out of one takes its default. `pentest_guard` ([waf.md](../../waf.md#pentest-guard),
+overrides in `waf.pentest_guard`) is optional: without it the stored settings stay.
 
 ```json
 {
   "adaptive": { "mode": "enforce", "protect_backend": true, "client_backend_secs": 30, "behaviour_score": 100 },
-  "repeat_bans": { "enabled": true, "factor": 4, "memory_secs": 86400, "max_ban_secs": 604800 }
+  "repeat_bans": { "enabled": true, "factor": 4, "memory_secs": 86400, "max_ban_secs": 604800 },
+  "pentest_guard": { "mode": "enforce", "score": 100, "window_secs": 1800, "ban_secs": 3600 }
 }
 ```
 
@@ -110,6 +113,10 @@ left out of one takes its default.
 | `repeat_bans.factor` | `4` | How many times longer, `2` to `100` |
 | `repeat_bans.memory_secs` | `86400` | How long after a ban the next one counts as a repeat, up to 30 days |
 | `repeat_bans.max_ban_secs` | `604800` | Longest ban this leads to, up to 30 days |
+| `pentest_guard.mode` | `observe` | `off`, `observe` (only counts) or `enforce` |
+| `pentest_guard.score` | `100` | Points of evidence that get a client banned, `1` to `1000` |
+| `pentest_guard.window_secs` | `1800` | How long evidence counts, up to a day |
+| `pentest_guard.ban_secs` | `3600` | Ban, up to 30 days; `0` refuses until the window ends |
 
 Reply: the new object. Errors: `422` a value out of range.
 

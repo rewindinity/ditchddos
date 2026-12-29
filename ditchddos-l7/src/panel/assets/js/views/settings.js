@@ -4,6 +4,7 @@ import { bytes } from "../format.js";
 import { ACCENTS, THEMES, WIDTHS, choose, chooseLanguage, current } from "../theme.js";
 import { telemetrySection } from "./logs.js";
 import { globalAdaptive } from "./adaptive.js";
+import { globalPentest } from "./pentest.js";
 import {
   button,
   copyButton,
@@ -548,7 +549,7 @@ export async function render(root, params = []) {
     );
     tabs.pane("general").replaceChildren(appearanceSection(), pagesSection(shared.pages, reload));
     tabs.pane("statistics").replaceChildren(telemetrySection(shared.telemetry), observabilitySection(settings, reload));
-    tabs.pane("security").replaceChildren(globalAdaptive(shared, reload, saveButton), scanSection(shared.scan_protection, reload), threatsSection(shared.threats, reload));
+    tabs.pane("security").replaceChildren(globalAdaptive(shared, reload, saveButton), globalPentest(shared, reload, saveButton), scanSection(shared.scan_protection, reload), threatsSection(shared.threats, reload));
     tabs.pane("node").replaceChildren(
       identitySection(settings, reload),
       clusterSection(settings),

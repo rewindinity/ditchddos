@@ -159,10 +159,11 @@ pub enum ClientTable {
     UpstreamClients,
     Unsolved,
     Behaviour,
+    Pentest,
 }
 
 impl ClientTable {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::RateLimit,
         Self::RateLimitNetwork,
         Self::RateLimitKeys,
@@ -173,6 +174,7 @@ impl ClientTable {
         Self::UpstreamClients,
         Self::Unsolved,
         Self::Behaviour,
+        Self::Pentest,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -187,6 +189,7 @@ impl ClientTable {
             Self::UpstreamClients => "upstream_clients",
             Self::Unsolved => "unsolved_challenges",
             Self::Behaviour => "behaviour",
+            Self::Pentest => "pentest",
         }
     }
 }

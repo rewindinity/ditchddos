@@ -62,6 +62,9 @@ pub(super) struct ThreatSettingsView {
 pub(super) struct AdaptiveSettings {
     adaptive: crate::config::AdaptiveConfig,
     repeat_bans: crate::config::RepeatBansConfig,
+    /// Left as it is when absent, as clients from before it existed do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pentest_guard: Option<crate::config::PentestGuardConfig>,
 }
 
 pub(super) fn settings_view(config: &ThreatsConfig) -> ThreatSettingsView {
@@ -116,10 +119,18 @@ impl Panel {
             .adaptive
             .validate("adaptive")
             .and_then(|()| update.repeat_bans.validate("repeat_bans"))
+            .and_then(|()| {
+                update
+                    .pentest_guard
+                    .map_or(Ok(()), |guard| guard.validate("pentest_guard"))
+            })
             .map_err(Refusal::unprocessable)?;
         self.edit_config(move |config| {
             config.adaptive = update.adaptive;
             config.repeat_bans = update.repeat_bans;
+            if let Some(guard) = update.pentest_guard {
+                config.pentest_guard = guard;
+            }
             Ok(())
         })
         .await?;

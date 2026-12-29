@@ -35,6 +35,7 @@ const DOMAIN_TASKS = [
   ["Limit requests per visitor", t("Limit requests per visitor"), "rate limit throttle brute force login", "bx-tachometer", "waf/rate"],
   ["Protect the backend from overload", t("Protect the backend from overload"), "adaptive slow expensive cache busting layer 7 ddos", "bx-pulse", "waf/rate"],
   ["Stop SQL injection and XSS", t("Stop SQL injection and XSS"), "waf owasp crs lfi exploit", "bx-bug", "waf/attacks"],
+  ["Stop automated penetration tests", t("Stop automated penetration tests"), "pentest artex ai agent hexstrike scanner decoy bait", "bx-target-lock", "waf/attacks"],
   ["Change the backend address", t("Change the backend address"), "origin upstream server port proxy", "bx-server", "endpoint/origin"],
   ["Redirect a path or domain", t("Redirect a path or domain"), "301 302 www", "bx-redo", "endpoint/routing"],
   ["Change the upload size or timeouts", t("Change the upload size or timeouts"), "limit body 413 504 websocket", "bx-upload", "endpoint/protocols"],

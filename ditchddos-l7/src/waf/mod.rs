@@ -13,6 +13,7 @@ mod login;
 pub(crate) use login::form_decoded;
 mod network;
 mod path;
+mod pentest;
 mod policy;
 mod rate_limit;
 mod scan;
@@ -49,6 +50,10 @@ pub use expression::ExpressionFilter;
 pub use network::NetworkFilter;
 pub use path::{PathFilter, RequestPath, builtin_rule, inspect_request_line};
 pub(crate) use path::{PathMatcher, ResolvedPath, normalized_path, prefix_matches};
+pub use pentest::{
+    AGENT_RULE_ID as PENTEST_AGENT_RULE_ID, BAIT_SECRET_RULE_ID,
+    BEHAVIOUR_RULE_ID as PENTEST_RULE_ID,
+};
 pub use policy::{DomainPolicy, WafConfigError};
 pub use rate_limit::RateLimitFilter;
 pub(crate) use rate_limit::{rate_bucket, scope_id};
@@ -206,6 +211,7 @@ pub struct WafEngine {
     unsolved: Arc<unsolved::UnsolvedTracker>,
     induced: Arc<induced::InducedTracker>,
     logins: Arc<login::LoginTracker>,
+    pentests: Arc<pentest::PentestTracker>,
 }
 
 impl Default for WafEngine {
@@ -222,6 +228,7 @@ impl Default for WafEngine {
             unsolved: Arc::default(),
             induced: Arc::default(),
             logins: Arc::default(),
+            pentests: Arc::default(),
         }
     }
 }
@@ -424,6 +431,75 @@ impl WafEngine {
         }
     }
 
+    /// An attack found in a body, for the record of [`pentest`].
+    fn note_attack(&self, req: &Request<ReqBody>, ctx: &RequestContext, rule_id: &str) {
+        if let Some(settings) = self.pentest_settings(ctx)
+            && !self.spares_induced(chosen_by_another_page(req.headers()), ctx.client_ip())
+        {
+            self.pentests.note(ctx, &settings, rule_id, unix_now());
+        }
+    }
+
+    /// `path` is the hash of a path whose answer was an error the client may have provoked.
+    pub(crate) fn note_error_path(&self, ctx: &RequestContext, path: u64) {
+        if let Some(settings) = self.pentest_settings(ctx) {
+            self.pentests.note_error(ctx, &settings, path, unix_now());
+        }
+    }
+
+    fn pentest_settings(&self, ctx: &RequestContext) -> Option<crate::config::PentestGuardConfig> {
+        if self.rules.is_empty()
+            || crate::emergency::bypassed()
+            || ctx.client().is_trusted_proxy
+            || ctx.runtime().is_admin(ctx.client_ip())
+        {
+            return None;
+        }
+        pentest::settings(ctx)
+    }
+
+    /// Whether [`Self::inspect_bait_use`] has something to look at.
+    pub(crate) fn may_carry_bait(
+        &self,
+        req: &Request<ReqBody>,
+        ctx: &RequestContext,
+        earlier: Option<&WafDecision>,
+    ) -> bool {
+        ctx.domain().is_some_and(|d| d.waf.decoys.bait_files)
+            && earlier.is_none_or(|decision| decision.verdict != WafVerdict::Bypass)
+            && pentest::may_carry_bait(req)
+            && self.pentest_settings(ctx).is_some()
+    }
+
+    /// Refuses a client that sends a password or key only a bait file held, and hands any other
+    /// request on with its body intact.
+    pub(crate) async fn inspect_bait_use(
+        &self,
+        req: Request<ReqBody>,
+        ctx: &RequestContext,
+    ) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>> {
+        let read_timeout = ctx.domain().map_or(Duration::from_secs(30), |domain| {
+            Duration::from_millis(domain.limits.read_timeout_ms)
+        });
+        let secret = &ctx.config().server_secret_key;
+        let (req, found) = pentest::body_holds_bait(req, secret, read_timeout).await;
+        let Some(settings) = self.pentest_settings(ctx).filter(|_| found) else {
+            return Ok(req);
+        };
+        if self.spares_induced(chosen_by_another_page(req.headers()), ctx.client_ip()) {
+            return Ok(req);
+        }
+        tracing::warn!(client = %ctx.client_ip(), host = ctx.host(), mode = ?settings.mode, "A client used a secret from a bait file");
+        let Some(decision) = pentest::verdict(ctx, &settings, BAIT_SECRET_RULE_ID) else {
+            return Ok(req);
+        };
+        let compiled = self.policies.for_config(ctx.config_arc());
+        match self.respond(&decision, &req, ctx, &compiled) {
+            Some(response) => Err(Box::new((response, decision))),
+            None => Ok(req),
+        }
+    }
+
     /// The ban L7 must enforce for `client`, if any. XDP sees only the proxy, so a client behind
     /// one is never dropped at L3; any other is, while XDP enforces.
     pub(crate) fn ban_at_l7(
@@ -527,6 +603,14 @@ impl WafEngine {
                     .escalate(&request, decision, &self.unsolved),
                 None => decision,
             });
+        let decision = pentest::evaluate(
+            &request,
+            decision.as_ref(),
+            &self.pentests,
+            || self.spares_induced(chosen_by_another_page(req.headers()), client_ip),
+            unix_now(),
+        )
+        .or(decision);
         if let Some(policy) = request.policy {
             policy
                 .under_attack
@@ -541,8 +625,13 @@ impl WafEngine {
                 || request.agent_match().has(crate::agents::AI_CRAWLER),
             )
         {
-            let (response, decoy_decision) =
-                decoy::respond(decoy, req, ctx.host(), domain.waf.decoys.tarpit_secs);
+            let (response, decoy_decision) = decoy::respond(
+                decoy,
+                req,
+                ctx.host(),
+                domain.waf.decoys.tarpit_secs,
+                &ctx.config().server_secret_key,
+            );
             debug!(
                 rule_id = %decoy_decision.rule_id,
                 replaced = ?decision.as_ref().map(|decision| decision.rule_id.as_str()),
@@ -730,6 +819,7 @@ impl WafEngine {
             return Ok(req);
         }
         let decision = WafDecision::new(rule_id, verdict);
+        self.note_attack(&req, ctx, rule_id);
         match self.respond(&decision, &req, ctx, &compiled) {
             Some(response) => Err(Box::new((response, decision))),
             None => Ok(req),
@@ -752,6 +842,7 @@ impl WafEngine {
             Ok(req) => return Ok(req),
             Err(refused) => *refused,
         };
+        self.note_attack(&req, ctx, &decision.rule_id);
         let compiled = self.policies.for_config(ctx.config_arc());
         let response = self
             .respond(&decision, &req, ctx, &compiled)

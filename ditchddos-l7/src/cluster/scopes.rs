@@ -51,6 +51,7 @@ const fn parts(scope: SyncScope) -> ScopeParts {
             global: &[
                 "scan_protection",
                 "adaptive",
+                "pentest_guard",
                 "repeat_bans",
                 "ja4_tool_fingerprints",
                 "agents",

@@ -4,7 +4,7 @@
 mod client;
 mod load;
 
-pub(crate) use client::{ClientLimits, Suspicion, Trait};
+pub(crate) use client::{ClientLimits, Distinct, Suspicion, Trait, hash};
 pub(crate) use load::Standing;
 pub use load::UsualLoad;
 

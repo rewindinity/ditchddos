@@ -1,6 +1,6 @@
 # WAF filters
 
-The request filters beyond IP and rate rules: adaptive protection, LFI, SQL injection and XSS, User-Agent sets, expression rules, API protection, the OWASP CRS subset and the protection check.
+The request filters beyond IP and rate rules: adaptive protection, the pentest guard, LFI, SQL injection and XSS, User-Agent sets, expression rules, API protection, the OWASP CRS subset and the protection check.
 
 Back to the [ditchddos-l7 README](../README.md).
 
@@ -52,6 +52,54 @@ bans the WAF makes; those the XDP program sets by itself keep their length.
 
 What was learnt about backends survives a restart. The rest is kept in memory, by each node for
 itself.
+
+## Pentest guard
+
+Autonomous penetration testing agents (ARTEX, HexStrike and the like) map a site, try one kind of
+attack after another and reuse what they find. Their User-Agent and address can change at will, and
+at a few requests a minute they stay under every rate limit. `pentest_guard` therefore looks at what
+one client combines. Like adaptive protection it has a `mode`: `off`, `observe` (the default: counts
+and logs, stops nothing) or `enforce` (set by the first-run setup and by the security level
+**High**). In the panel it is under **Settings → Security**, and a domain overrides it field by
+field under **Security rules → Attack protection** (`waf.pentest_guard`).
+
+Two things are proof enough, and the client is stopped at once:
+
+- `pentest:agent`: the User-Agent is one these tools send, such as `artex-enrich/1.0`, `norma/0.4` or
+  `spa-api-recon`.
+- `pentest:bait-secret`: the request carries a secret that only a [bait file](#decoys) ever held, as
+  a password (Basic, form or JSON body up to 8 KiB), a bearer token, an API key header, a query value
+  or the admin address named in the file. It works from any address, on every domain and node that
+  shares the `server_secret_key`, and after a restart. It needs `waf.decoys.bait_files`.
+
+Otherwise a client collects points per domain for `window_secs` (30 minutes), each kind once, and at
+`score` (100) it is stopped by `pentest:behaviour`:
+
+| Evidence | Points |
+|---|---|
+| Asked for secret files (`.env`, `.git`, keys, dumps) | 40 |
+| Path traversal or file inclusion | 40 |
+| Code execution probe (template, shell, JNDI, XXE) | 40 |
+| Callback service (`oast.pro`, `webhook.site`, …) or cloud metadata address in a parameter | 35 |
+| SQL injection | 35 |
+| About 25 or more different paths answered `4xx` or `500` | 30 |
+| XSS | 30 |
+| Three of: source maps, API documentation, runtime status pages, admin consoles | 25 |
+| 5 or more User-Agents | 25 |
+| Unknown endpoint, method or body for a protected API | 20 |
+
+What the LFI, SQL injection, XSS, CRS and API filters stop counts, and a client with some evidence is
+searched for SQL injection and XSS in the query even where those filters are off. No two kinds reach
+100, so a forum post about SQL or a site with broken links does not.
+
+A client that is stopped gets `403` and a ban of `ban_secs` (an hour), which XDP enforces where it
+is attached; `0` refuses it until its window ends instead. A solved challenge does not help, as such
+agents drive a real browser. Admins, whitelisted addresses, trusted proxies, verified crawlers and
+the Under Attack bypass sets are left alone, and so are requests another page made a browser send.
+
+Before a penetration test you did order, put the testers' addresses on the domain's IP whitelist, or
+they are banned. An agent that spreads its work over many addresses, or uses stolen but real
+credentials, is not recognized by this alone. Points are kept in memory, by each node for itself.
 
 ## File inclusion (LFI)
 
@@ -202,7 +250,8 @@ word such as `PL` may go without quotes), and `AND`, `OR`, `NOT` and parentheses
 `waf.decoys` on a domain answers some requests with made-up content instead of a refusal, to waste
 the time of whoever sent them. Both parts are off by default. The content is generated from the
 host, the path and a key drawn when the node starts, so asking again returns the same "file" while
-nothing in it is real or survives a restart. Answers are `200` with `Cache-Control: no-store`, and
+nothing in it is real. Passwords and keys carry a hidden signature, by which the
+[pentest guard](#pentest-guard) knows them when someone uses them. Answers are `200` with `Cache-Control: no-store`, and
 logs and Analytics show them under `decoy:bait` and `decoy:labyrinth`.
 
 - `bait_files`: requests for `.env` and its variants, anything under `.git/`, `.git-credentials`,

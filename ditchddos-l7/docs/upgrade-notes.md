@@ -86,6 +86,13 @@ the panel) before updating.
   to **Enforce** under **Settings → Security**, and turn on longer bans for repeat offenders there. New servers start
   with both on. Update every worker before you change these
   settings, as an older one refuses a configuration that contains them.
+- To v0.0.6: the **pentest guard** recognizes autonomous penetration testing agents such as ARTEX
+  ([waf.md](waf.md#pentest-guard)). An updated server only observes. Look for `pentest:` rules and
+  the log line "behaves like an automated penetration test", then set it to
+  **Enforce** under **Settings → Security**; new servers start with it on, and so do domains set to the security level **High** from
+  now on. Turn on `waf.decoys.bait_files` as well, so that a stolen fake password gives its user
+  away. Put testers you hired on the IP whitelist first. Update every worker before you change
+  these settings.
 - To v0.0.6: XDP counts as working on a node once it is attached to **any** interface. A node that
   filters on `eth0` and not on `wg0` no longer raises an alert or shows as partly covered;
   `enforced` in the API and `ditchddos_xdp_enforced` are true for it. L7 still checks bans itself for

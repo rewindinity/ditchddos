@@ -704,6 +704,7 @@ impl Panel {
             "scan_protection": config.scan_protection,
             "adaptive": config.adaptive,
             "repeat_bans": config.repeat_bans,
+            "pentest_guard": config.pentest_guard,
             "pages": PagesSettings { language: config.page_language.clone() },
         })
     }

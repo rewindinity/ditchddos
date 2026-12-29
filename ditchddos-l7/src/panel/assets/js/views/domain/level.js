@@ -45,9 +45,11 @@ export function applyLevel(waf, name) {
   Object.assign(waf.anti_bot, LEVELS[name].bots);
   Object.assign(waf.rate_limit, LEVELS[name].rate);
   // Medium follows the global setting, and none of this decides which level is shown.
-  waf.adaptive ??= {};
-  if (ADAPTIVE[name]) waf.adaptive.mode = ADAPTIVE[name];
-  else delete waf.adaptive.mode;
+  for (const guard of ["adaptive", "pentest_guard"]) {
+    waf[guard] ??= {};
+    if (ADAPTIVE[name]) waf[guard].mode = ADAPTIVE[name];
+    else delete waf[guard].mode;
+  }
 }
 
 // One choice for how strict the domain is, in place of a dozen rules; changing a rule afterwards
