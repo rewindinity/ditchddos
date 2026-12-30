@@ -29,10 +29,11 @@ per area, so a bot that only reports statistics can hold a token that can do not
 | [general/xdp.md](general/xdp.md) | XDP presets, limits, SYN proxy, QUIC, trusted networks, drops |
 | [general/streams.md](general/streams.md) | TCP and UDP services passed on to a backend |
 | [general/under-attack.md](general/under-attack.md) | Under Attack mode for every domain and its global settings |
+| [general/attack-response.md](general/attack-response.md) | The link, escalation, requests to the provider, shared bans |
 | [general/notifications.md](general/notifications.md) | Discord, ntfy and email channels, attack detection |
 | [general/certificates.md](general/certificates.md) | Certificate and TLS overviews across nodes |
 | [general/backup.md](general/backup.md) | Exports, restore points, imports and the backup schedule |
-| [general/simulation.md](general/simulation.md) | Protection checks: the L3 self-test and short L7 attacks |
+| [general/rule-test.md](general/rule-test.md) | What the rules would do with a request you describe |
 | **Domains** | |
 | [domain/domains.md](domain/domains.md) | Listing, reading, creating, changing and deleting domains; proxy, limits, protocols |
 | [domain/WAF.md](domain/WAF.md) | The WAF of one domain: IP, country, ASN, bot, path, injection and rate rules |

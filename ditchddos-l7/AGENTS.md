@@ -27,7 +27,7 @@ only adds what is specific to L7.
 | Installing, upgrading, release builds | `docs/installing.md`, `docs/upgrade-notes.md` |
 | First-run setup | `docs/setup.md` |
 | `config.json` reference | `docs/configuration.md` |
-| WAF, Under Attack mode, cache, feeds, XDP control | `docs/waf.md`, `docs/under-attack.md`, `docs/cache.md`, `docs/feeds.md`, `docs/xdp.md` |
+| WAF, Under Attack mode, cache, feeds, XDP control | `docs/waf.md`, `docs/under-attack.md`, `docs/attack-response.md`, `docs/cache.md`, `docs/feeds.md`, `docs/xdp.md` |
 | Cluster (panel and workers) | `docs/cluster.md` |
 | Monitoring, Prometheus, Grafana | `docs/monitoring.md`, `docs/prometheus.md`, `docs/grafana/` |
 | Panel and cluster HTTP API | `docs/api/README.md` (by category), `docs/api/openapi.yaml` (full spec) |

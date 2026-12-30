@@ -3086,27 +3086,6 @@ async fn a_scope_one_domain_takes_is_held_once_the_operator_changed_it() {
 }
 
 #[tokio::test]
-async fn a_source_cannot_aim_a_protection_check_at_the_node_itself() {
-    let worker = Worker::start("edge-1").await;
-    let victim = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
-    victim.set_nonblocking(true).expect("nonblocking");
-    let request = serde_json::json!({
-        "http": victim.local_addr().expect("addr"), "host": "x.example", "checks": ["bot"],
-    });
-    let (status, _) = worker
-        .call(
-            Method::POST,
-            "/cluster/v1/simulation",
-            Some(API_KEY),
-            request.to_string().into_bytes(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(victim.accept().is_err(), "no connection came");
-}
-
-#[tokio::test]
 async fn a_node_leaves_its_own_feeds_and_certificates_out_of_the_sources_reach() {
     use ditchddos_l7::config::SyncScope::Waf;
     let (de, _pl) = edge_pair(&[Waf], &[Waf]).await;

@@ -18,6 +18,7 @@ const BPF_MAP_LOOKUP_BATCH: libc::c_int = 24;
 pub(super) const BPF_MAP_TYPE_HASH: u32 = 1;
 pub(super) const BPF_MAP_TYPE_ARRAY: u32 = 2;
 pub(super) const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
+pub(super) const BPF_MAP_TYPE_LRU_PERCPU_HASH: u32 = 10;
 pub(super) const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 pub(super) const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
 pub(super) const BPF_MAP_TYPE_ARRAY_OF_MAPS: u32 = 12;
@@ -338,7 +339,11 @@ impl Map {
     /// the first key if an LRU eviction removes the one it was given.
     pub(super) fn for_each(&self, mut visit: impl FnMut(&[u8], &[u8])) -> io::Result<()> {
         let key_size = self.info.key_size as usize;
-        let value_size = self.info.value_size as usize;
+        let value_size = if self.info.map_type == BPF_MAP_TYPE_LRU_PERCPU_HASH {
+            (self.info.value_size as usize).next_multiple_of(8) * possible_cpus()?
+        } else {
+            self.info.value_size as usize
+        };
         let mut keys = vec![0u8; BATCH_ENTRIES * key_size];
         let mut values = vec![0u8; BATCH_ENTRIES * value_size];
         // Hash maps keep a 4-byte bucket here, but arrays and LPM tries keep the last key, which
@@ -365,8 +370,9 @@ impl Map {
                 elem_flags: 0,
                 flags: 0,
             };
-            // SAFETY: `keys` and `values` hold `count` entries of the map's sizes, and both cursor
-            // buffers hold a whole key as well as a bucket number.
+            // SAFETY: `keys` and `values` hold `count` entries of the map's sizes, a value for each
+            // possible CPU in a per-CPU map, and both cursor buffers hold a whole key as well as a
+            // bucket number.
             let finished = match unsafe { bpf(BPF_MAP_LOOKUP_BATCH, &mut attr) } {
                 Ok(_) => false,
                 Err(err) if err.raw_os_error() == Some(libc::ENOENT) => true,

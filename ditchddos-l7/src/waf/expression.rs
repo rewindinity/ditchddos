@@ -644,8 +644,8 @@ fn observe(rule: &Rule, action: ExprAction, request: &WafRequest<'_>) {
     let stops = verdict(action).is_some_and(|verdict| {
         verdict != WafVerdict::Bypass && request.settle(verdict).stops_pipeline()
     });
-    if stops && let Some(metrics) = request.ctx.domain_metrics() {
-        metrics.observed(&rule.id);
+    if stops {
+        request.ctx.observed(&rule.id);
     }
 }
 

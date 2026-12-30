@@ -725,7 +725,22 @@ fn decision(outcome: &Outcome) -> WafDecision {
 }
 
 /// Logs and exports a request over the threshold. `true` when it is to be refused.
-fn judge(domain: &str, config: &CrsConfig, outcome: &Outcome, path: &str) -> bool {
+fn judge(ctx: &RequestContext, config: &CrsConfig, outcome: &Outcome, path: &str) -> bool {
+    if ctx.is_dry_run() && outcome.score >= config.inbound_threshold {
+        if config.mode != CrsMode::Enforce {
+            ctx.observed(&decision(outcome).rule_id);
+        }
+        return config.mode == CrsMode::Enforce;
+    }
+    judge_for(
+        ctx.domain().map_or("", |domain| &domain.domain),
+        config,
+        outcome,
+        path,
+    )
+}
+
+fn judge_for(domain: &str, config: &CrsConfig, outcome: &Outcome, path: &str) -> bool {
     if outcome.score < config.inbound_threshold {
         return false;
     }
@@ -779,7 +794,7 @@ impl WafRule for CrsFilter {
             normalized: &request.path.normalized,
         };
         let outcome = rules.evaluate(&values, config, compared);
-        judge(&domain.domain, config, &outcome, path).then(|| decision(&outcome))
+        judge(request.ctx, config, &outcome, path).then(|| decision(&outcome))
     }
 }
 
@@ -837,7 +852,7 @@ pub(crate) async fn inspect_body(
             rules: Vec::new(),
             message: why.to_owned(),
         };
-        judge(&domain.domain, config, &outcome, path)
+        judge(ctx, config, &outcome, path)
             .then(|| WafDecision::new(rule_id, WafVerdict::Drop { status }))
     };
     if super::body::is_encoded(req.headers()) {
@@ -881,7 +896,7 @@ pub(crate) async fn inspect_body(
     } else {
         score_with_body(&rules(), config, &req, &kind, &prefix, whole)
     };
-    if judge(&domain.domain, config, &outcome, req.uri().path()) {
+    if judge(ctx, config, &outcome, req.uri().path()) {
         return Err(Box::new((req, decision(&outcome))));
     }
     Ok(req)

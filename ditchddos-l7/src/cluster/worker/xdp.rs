@@ -64,6 +64,11 @@ impl ApiState {
         let ip: IpAddr = ip
             .parse()
             .map_err(|_| Refusal::bad_request("invalid IP address"))?;
+        if let Some(defense) = &self.context.watch.defense {
+            defense
+                .shared_bans()
+                .unbanned(ip, crate::challenge::unix_now());
+        }
         Ok(UnbanReply {
             removed: self.context.xdp.unban(ip.to_canonical()),
         })

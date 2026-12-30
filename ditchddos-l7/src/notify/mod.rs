@@ -32,6 +32,7 @@ use crate::config::{
     ConfigEngine, DitchConfig, NotificationEvent, NotificationsConfig, TlsCertConfig,
     normalize_domain,
 };
+use crate::defense::{Defense, DefenseReport};
 use crate::i18n::Locale;
 
 /// Every way the panel notifies. Tests point each at a local server.
@@ -176,6 +177,9 @@ pub struct NodeReport {
     /// Since this node started, for the panel to add up across the cluster.
     #[serde(default)]
     pub domain_counters: Vec<DomainCounters>,
+    /// `None` from a node before v0.0.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defense: Option<Box<DefenseReport>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +256,7 @@ pub struct NodeWatch {
     pub upstreams: crate::proxy::UpstreamHealth,
     pub feeds: Option<crate::feeds::Feeds>,
     pub under_attack: UnderAttack,
+    pub defense: Option<Defense>,
 }
 
 impl NodeWatch {
@@ -312,6 +317,10 @@ impl NodeWatch {
                 .iter()
                 .map(|domain| DomainCounters::local(&domain.domain))
                 .collect(),
+            defense: self
+                .defense
+                .as_ref()
+                .map(|defense| Box::new(defense.report())),
         }
     }
 }
@@ -442,7 +451,7 @@ impl AttackDetector {
                 crate::adaptive::tick(&config);
                 detector.tick(&config, now, xdp.as_ref().map(|c| &c[..]));
                 let mut l3_open = false;
-                let open: Vec<OpenIncident> = detector
+                let mut open: Vec<OpenIncident> = detector
                     .incidents(now)
                     .into_iter()
                     .filter(|incident| incident.ended_at.is_none())
@@ -456,6 +465,7 @@ impl AttackDetector {
                     })
                     .collect();
                 under_attack.set_l3_incident(l3_open);
+                open.retain(|incident| under_attack.allows_auto(incident.domain.as_deref()));
                 let under_attack = under_attack.clone();
                 let observed = tokio::task::spawn_blocking(move || {
                     let observed =

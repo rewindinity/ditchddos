@@ -57,6 +57,6 @@ so fields are added, never removed, and new behaviour is negotiated.
 | ASN sets | `GET /cluster/v1/asns` |
 | Update ASN sets | `POST /cluster/v1/asns/update` |
 | Apply a held ASN set update | `POST /cluster/v1/asns/{name}/apply-held` |
-| Protection check state and last report | `GET /cluster/v1/simulation` |
-| Start a protection check | `POST /cluster/v1/simulation` |
-| Stop a protection check | `POST /cluster/v1/simulation/abort` |
+| Ask the provider, approve or withdraw (`action` as in the panel API, and `by`) | `POST /cluster/v1/defense` |
+| Bans this node offers, after `?epoch=` and `&after=` | `GET /cluster/v1/shared-bans` |
+| Bans from other nodes | `POST /cluster/v1/shared-bans` |

@@ -77,6 +77,7 @@ pub(crate) fn without_controls(text: &str) -> std::borrow::Cow<'_, str> {
 
 pub const BANS_FILE: &str = "bans.json";
 pub const THREATS_FILE: &str = "threats.json";
+pub const DEFENSE_FILE: &str = "defense.json";
 pub const UNDER_ATTACK_FILE: &str = "under_attack.json";
 pub const UNDER_ATTACK_LOCAL_FILE: &str = "under_attack-local.json";
 
@@ -516,6 +517,12 @@ impl DirectoryLayout {
         self.state_dir.join("ipinfo-cache.json")
     }
 
+    /// How far the answer to an attack has gone, and what the provider was asked for.
+    #[must_use]
+    pub fn defense_file(&self) -> PathBuf {
+        self.state_dir.join(DEFENSE_FILE)
+    }
+
     #[must_use]
     pub fn under_attack_file(&self) -> PathBuf {
         self.state_dir.join(UNDER_ATTACK_FILE)
@@ -553,6 +560,7 @@ impl DirectoryLayout {
             self.reports_dir(),
             self.captures_dir(),
             self.ipinfo_cache_file(),
+            self.defense_file(),
             self.under_attack_file(),
             self.under_attack_local_file(),
             self.detector_baselines_file(),

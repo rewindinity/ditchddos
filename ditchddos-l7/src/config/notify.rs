@@ -80,10 +80,15 @@ pub enum NotificationEvent {
     UnderAttackOff,
     /// Sent only while `notifications.blocked_share.mode` is `notify`.
     BlockedShare,
+    LinkSaturated,
+    /// A request to the provider was suggested, started, ended or failed.
+    UpstreamMitigation,
+    /// An attack still gets through on the last steps of `defense.escalation`.
+    Escalation,
 }
 
 impl NotificationEvent {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 16] = [
         Self::AttackL7,
         Self::AttackL3,
         Self::CertRenewalFailed,
@@ -97,6 +102,9 @@ impl NotificationEvent {
         Self::UnderAttackOn,
         Self::UnderAttackOff,
         Self::BlockedShare,
+        Self::LinkSaturated,
+        Self::UpstreamMitigation,
+        Self::Escalation,
     ];
 
     /// Events of a domain honour a webhook's `domains` filter; the rest concern a whole node.

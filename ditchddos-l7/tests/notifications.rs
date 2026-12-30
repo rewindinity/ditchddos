@@ -272,6 +272,7 @@ impl Edge {
                 upstreams: server.upstream_health().clone(),
                 feeds: None,
                 under_attack: server.under_attack().clone(),
+                defense: None,
             },
         })
         .await

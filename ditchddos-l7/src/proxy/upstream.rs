@@ -601,6 +601,25 @@ impl Routing {
         }
     }
 
+    /// The backends a path goes to, without the credentials a URL may hold.
+    pub(crate) fn backends(config: &ProxyConfig, path: &str) -> Result<Vec<String>, ProxyError> {
+        let routing = Upstreams::default().routing("", config)?;
+        let picked = routing.pick(path);
+        Ok(picked
+            .group
+            .members
+            .iter()
+            .map(|member| match member.url.split_once("://") {
+                Some((scheme, rest)) => {
+                    let end = rest.find('/').unwrap_or(rest.len());
+                    let host = rest[..end].rsplit('@').next().unwrap_or_default();
+                    format!("{scheme}://{host}{}", &rest[end..])
+                }
+                None => member.url.clone(),
+            })
+            .collect())
+    }
+
     pub(crate) fn groups(&self) -> impl Iterator<Item = &Arc<Group>> {
         std::iter::once(&self.default).chain(self.routes.iter().map(|route| &route.group))
     }

@@ -391,6 +391,7 @@ fn check_head(
     path: &ResolvedPath<'_>,
     client: std::net::IpAddr,
     now: u64,
+    counted: bool,
 ) -> Result<(), Refusal> {
     let api = &domain.waf.api;
     let endpoints = compiled.endpoints(api, req.method(), req.uri().path(), path)?;
@@ -415,7 +416,7 @@ fn check_head(
         Some(auth) => authenticate(auth, compiled, req.headers(), now)?,
         None => None,
     };
-    if let Some(limit) = api.limit {
+    if let Some(limit) = api.limit.filter(|_| counted) {
         let caller = subject.map_or_else(
             || Caller::Ip(crate::waf::rate_bucket(client)),
             Caller::Named,
@@ -427,7 +428,14 @@ fn check_head(
     Ok(())
 }
 
-fn report(domain: &str, refusal: &Refusal, enforced: bool, path: &str) {
+fn report(ctx: &RequestContext, refusal: &Refusal, enforced: bool, path: &str) {
+    if ctx.is_dry_run() {
+        if !enforced {
+            ctx.observed(refusal.rule());
+        }
+        return;
+    }
+    let domain = ctx.domain().map_or("", |domain| domain.domain.as_str());
     let path: String = path.chars().take(MAX_LOGGED_PATH).collect();
     let mut fields = serde_json::Map::new();
     fields.insert(
@@ -504,11 +512,12 @@ impl WafRule for ApiFilter {
                 &resolved,
                 request.client_ip,
                 crate::challenge::unix_now(),
+                !request.ctx.is_dry_run(),
             )
         })
         .err()?;
         let enforced = api.mode == ApiMode::Enforce;
-        report(&domain.domain, &refusal, enforced, path);
+        report(request.ctx, &refusal, enforced, path);
         enforced.then(|| decision(&refusal))
     }
 }
@@ -575,7 +584,7 @@ pub async fn inspect_body(
     let path = req.uri().path().to_owned();
     let (parts, body) = req.into_parts();
     let refuse = |refusal: Refusal, parts: http::request::Parts, bytes: bytes::Bytes| {
-        report(&domain.domain, &refusal, enforced, &path);
+        report(ctx, &refusal, enforced, &path);
         if enforced {
             let response = refusal_response(&refusal);
             Err(Box::new((response, decision(&refusal))))
@@ -593,7 +602,7 @@ pub async fn inspect_body(
         _ => {
             // The body is gone, so even log mode cannot pass the request on whole.
             let refusal = Refusal::BadRequest("the body is too large or too slow".to_string());
-            report(&domain.domain, &refusal, true, &path);
+            report(ctx, &refusal, true, &path);
             let response = refusal_response(&refusal);
             return Err(Box::new((response, decision(&refusal))));
         }
@@ -675,7 +684,7 @@ mod tests {
         now: u64,
     ) -> Result<(), Refusal> {
         let path = ResolvedPath::of(req.uri());
-        super::check_head(domain, compiled, req, &path, client, now)
+        super::check_head(domain, compiled, req, &path, client, now, true)
     }
 
     fn get(method: &str, uri: &str, headers: &[(&str, &str)]) -> Request<ReqBody> {

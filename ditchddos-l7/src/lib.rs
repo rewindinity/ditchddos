@@ -12,11 +12,14 @@ pub mod config;
 pub mod config_check;
 #[cfg(unix)]
 pub mod control;
+pub mod defense;
 pub mod edge;
 pub mod emergency;
 pub mod error_pages;
 pub mod export;
 pub mod feeds;
+#[cfg(any(test, fuzzing))]
+pub mod fuzzing;
 pub mod i18n;
 pub mod ipset;
 pub mod layout;
@@ -29,9 +32,9 @@ pub mod optimization;
 pub mod panel;
 pub mod postgres_tls;
 pub mod proxy;
+pub(crate) mod rule_test;
 pub mod server;
 pub mod setup;
-pub mod simulation;
 pub mod static_host;
 pub mod streams;
 pub(crate) mod striped;
@@ -127,6 +130,7 @@ pub struct RuntimeContext {
     pub manual_bans: bans::ManualBans,
     pub threats: threats::ThreatStore,
     pub under_attack: under_attack::UnderAttack,
+    pub defense: defense::Defense,
     /// The panel's ACME certificate, kept apart from those of protected domains.
     pub panel_certs: Arc<tls::CertRegistry>,
     /// Written to XDP before the QUIC listener issues its first connection ID.
@@ -192,6 +196,10 @@ impl RuntimeContext {
         .await?;
         restore_ban_snapshot(&layout, &bans).await;
         let error_pages = ErrorPages::new(layout.templates_errors_dir());
+        let defense = defense::Defense::load(
+            config_engine.clone(),
+            mode.runs_waf().then(|| layout.defense_file()),
+        );
 
         info!(
             ?mode,
@@ -212,6 +220,7 @@ impl RuntimeContext {
             manual_bans,
             threats,
             under_attack,
+            defense,
             panel_certs: Arc::default(),
             quic_cids,
             feeds,

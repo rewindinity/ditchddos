@@ -32,7 +32,6 @@ a route missing there is closed to every token.
 | `system` | Panel access and cluster | Panel host, TLS and allow list; cluster settings; cluster key rotation. **Write only**: `read` grants nothing more, since these settings are read through `settings` |
 | `backup` | Backup | Exports, restore points, imports, the backup schedule |
 | `captures` | Packet captures | Starting, listing, downloading and deleting packet captures, which hold the first 128 bytes of other people's packets |
-| `simulation` | Attack simulation | Running the protection checks. Never granted by a "full access" token; it must be chosen by name |
 
 ### Areas that amount to full control
 
@@ -154,6 +153,8 @@ own domains ([authentication.md](authentication.md#domains)).
 |---|---|---|
 | GET | `/api/xdp` | read |
 | GET | `/api/xdp/drops` | read |
+| GET | `/api/defense` | read |
+| POST | `/api/defense/upstream` | write |
 | PUT | `/api/settings/xdp` | write |
 | PUT | `/api/xdp/limits` | write |
 | PUT | `/api/xdp/node-limits` | write |
@@ -237,6 +238,7 @@ own domains ([authentication.md](authentication.md#domains)).
 | PUT | `/api/settings/panel` | write |
 | PUT | `/api/settings/cluster` | write |
 | PUT | `/api/settings/identity` | write |
+| PUT | `/api/defense/settings` | write |
 | POST | `/api/settings/cluster/rotate-key` | write |
 | GET | `/api/cluster` | read |
 | POST, PUT, DELETE | `/api/cluster/nodes` | write |

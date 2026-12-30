@@ -224,12 +224,12 @@ fn paranoia_exclusions_and_thresholds_decide() {
         message: String::new(),
     };
     config.inbound_threshold = 10;
-    assert!(!judge("d", &config, &outcome, "/"));
+    assert!(!judge_for("d", &config, &outcome, "/"));
     config.inbound_threshold = 5;
-    assert!(judge("d", &config, &outcome, "/"));
+    assert!(judge_for("d", &config, &outcome, "/"));
     config.mode = CrsMode::Log;
     assert!(
-        !judge("d", &config, &outcome, "/"),
+        !judge_for("d", &config, &outcome, "/"),
         "log mode refuses nothing"
     );
 }

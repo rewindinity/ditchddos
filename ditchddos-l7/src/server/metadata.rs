@@ -246,6 +246,8 @@ pub struct RequestContext {
     host: String,
     domain_index: Option<usize>,
     client: ClientAddress,
+    /// The rules that only observed the request, when it is a made-up one of the rule test.
+    dry_run: Option<Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
 impl RequestContext {
@@ -275,7 +277,43 @@ impl RequestContext {
             host,
             domain_index,
             client,
+            dry_run: None,
         }
+    }
+
+    /// For a request that nobody sent: it must leave no trace in metrics, logs, exports or the
+    /// counters that outlive a [`crate::waf::WafEngine`].
+    #[must_use]
+    pub(crate) fn into_dry_run(mut self) -> Self {
+        self.dry_run = Some(Arc::default());
+        self
+    }
+
+    pub(crate) const fn is_dry_run(&self) -> bool {
+        self.dry_run.is_some()
+    }
+
+    /// Notes a rule that would have stopped the request, had it not only been observing.
+    pub(crate) fn observed(&self, rule: &str) {
+        if let Some(seen) = &self.dry_run {
+            let mut seen = seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !seen.iter().any(|known| known == rule) {
+                seen.push(rule.to_owned());
+            }
+        } else if let Some(metrics) = self.domain_metrics() {
+            metrics.observed(rule);
+        }
+    }
+
+    /// What [`Self::observed`] noted in a dry run.
+    pub(crate) fn observations(&self) -> Vec<String> {
+        self.dry_run.as_ref().map_or_else(Vec::new, |seen| {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
     }
 
     #[must_use]
@@ -324,6 +362,9 @@ impl RequestContext {
     }
 
     pub(crate) fn domain_metrics(&self) -> Option<&DomainMetrics> {
+        if self.is_dry_run() {
+            return None;
+        }
         let (domain, runtime) = self.runtime.domain(self.domain_index?)?;
         Some(runtime.metrics(domain))
     }

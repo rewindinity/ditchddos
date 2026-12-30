@@ -283,6 +283,11 @@ used both ways, the certificate needs both the server and the client usage.
 An older node that still gets feed files takes up to 6 million networks per file, as many as a feed
 may hold, so large lists such as bitwire's arrive whole.
 
+## Shared bans
+
+`defense.shared_bans` bans a client on every node once one node caught it attacking: see
+[attack response](attack-response.md#bans-shared-in-the-cluster).
+
 ## Alerts
 
 Besides `node_down` (a node unreachable or out of sync), the `cluster_sync` event reports a push that

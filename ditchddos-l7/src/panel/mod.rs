@@ -11,6 +11,7 @@ mod blocked_share;
 mod capabilities;
 mod certificates;
 mod cluster;
+mod defense;
 mod domain_backup;
 mod domains;
 mod drops;
@@ -27,7 +28,7 @@ mod secrets;
 mod settings;
 mod shield;
 mod signin;
-mod simulation;
+mod rule_test;
 mod stats;
 mod streams;
 mod sync;
@@ -579,4 +580,10 @@ async fn ensure_password(context: &PanelContext) -> Result<(), PanelError> {
         "Generated the panel password; read it from this file"
     );
     Ok(())
+}
+
+#[cfg(any(test, fuzzing))]
+pub(crate) fn fuzz_webauthn(attestation: &[u8]) -> bool {
+    webauthn::RelyingParty::from_host("localhost", true)
+        .is_ok_and(|rp| webauthn::register(&rp, attestation).is_ok())
 }

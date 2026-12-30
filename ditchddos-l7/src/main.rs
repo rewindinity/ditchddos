@@ -807,6 +807,10 @@ async fn run(mut args: CliArgs) -> Result<()> {
         .runs_panel()
         .then(|| ClusterManager::new(runtime.config_engine.clone(), runtime.layout.clone()));
     let cluster_sync = manager.as_ref().map(ClusterManager::spawn);
+    let ban_relay = manager.as_ref().map(|manager| {
+        let local = (runtime.defense.clone(), runtime.bans.clone());
+        manager.spawn_ban_relay(runtime.mode.runs_waf().then_some(local))
+    });
     if let Some(manager) = &manager {
         runtime.feeds.attach_cluster(manager.clone());
     }
@@ -839,6 +843,11 @@ async fn run(mut args: CliArgs) -> Result<()> {
             error_pages: runtime.error_pages.clone(),
         });
 
+        let defense = runtime.defense.spawn(ditchddos_l7::defense::Sources {
+            detector: server.detector().clone(),
+            under_attack: runtime.under_attack.clone(),
+            bans: runtime.bans.clone(),
+        });
         let captures = ditchddos_l7::xdp::capture::Captures::new(
             match &runtime.bans {
                 BanBackend::Xdp(maps) => Some(Arc::clone(maps)),
@@ -913,6 +922,7 @@ async fn run(mut args: CliArgs) -> Result<()> {
                         upstreams: server.upstream_health().clone(),
                         feeds: Some(runtime.feeds.clone()),
                         under_attack: runtime.under_attack.clone(),
+                        defense: Some(runtime.defense.clone()),
                     },
                 };
                 let certificates = PanelCertificates {
@@ -949,7 +959,9 @@ async fn run(mut args: CliArgs) -> Result<()> {
         if let Some(control) = control {
             control.shutdown().await;
         }
+        // Last of the filters: its routes should outlive the listeners, not the process.
         server.shutdown().await;
+        defense.shutdown().await;
         runtime.save_ban_snapshot().await;
         if let Some(metrics) = metrics {
             metrics.shutdown().await;
@@ -987,6 +999,9 @@ async fn run(mut args: CliArgs) -> Result<()> {
         }
     }
 
+    if let Some(relay) = ban_relay {
+        relay.abort();
+    }
     feeds.shutdown().await;
     export.shutdown().await;
     if let Some(cluster_sync) = cluster_sync {
@@ -1020,6 +1035,7 @@ async fn start_control(
             engine: runtime.config_engine.clone(),
             backend: runtime.mode.runs_waf().then(|| runtime.bans.clone()),
             manager,
+            shared: Some(runtime.defense.shared_bans().clone()),
         }),
         reload: Some(reload),
     };
@@ -1048,6 +1064,7 @@ async fn start_metrics(
         certs,
         cluster,
         under_attack: Some(runtime.under_attack.clone()),
+        defense: runtime.mode.runs_waf().then(|| runtime.defense.clone()),
     };
     match MetricsServer::start(sources).await {
         Err(err @ MetricsError::Bind { .. }) => {

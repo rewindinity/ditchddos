@@ -43,7 +43,7 @@ pub use pool::{
     UpstreamOrigin as BackendOrigin, UpstreamPool as BackendPool, UpstreamScheme as BackendScheme,
     UpstreamTls as BackendTls,
 };
-pub(crate) use upstream::UpstreamSlot;
+pub(crate) use upstream::{Routing, UpstreamSlot};
 use upstream::Upstreams;
 pub use upstream::{BackendState, DomainUpstreams, UpstreamHealth, validate_upstream};
 pub use websocket::{

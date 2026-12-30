@@ -1,5 +1,5 @@
 mod captcha;
-mod clearance;
+pub(crate) mod clearance;
 mod managed;
 mod pow;
 mod web;

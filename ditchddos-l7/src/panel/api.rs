@@ -550,7 +550,8 @@ impl Panel {
             }
             (
                 _,
-                ["simulation" | "signatures", ..]
+                ["signatures", ..]
+                | ["rules", "test"]
                 | ["domains", _, "api", ..]
                 | ["cluster", "sync" | "preview", ..],
             )
@@ -569,6 +570,7 @@ impl Panel {
             (_, ["under-attack", ..]) => {
                 Box::pin(self.under_attack_route(method, parts, req, peer, grant)).await
             }
+            (_, ["defense", ..]) => Box::pin(self.defense_route(method, parts, req)).await,
             (_, ["streams", ..]) => Box::pin(self.streams_route(method, parts, req)).await,
             (_, ["xdp", ..]) => Box::pin(self.xdp_route(method, parts, req, peer, grant)).await,
             (_, ["feeds" | "countries" | "asns", ..]) => {

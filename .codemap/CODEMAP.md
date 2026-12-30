@@ -11,14 +11,14 @@ main symbols. Every symbol with its file and line is in [`symbols.txt`](symbols.
 
 | Language | Files | Test files | Lines | Symbols |
 |---|--:|--:|--:|--:|
-| Rust | 377 | 59 | 211,139 | 12,649 |
-| JavaScript | 77 | 2 | 21,562 | 1,031 |
-| C | 11 | 4 | 15,211 | 994 |
-| **Total** | 465 | 65 | 247,912 | 14,674 |
+| Rust | 394 | 59 | 219,006 | 13,115 |
+| JavaScript | 78 | 2 | 22,106 | 1,063 |
+| C | 11 | 4 | 15,566 | 1,013 |
+| **Total** | 483 | 65 | 256,678 | 15,191 |
 
 ## Entry points
 
-- `ditchddos-l3/src/ditchddos_xdp.c:3516` `int main(int argc, char **argv)`
+- `ditchddos-l3/src/ditchddos_xdp.c:3517` `int main(int argc, char **argv)`
 - `ditchddos-l7/examples/lfi-extract.rs:7` `fn main() -> io::Result<()>`
 - `ditchddos-l7/examples/loadgen.rs:260` `async fn main()`
 - `ditchddos-l7/examples/stresskit.rs:775` `async fn main()`
@@ -29,56 +29,58 @@ main symbols. Every symbol with its file and line is in [`symbols.txt`](symbols.
 | Directory | Files | Lines | Purpose | Main symbols |
 |---|--:|--:|---|---|
 | `.github/scripts/` | 1 | 107 | Decides what a release run does with each platform. | `planRelease`, `run`, `checkReusedArtifacts`, `tagCommit` |
-| `ditchddos-l3/include/` | 2 | 783 | Binary contract with ditchddos-l7/src/xdp/maps/abi.rs. | `ban_entry`, `bucket`, `bucket_key`, `capture_record`, `cidr_hint_state`, `cidr_key_v4`, `cidr_key_v6`, `cidr_local_key`, `cidr_rule`, `fw_flow_key` +32 more |
-| `ditchddos-l3/src/` | 5 | 9,143 | The commands for what the tail-called programs do: targets, services, TCP state and signatures. | `bpf_tcp_req_attrs`, `bucket_kind`, `capture_session`, `cidr_trie_v4`, `cidr_trie_v6`, `fragment_kind`, `guard_field`, `guard_scratch`, `icmp_class`, `l4_at` +343 more |
-| `ditchddos-l3/tests/` | 4 | 5,285 | Tests. |  |
+| `ditchddos-l3/include/` | 2 | 806 | Binary contract with ditchddos-l7/src/xdp/maps/abi.rs. | `ban_entry`, `bucket`, `bucket_key`, `capture_record`, `cidr_hint_state`, `cidr_key_v4`, `cidr_key_v6`, `cidr_local_key`, `cidr_rule`, `dst_traffic` +33 more |
+| `ditchddos-l3/src/` | 5 | 9,249 | The commands for what the tail-called programs do: targets, services, TCP state and signatures. | `bpf_tcp_req_attrs`, `bucket_kind`, `capture_session`, `cidr_trie_v4`, `cidr_trie_v6`, `fragment_kind`, `guard_field`, `guard_scratch`, `icmp_class`, `l4_at` +344 more |
+| `ditchddos-l3/tests/` | 4 | 5,511 | Tests. |  |
 | `ditchddos-l7/benches/` | 11 | 1,083 | The User-Agent classification that the anti-bot and expression layers make per request. | `NullStore`, `Scale`, `XorShift`, `asn_names`, `cached`, `classify`, `clearance`, `config`, `context`, `cookie_header` +27 more |
 | `ditchddos-l7/examples/` | 3 | 1,198 | Regenerates `src/waf/lfi_targets.txt`: `cargo run --example lfi-extract -- ../old/lfi.txt`. | `AnyCertificate`, `Args`, `Context`, `Mode`, `Stream`, `Tally`, `backoff`, `bot`, `browser_request`, `client_tls` +23 more |
-| `ditchddos-l7/src/` | 14 | 9,330 | DitchDDoS L7 WAF, Reverse Proxy, XDP Integration, and Control Plane. | `AcceptErrors`, `AdminCommand`, `AtomicWriteError`, `AtomicWriteStage`, `BootstrapError`, `CertCommand`, `CliArgs`, `ClusterCommand`, `Command`, `ControlBans` +254 more |
+| `ditchddos-l7/fuzz/src/` | 1 | 23 | One binary for every target of `ditchddos_l7::fuzzing`, chosen by `FUZZ_TARGET`. |  |
+| `ditchddos-l7/src/` | 16 | 10,510 | DitchDDoS L7 WAF, Reverse Proxy, XDP Integration, and Control Plane. | `AcceptErrors`, `Action`, `AdminCommand`, `AtomicWriteError`, `AtomicWriteStage`, `BootstrapError`, `CertCommand`, `Change`, `CliArgs`, `ClusterCommand` +285 more |
 | `ditchddos-l7/src/access/` | 3 | 1,246 | The access gate of a domain: only people an OpenID Connect provider or a client certificate | `ClientIdentity`, `TunnelAccess`, `check`, `session`, `session_expiry`, `user`, `verifier`, `Attempt`, `CallSlot`, `Failure` +33 more |
 | `ditchddos-l7/src/adaptive/` | 3 | 952 | Protection that follows what requests cost instead of how many there are: a limit on requests at | `Admission`, `Attempt`, `BackendLoad`, `ClientLimits`, `ClientTracker`, `Distinct`, `DomainGuard`, `Flight`, `HeldBack`, `Standing` +17 more |
 | `ditchddos-l7/src/agents/` | 3 | 1,961 | User-Agent sets. | `AgentFormat`, `AgentMatch`, `AgentSetError`, `AgentSetInfo`, `AgentSnapshot`, `AgentSyntax`, `KeepWhere`, `LoadedAgentSet`, `NormalizeOptions`, `Normalized` +20 more |
-| `ditchddos-l7/src/apiguard/` | 4 | 2,677 | API protection: the contract of each API path, who may call it, and how often per caller. | `ApiFilter`, `CompiledApi`, `Expect`, `PublicKey`, `Refusal`, `UniqueNames`, `import`, `inspect_body`, `parse_jwks`, `refresh` +39 more |
+| `ditchddos-l7/src/apiguard/` | 4 | 2,686 | API protection: the contract of each API path, who may call it, and how often per caller. | `ApiFilter`, `CompiledApi`, `Expect`, `PublicKey`, `Refusal`, `UniqueNames`, `import`, `inspect_body`, `parse_jwks`, `refresh` +39 more |
 | `ditchddos-l7/src/bans/` | 4 | 1,498 | Longer bans for clients that come back: each further ban within the memory of the last one | `BanScope`, `BanTarget`, `EditError`, `ManualBan`, `ManualBanError`, `ManualBans`, `ProtectedNetworks`, `RepeatBanSink`, `admin_networks`, `firewall_exempt_networks` +25 more |
 | `ditchddos-l7/src/challenge/` | 8 | 3,192 | The server's score of the signals a managed challenge page collects. | `Clearance`, `ClearanceCheck`, `ClearanceKey`, `Cleared`, `ClientBinding`, `Form`, `PostForm`, `Transport`, `Verdict`, `Verified` +52 more |
 | `ditchddos-l7/src/challenge/captcha/` | 11 | 2,413 |  | `Answer`, `Session`, `TurnstileClient`, `challenge_page`, `is_correct`, `is_solved`, `locked_token`, `puzzle`, `verify_captcha`, `Balloon` +33 more |
-| `ditchddos-l7/src/cluster/` | 9 | 6,420 | One pasted command that makes a node take pushes from this one: the cluster key, the CA and a | `ApiKeyChange`, `Change`, `CheckStep`, `ClusterClient`, `ClusterError`, `ConfigReply`, `DomainScopes`, `FeedsMode`, `FileDigest`, `FileKind` +127 more |
-| `ditchddos-l7/src/cluster/manager/` | 3 | 2,245 |  | `CaRotation`, `ClusterManager`, `ClusterService`, `FilePlan`, `NodeReply`, `NodeStatus`, `PeerPush`, `ScopeStatus`, `Inner`, `Payload` +7 more |
-| `ditchddos-l7/src/cluster/worker/` | 8 | 1,515 |  | `NodeRefresh`, `WorkerAdmission`, `WorkerApi`, `WorkerApiContext`, `key_matches`, `restore_peers`, `ApiState`, `Done`, `file_target`, `is_authorized` +4 more |
-| `ditchddos-l7/src/config/` | 26 | 10,867 | An upper bound for every duration of the configuration. | `AccessConfig`, `AccessMode`, `AccountSource`, `AdaptiveMode`, `AgentSourceConfig`, `AgentsConfig`, `AlwaysOpen`, `ApiAccess`, `ApiArea`, `ApiAuth` +249 more |
-| `ditchddos-l7/src/config/model/` | 7 | 3,343 |  | `AcmeConfig`, `ActiveUnderAttack`, `AntiBotConfig`, `AutoSignatureConfig`, `BackendConfig`, `Balancing`, `CertPairConfig`, `ChallengeConfig`, `ChallengeTiers`, `ChallengeType` +73 more |
+| `ditchddos-l7/src/cluster/` | 9 | 6,411 | One pasted command that makes a node take pushes from this one: the cluster key, the CA and a | `ApiKeyChange`, `Change`, `CheckStep`, `ClusterClient`, `ClusterError`, `ConfigReply`, `DomainScopes`, `FeedsMode`, `FileDigest`, `FileKind` +126 more |
+| `ditchddos-l7/src/cluster/manager/` | 4 | 2,407 | Carries the bans each node offers to every other node. | `CaRotation`, `ClusterManager`, `ClusterService`, `FilePlan`, `NodeReply`, `NodeStatus`, `PeerPush`, `ScopeStatus`, `Inner`, `Node` +9 more |
+| `ditchddos-l7/src/cluster/worker/` | 9 | 1,494 |  | `DefenseRequest`, `NodeRefresh`, `WorkerAdmission`, `WorkerApi`, `WorkerApiContext`, `key_matches`, `restore_peers`, `ApiState`, `Done`, `file_target` +4 more |
+| `ditchddos-l7/src/config/` | 27 | 11,794 | What a node measures of its link and does about attacks no filter on the node can stop. | `AccessConfig`, `AccessMode`, `AccountSource`, `AdaptiveMode`, `AgentSourceConfig`, `AgentsConfig`, `AlwaysOpen`, `ApiAccess`, `ApiArea`, `ApiAuth` +272 more |
+| `ditchddos-l7/src/config/model/` | 7 | 3,351 |  | `AcmeConfig`, `ActiveUnderAttack`, `AntiBotConfig`, `AutoSignatureConfig`, `BackendConfig`, `Balancing`, `CertPairConfig`, `ChallengeConfig`, `ChallengeTiers`, `ChallengeType` +73 more |
+| `ditchddos-l7/src/defense/` | 7 | 3,554 | What a node does about attacks its own filters cannot stop: it watches how full the link is and | `Accepted`, `Call`, `CarpetDetector`, `Change`, `ClassLoad`, `Defense`, `DefenseAction`, `DefenseReport`, `DefenseService`, `DestinationTotals` +52 more |
+| `ditchddos-l7/src/defense/bgp/` | 3 | 1,330 | A BGP speaker that only announces: blackhole routes (RFC 7999) and FlowSpec rules (RFC 8955 and | `BgpSpeaker`, `DecodeError`, `Family`, `FlowMatch`, `FlowRule`, `Message`, `Open`, `PeerState`, `PeerStatus`, `Route` +26 more |
 | `ditchddos-l7/src/edge/` | 5 | 2,775 | A domain's redirect rules, as nginx `return 301` and `rewrite … permanent` write them. | `Answer`, `CorsPolicy`, `CorsRequest`, `Edge`, `EdgeConfigError`, `EdgeRequest`, `HeaderPolicy`, `Matched`, `PreflightOutcome`, `PreflightPreview` +42 more |
 | `ditchddos-l7/src/error_pages/` | 3 | 1,283 |  | `ErrorPages`, `ErrorPagesReloadReport`, `PageRequest`, `PageValues`, `RayId`, `Template`, `default_page`, `is_rejection`, `mark_rejected`, `preview` +18 more |
 | `ditchddos-l7/src/export/` | 2 | 1,377 | Events sent to syslog, files, stdout, Loki and OpenTelemetry. | `ExportEvent`, `ExportService`, `RequestRecord`, `SinkCounters`, `ban`, `counters`, `emit`, `loki_body`, `otlp_body`, `rfc3339` +39 more |
 | `ditchddos-l7/src/feeds/` | 20 | 8,575 | User-Agent sources: lists downloaded on a schedule into `agents/<category>/<name>.txt`. | `AgentFeedView`, `AgentPreset`, `AnnouncedPrefixes`, `AsnList`, `AsnResult`, `AsnView`, `AsnsProgress`, `AsnsReport`, `Civil`, `CountriesProgress` +159 more |
 | `ditchddos-l7/src/i18n/` | 1 | 472 |  | `Key`, `calls`, `categories`, `check_section`, `crate_dir`, `file`, `files`, `literal`, `panel_keys`, `placeholders` +1 more |
 | `ditchddos-l7/src/ipset/` | 4 | 3,275 |  | `CidrLine`, `CidrListCheck`, `InvalidCidrLine`, `IpSetCategory`, `IpSetError`, `IpSetInfo`, `IpSetLookup`, `IpSetManager`, `IpSetReloadReport`, `IpSetSnapshot` +53 more |
-| `ditchddos-l7/src/metrics/` | 4 | 2,552 |  | `BackendErrorKind`, `CacheRuleStats`, `CacheSeries`, `ClientTable`, `DomainMetrics`, `Exposition`, `Family`, `Histogram`, `KeyExchange`, `Metrics` +27 more |
-| `ditchddos-l7/src/notify/` | 11 | 5,436 | Slack, Matrix and a generic JSON webhook. | `AttackDetector`, `AttackReport`, `Attempt`, `BlockedShare`, `CertificateExpiry`, `Channels`, `ClientSketch`, `ClientTally`, `Delivery`, `DetectorService` +105 more |
-| `ditchddos-l7/src/notify/notifier/` | 4 | 2,041 |  | `ChannelKind`, `ClusterIncident`, `LocalSource`, `Notifier`, `NotifierService`, `TestDelivery`, `UnderAttackEvent`, `duration`, `edit_all`, `export_incident` +20 more |
-| `ditchddos-l7/src/notify/notifier/alerts/` | 6 | 751 |  |  |
+| `ditchddos-l7/src/metrics/` | 4 | 2,720 |  | `BackendErrorKind`, `CacheRuleStats`, `CacheSeries`, `ClientTable`, `DomainMetrics`, `Exposition`, `Family`, `Histogram`, `KeyExchange`, `Metrics` +28 more |
+| `ditchddos-l7/src/notify/` | 11 | 5,589 | Slack, Matrix and a generic JSON webhook. | `AttackDetector`, `AttackReport`, `Attempt`, `BlockedShare`, `CertificateExpiry`, `Channels`, `ClientSketch`, `ClientTally`, `Delivery`, `DetectorService` +106 more |
+| `ditchddos-l7/src/notify/notifier/` | 4 | 2,080 |  | `ChannelKind`, `ClusterIncident`, `LocalSource`, `Notifier`, `NotifierService`, `TestDelivery`, `UnderAttackEvent`, `duration`, `edit_all`, `export_incident` +20 more |
+| `ditchddos-l7/src/notify/notifier/alerts/` | 7 | 1,105 |  | `DefenseSeen`, `told` |
 | `ditchddos-l7/src/optimization/` | 4 | 6,374 |  | `AcceptedEncodings`, `ByteRangeSpec`, `CacheEntryInfo`, `CacheKey`, `CacheListing`, `CachePolicyDecision`, `CacheRules`, `CacheTestRequest`, `CacheTestResult`, `CacheVariant` +134 more |
-| `ditchddos-l7/src/panel/` | 43 | 18,864 | Administration → Clusters: the nodes this one pushes to, what each gets, and the command that | `AcceptHeld`, `AccountView`, `AcmeSettings`, `Activity`, `ActivityEntry`, `ActivityKind`, `AdaptiveSettings`, `AgentCategoryView`, `AgentPresetView`, `AgentSetView` +378 more |
-| `ditchddos-l7/src/panel/assets/js/` | 22 | 4,054 | A classic script in <head>, so the saved appearance is applied before the first paint. | `ApiError`, `actionControl`, `actionName`, `actionOf`, `addBanDialog`, `adopt`, `advanced`, `ago`, `attackMap`, `axisNumber` +172 more |
-| `ditchddos-l7/src/panel/assets/js/views/` | 25 | 11,159 | The shell shows the sign-in form with this message. | `addDomain`, `agentsTab`, `announce`, `applySwitch`, `autoRenewControl`, `captureLink`, `captureSection`, `changesTable`, `domainAdaptive`, `domainClusterSection` +285 more |
+| `ditchddos-l7/src/panel/` | 44 | 19,084 | Administration → Clusters: the nodes this one pushes to, what each gets, and the command that | `AcceptHeld`, `AccountView`, `AcmeSettings`, `Activity`, `ActivityEntry`, `ActivityKind`, `AdaptiveSettings`, `AgentCategoryView`, `AgentPresetView`, `AgentSetView` +381 more |
+| `ditchddos-l7/src/panel/assets/js/` | 22 | 4,059 | A classic script in <head>, so the saved appearance is applied before the first paint. | `ApiError`, `actionControl`, `actionName`, `actionOf`, `addBanDialog`, `adopt`, `advanced`, `ago`, `attackMap`, `axisNumber` +172 more |
+| `ditchddos-l7/src/panel/assets/js/views/` | 26 | 11,698 | The shell shows the sign-in form with this message. | `addDomain`, `agentsTab`, `announce`, `applySwitch`, `autoRenewControl`, `captureLink`, `captureSection`, `changesTable`, `domainAdaptive`, `domainClusterSection` +304 more |
 | `ditchddos-l7/src/panel/assets/js/views/domain/` | 19 | 5,148 | One place to let someone in or keep them out. | `RuleSyntaxError`, `accessDialog`, `accessRules`, `applyLevel`, `backendHealth`, `cacheRuleTester`, `certificateFields`, `certificateSection`, `conditionText`, `currentLevel` +138 more |
-| `ditchddos-l7/src/proxy/` | 5 | 5,932 |  | `ActiveTunnel`, `BackendProbe`, `BackendState`, `BodyAbortReason`, `BodyAbortSignal`, `BodyPace`, `CheckedContentLength`, `CheckedOutConn`, `Checkout`, `ClientShare` +95 more |
-| `ditchddos-l7/src/server/` | 15 | 9,126 | HTTP/3 for an admin listener. | `Activity`, `AddressCount`, `AdminLimits`, `Admission`, `ApiResponse`, `BodyError`, `ClientAddress`, `ClientDescriptor`, `ClientResolver`, `ConfigRuntime` +167 more |
+| `ditchddos-l7/src/proxy/` | 5 | 5,951 |  | `ActiveTunnel`, `BackendProbe`, `BackendState`, `BodyAbortReason`, `BodyAbortSignal`, `BodyPace`, `CheckedContentLength`, `CheckedOutConn`, `Checkout`, `ClientShare` +95 more |
+| `ditchddos-l7/src/server/` | 15 | 9,170 | HTTP/3 for an admin listener. | `Activity`, `AddressCount`, `AdminLimits`, `Admission`, `ApiResponse`, `BodyError`, `ClientAddress`, `ClientDescriptor`, `ClientResolver`, `ConfigRuntime` +167 more |
 | `ditchddos-l7/src/setup/` | 6 | 3,969 |  | `AdminAnswers`, `Applied`, `ClusterAnswers`, `ClusterFiles`, `Console`, `Detected`, `DomainAnswers`, `DomainCertificate`, `EchoOff`, `HostCheck` +73 more |
 | `ditchddos-l7/src/setup/assets/` | 1 | 587 |  | `SetupError`, `always`, `apply`, `askForToken`, `call`, `checkAdmin`, `checkPanelAddress`, `drawAdmin`, `drawCluster`, `drawDomain` +20 more |
-| `ditchddos-l7/src/simulation/` | 2 | 875 | "Check protection": the L3 self-test through the live XDP program and short L7 attacks on | `Check`, `CheckResult`, `Outcome`, `RemoteRequest`, `Report`, `StartRequest`, `Status`, `Target`, `abort`, `l3_targets` +25 more |
 | `ditchddos-l7/src/static_host/` | 3 | 1,629 | Keeps DitchDDoS' own files, such as `config.json` with the password hashes and signing keys, | `SanitizedPath`, `StaticFileServer`, `StaticHostError`, `check_new_root`, `detect_mime_str`, `detect_mime_type`, `holds_what_is_loaded`, `is_protected`, `path_of`, `protect` +30 more |
 | `ditchddos-l7/src/streams/` | 4 | 1,360 | Passes TCP connections and UDP conversations on to a backend, with the same bans, IP sets and | `Counters`, `Outcome`, `StreamStatus`, `running_counters`, `serve`, `spawn`, `status`, `v1`, `v2`, `Backend` +25 more |
 | `ditchddos-l7/src/telemetry/` | 5 | 3,615 |  | `Aggregator`, `ByteMeter`, `Counters`, `DomainTally`, `LogBatch`, `LogRecord`, `LogsInFlight`, `OverallRow`, `Pipeline`, `PostgresTelemetryStore` +38 more |
 | `ditchddos-l7/src/threats/` | 2 | 996 |  | `RecordingSink`, `ReportMark`, `ReportOutcome`, `Reporter`, `Service`, `ThreatRecord`, `ThreatStore`, `ThreatSummary`, `reportable`, `Inner` +6 more |
 | `ditchddos-l7/src/tls/` | 7 | 4,838 |  | `AcceptAnyServerCert`, `AcmeChallengeStore`, `AcmeError`, `AcmeManager`, `AcmeManagerBuilder`, `AcmeReconcileReport`, `AlpnPolicy`, `AriSchedule`, `CertRegistry`, `CertSource` +84 more |
-| `ditchddos-l7/src/under_attack/` | 2 | 1,458 |  | `Activation`, `AutoHold`, `DomainStatus`, `Entry`, `Mode`, `OpenIncident`, `Scope`, `Source`, `Switch`, `Transition` +18 more |
+| `ditchddos-l7/src/under_attack/` | 2 | 1,613 |  | `Activation`, `AutoHold`, `DomainStatus`, `Entry`, `Mode`, `OpenIncident`, `Posture`, `Scope`, `Source`, `Switch` +22 more |
 | `ditchddos-l7/src/uptime/` | 2 | 663 |  | `BackendHealth`, `HealthTracker`, `UptimeFastPath`, `HealthSlot`, `ProbeResult`, `bounded_probe`, `is_domain_healthy`, `is_known_monitor_agent`, `minimal_response`, `probe_domain` |
-| `ditchddos-l7/src/waf/` | 24 | 14,430 | Judges a request that every rule let through by what its client has done in the last minutes. | `AgentCategories`, `AntiBotFilter`, `AntiBotPolicy`, `Bait`, `BaitKey`, `BanLookup`, `BanPreset`, `BanRequest`, `BanSink`, `CompiledConfig` +251 more |
-| `ditchddos-l7/src/waf/crs/` | 4 | 2,236 | A subset of OWASP CRS: `SecRule` text compiled into regex and phrase sets per transformation | `Condition`, `CrsFilter`, `ExclusionPath`, `Operator`, `Outcome`, `Parsed`, `Rule`, `Ruleset`, `Target`, `Transform` +55 more |
-| `ditchddos-l7/src/xdp/` | 11 | 8,513 | Packet captures from `xdp_capture`, written as pcapng under `state/captures/`. | `AutoSwitch`, `BanBackend`, `BanCreator`, `BanList`, `BanRecord`, `BanSummary`, `BanTable`, `CaptureFile`, `CaptureMaps`, `CaptureRequest` +177 more |
-| `ditchddos-l7/src/xdp/maps/` | 9 | 3,441 |  | `BanEntry`, `BanOrigins`, `CidrHint`, `CidrRule`, `CidrTries`, `CidrWriter`, `Expected`, `HintSnapshot`, `L7BanKeys`, `ProxyMaps` +24 more |
-| `ditchddos-l7/tests/` | 58 | 44,467 | Tests. |  |
+| `ditchddos-l7/src/waf/` | 24 | 14,481 | Judges a request that every rule let through by what its client has done in the last minutes. | `AgentCategories`, `AntiBotFilter`, `AntiBotPolicy`, `Bait`, `BaitKey`, `BanLookup`, `BanPreset`, `BanRequest`, `BanSink`, `CompiledConfig` +251 more |
+| `ditchddos-l7/src/waf/crs/` | 4 | 2,251 | A subset of OWASP CRS: `SecRule` text compiled into regex and phrase sets per transformation | `Condition`, `CrsFilter`, `ExclusionPath`, `Operator`, `Outcome`, `Parsed`, `Rule`, `Ruleset`, `Target`, `Transform` +56 more |
+| `ditchddos-l7/src/xdp/` | 12 | 8,529 | Packet captures from `xdp_capture`, written as pcapng under `state/captures/`. | `Answer`, `AutoSwitch`, `BanBackend`, `BanCreator`, `BanList`, `BanRecord`, `BanSummary`, `BanTable`, `CaptureFile`, `CaptureMaps` +173 more |
+| `ditchddos-l7/src/xdp/maps/` | 9 | 3,444 |  | `BanEntry`, `BanOrigins`, `CidrHint`, `CidrRule`, `CidrTries`, `CidrWriter`, `Expected`, `HintSnapshot`, `L7BanKeys`, `ProxyMaps` +24 more |
+| `ditchddos-l7/tests/` | 58 | 44,809 | Tests. |  |
 | `ditchddos-l7/tests/common/` | 1 | 198 | Helpers shared by the integration tests. |  |
 | `ditchddos-l7/tests/deploy/` | 1 | 74 | Tests. |  |
 | `ditchddos-l7/tests/deploy/cloud/` | 1 | 111 | Tests. |  |
@@ -90,8 +92,8 @@ Symbols in these files may be missing; read the source directly.
 - `ditchddos-l3/include/ditchddos_siphash.h` (6 error nodes)
 - `ditchddos-l3/src/ditchddos_kern.bpf.c` (372 error nodes)
 - `ditchddos-l3/src/ditchddos_xdp.c` (16 error nodes)
-- `ditchddos-l3/src/stage_maps.bpf.h` (61 error nodes)
-- `ditchddos-l3/src/stages.bpf.h` (42 error nodes)
+- `ditchddos-l3/src/stage_maps.bpf.h` (67 error nodes)
+- `ditchddos-l3/src/stages.bpf.h` (43 error nodes)
 - `ditchddos-l3/tests/datapath_test.c` (23 error nodes)
 - `ditchddos-l3/tests/xdp_pass.bpf.c` (2 error nodes)
 

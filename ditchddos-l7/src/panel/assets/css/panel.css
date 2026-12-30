@@ -1668,6 +1668,50 @@ input[type="file"]::file-selector-button {
   color: var(--muted);
 }
 
+.rule-form,
+.rule-report {
+  display: grid;
+  gap: 16px;
+}
+
+.rule-results .pill {
+  white-space: normal;
+}
+
+.rule-report .rule-verdict {
+  margin: 0;
+}
+
+.rule-verdict {
+  display: grid;
+  gap: 2px;
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  border-left: 3px solid var(--muted);
+  border-radius: 8px;
+  background: var(--raised);
+}
+
+.rule-verdict strong {
+  font-size: 1.125rem;
+}
+
+.rule-verdict-good {
+  border-color: var(--good);
+}
+
+.rule-verdict-warn {
+  border-color: var(--warn);
+}
+
+.rule-verdict-bad {
+  border-color: var(--bad);
+}
+
+.rule-skipped {
+  opacity: 0.55;
+}
+
 .save-bar {
   position: sticky;
   bottom: 16px;

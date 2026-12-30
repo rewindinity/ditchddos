@@ -59,19 +59,23 @@ fn retry_after(headers: &http::HeaderMap, body: &[u8]) -> Duration {
         .unwrap_or(Duration::ZERO)
 }
 
-pub(crate) async fn deliver(pool: &UpstreamPool, delivery: &Delivery) -> Attempt {
+/// One request with its whole reply, whatever the status.
+pub(crate) async fn exchange(
+    pool: &UpstreamPool,
+    delivery: &Delivery,
+) -> Result<(http::response::Parts, Bytes), String> {
     let (Ok(target), Ok(uri)) = (
         ParsedBackendTarget::parse(&delivery.url),
         delivery.url.parse::<http::Uri>(),
     ) else {
-        return Attempt::Failed(format!("invalid {} URL", delivery.what));
+        return Err(format!("invalid {} URL", delivery.what));
     };
     let (Some(authority), Some(path)) = (
         uri.authority()
             .map(|authority| authority.as_str().to_owned()),
         uri.path_and_query().map(|path| path.as_str().to_owned()),
     ) else {
-        return Attempt::Failed(format!("invalid {} URL", delivery.what));
+        return Err(format!("invalid {} URL", delivery.what));
     };
 
     let exchange = async {
@@ -111,12 +115,18 @@ pub(crate) async fn deliver(pool: &UpstreamPool, delivery: &Delivery) -> Attempt
             return Ok((parts, bytes));
         }
     };
-    let (parts, bytes) = match timeout(REQUEST_TIMEOUT, exchange).await {
-        Ok(Ok(reply)) => reply,
-        Ok(Err(err)) => return Attempt::Retry(Duration::ZERO, err),
-        Err(_) => {
-            return Attempt::Retry(Duration::ZERO, format!("the {} timed out", delivery.what));
-        }
+    timeout(REQUEST_TIMEOUT, exchange)
+        .await
+        .unwrap_or_else(|_| Err(format!("the {} timed out", delivery.what)))
+}
+
+pub(crate) async fn deliver(pool: &UpstreamPool, delivery: &Delivery) -> Attempt {
+    if ParsedBackendTarget::parse(&delivery.url).is_err() {
+        return Attempt::Failed(format!("invalid {} URL", delivery.what));
+    }
+    let (parts, bytes) = match exchange(pool, delivery).await {
+        Ok(reply) => reply,
+        Err(err) => return Attempt::Retry(Duration::ZERO, err),
     };
     let status = parts.status;
     let reason = format!("HTTP {}", status.as_u16());

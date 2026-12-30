@@ -82,7 +82,7 @@ http-body-util = "0.1"
 hyper = { version = "1.5", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "service", "client", "client-legacy", "http1", "http2"] }
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen", "x509-parser", "time"] }
-ip_network = "0.4"
+ip_network = { version = "0.4", features = ["serde"] }
 ip_network_table = "0.2"
 libc = "0.2"
 mimalloc = { version = "0.1.52", default-features = false }
@@ -113,6 +113,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 x509-parser = { version = "0.18", default-features = false }
 zstd = "0.14"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }

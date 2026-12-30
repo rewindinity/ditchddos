@@ -60,6 +60,7 @@ pub struct MetricsSources {
     pub certs: Option<Arc<CertRegistry>>,
     pub cluster: Option<ClusterManager>,
     pub under_attack: Option<crate::under_attack::UnderAttack>,
+    pub defense: Option<crate::defense::Defense>,
 }
 
 pub struct MetricsServer {
@@ -269,7 +270,117 @@ pub(crate) fn render(sources: &MetricsSources, config: &DitchConfig) -> String {
     if let Some(under_attack) = &sources.under_attack {
         render_under_attack(&mut out, config, under_attack);
     }
+    if let Some(defense) = &sources.defense {
+        render_defense(&mut out, config, &defense.report());
+    }
     out.finish()
+}
+
+fn render_defense(
+    out: &mut Exposition,
+    config: &DitchConfig,
+    report: &crate::defense::DefenseReport,
+) {
+    use crate::config::UpstreamMethod;
+    use crate::defense::bgp::PeerState;
+    use crate::defense::mitigation::MitigationState;
+
+    out.family(&catalog::LINK_BITS_PER_SECOND);
+    for link in &report.links {
+        for (direction, bits) in [("in", link.rx_bps), ("out", link.tx_bps)] {
+            out.sample(
+                catalog::LINK_BITS_PER_SECOND.name,
+                &[("interface", &link.interface), ("direction", direction)],
+                bits,
+            );
+        }
+    }
+    out.family(&catalog::LINK_LOST_PACKETS_PER_SECOND);
+    for link in &report.links {
+        out.sample(
+            catalog::LINK_LOST_PACKETS_PER_SECOND.name,
+            &[("interface", &link.interface)],
+            link.rx_lost_pps,
+        );
+    }
+    out.family(&catalog::LINK_USED_PERCENT);
+    for link in &report.links {
+        if let Some(percent) = link.percent {
+            out.sample(
+                catalog::LINK_USED_PERCENT.name,
+                &[("interface", &link.interface)],
+                percent,
+            );
+        }
+    }
+    out.family(&catalog::CARPET_NETWORKS);
+    out.sample(catalog::CARPET_NETWORKS.name, &[], report.floods.len());
+
+    out.family(&catalog::ESCALATION_STEP);
+    let step_of = |domain: Option<&str>| {
+        report
+            .steps
+            .iter()
+            .find(|rung| rung.domain.as_deref() == domain)
+            .map_or(0, |rung| rung.step as u8)
+    };
+    out.sample(
+        catalog::ESCALATION_STEP.name,
+        &[("domain", "")],
+        step_of(None),
+    );
+    for domain in &config.domains {
+        out.sample(
+            catalog::ESCALATION_STEP.name,
+            &[("domain", &domain.domain)],
+            step_of(Some(&domain.domain)),
+        );
+    }
+
+    out.family(&catalog::UPSTREAM_REQUESTS);
+    for (method, name) in [
+        (UpstreamMethod::Flowspec, "flowspec"),
+        (UpstreamMethod::Http, "http"),
+        (UpstreamMethod::Blackhole, "blackhole"),
+    ] {
+        for (state, label) in [
+            (MitigationState::Suggested, "suggested"),
+            (MitigationState::Active, "active"),
+        ] {
+            let count = report
+                .mitigations
+                .iter()
+                .filter(|entry| entry.method == method && entry.state == state)
+                .count();
+            out.sample(
+                catalog::UPSTREAM_REQUESTS.name,
+                &[("method", name), ("state", label)],
+                count,
+            );
+        }
+    }
+    out.family(&catalog::BGP_SESSION_UP);
+    for peer in &report.peers {
+        out.sample(
+            catalog::BGP_SESSION_UP.name,
+            &[("peer", &peer.address)],
+            u8::from(peer.state == PeerState::Established),
+        );
+    }
+    out.family(&catalog::SHARED_BANS_TOTAL);
+    let shared = &report.shared_bans;
+    for (outcome, count) in [
+        ("offered", shared.offered),
+        ("accepted", shared.accepted),
+        ("refused_protected", shared.refused_protected),
+        ("refused_over_limit", shared.refused_over_limit),
+    ] {
+        out.sample(
+            catalog::SHARED_BANS_TOTAL.name,
+            &[("outcome", outcome)],
+            count,
+        );
+    }
 }
 
 /// One series per configured domain and source, so the label set stays bounded.
@@ -557,6 +668,7 @@ mod tests {
             certs: None,
             cluster: None,
             under_attack: None,
+            defense: None,
         };
 
         let text = render(&sources, &engine.snapshot());

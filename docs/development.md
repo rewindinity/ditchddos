@@ -40,6 +40,8 @@ Details: [L7 building](../ditchddos-l7/docs/building.md), [L3 building](../ditch
 | L3 on real kernels (KVM) | `ditchddos-l3/tests/vm-test.sh` |
 | Installer test | `ditchddos-l7/tests/deploy/install-test.sh` |
 | Real distributions (KVM) | `ditchddos-l7/tests/deploy/cloud/run.sh all` |
+| BGP and attack response (KVM) | `ditchddos-l7/tests/deploy/bgp-lab.sh`, see [load tests](../ditchddos-l7/docs/load-tests.md#attack-response-in-a-bgp-lab) |
+| Fuzzing | `ditchddos-l7/fuzz/run.sh`, see [Fuzzing](#fuzzing) |
 | Code map | `make map` (also refreshes `.agent/schema_summary.md`); `make map-check` |
 | OpenAPI | `make openapi`; `make openapi-check` |
 | Release package | `make package VERSION=vX.Y.Z TAG=linux` |
@@ -115,6 +117,20 @@ Compiling the crate and its ~50 test binaries costs more than running them. What
   default resets that process-wide setting under the other tests.
 
 `cargo test --timings --no-run` shows what each binary costs to compile.
+
+## Fuzzing
+
+`ditchddos-l7/src/fuzzing.rs` has one target for each parser that reads bytes from outside, with the
+properties it must keep. `cargo test` runs each on its seeds and a few mutations of them;
+`DITCHDDOS_FUZZ_ROUNDS=60000 cargo test --lib fuzzing` runs more. `fuzz/run.sh` searches with libFuzzer, which
+needs clang but no nightly toolchain: `SECS=300 JOBS=4 fuzz/run.sh` for all targets, or name some.
+Fix what it finds and add the input to `fuzz/seeds/TARGET/`.
+
+`tests/http_fuzz.rs` sends broken HTTP/1.1 through the whole edge to a strict backend, so that a
+request read differently on both sides (smuggling) is noticed. `DITCHDDOS_FUZZ_ROUNDS` applies here too.
+Packets are fuzzed in the [L3 datapath tests](../ditchddos-l3/docs/testing.md).
+
+A new parser of outside input gets a function in `TARGETS` and at least one seed.
 
 ## Continuous integration and releases
 

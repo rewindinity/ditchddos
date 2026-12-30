@@ -254,10 +254,15 @@ impl XdpManager {
     pub fn sync_limits(&self) -> Result<(), XdpError> {
         let config = self.engine.load();
         let mut limits = config.xdp.effective_limits();
-        if self.under_attack.node_active()
+        if self.under_attack.tightens_limits()
             && let Some(tighter) = &config.xdp.under_attack.limits
         {
             limits = Some(tighter.apply(&limits.unwrap_or_default()));
+        }
+        if self.under_attack.bans_sooner()
+            && let Some(limits) = &mut limits
+        {
+            limits.auto_ban_after = limits.auto_ban_after.div_ceil(4);
         }
         let ban_prefix = config.ipv6.client_prefix;
         let Some(limits) = limits else {

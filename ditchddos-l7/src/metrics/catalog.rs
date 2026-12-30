@@ -102,6 +102,62 @@ families! {
         L7,
         "1 while Under Attack mode is on for the domain, by what turned it on."
     );
+    LINK_BITS_PER_SECOND = (
+        "ditchddos_link_bits_per_second",
+        "gauge",
+        ["interface", "direction"],
+        XDP,
+        "Traffic of each watched network interface, before any filter."
+    );
+    LINK_LOST_PACKETS_PER_SECOND = (
+        "ditchddos_link_lost_packets_per_second",
+        "gauge",
+        ["interface"],
+        XDP,
+        "Packets the network card or its driver had no room for."
+    );
+    LINK_USED_PERCENT = (
+        "ditchddos_link_used_percent",
+        "gauge",
+        ["interface"],
+        XDP,
+        "Incoming traffic as a share of the link's capacity, where that is known."
+    );
+    CARPET_NETWORKS = (
+        "ditchddos_carpet_networks",
+        "gauge",
+        [],
+        XDP,
+        "Networks under an attack spread over many of their addresses."
+    );
+    ESCALATION_STEP = (
+        "ditchddos_escalation_step",
+        "gauge",
+        ["domain"],
+        CLUSTER,
+        "How far the answer to an attack has gone: 0 observe, 1 limit, 2 challenge, 3 ban, 4 upstream. An empty domain is the node."
+    );
+    UPSTREAM_REQUESTS = (
+        "ditchddos_upstream_requests",
+        "gauge",
+        ["method", "state"],
+        CLUSTER,
+        "Requests to the provider that wait for approval or are in force."
+    );
+    BGP_SESSION_UP = (
+        "ditchddos_bgp_session_up",
+        "gauge",
+        ["peer"],
+        CLUSTER,
+        "1 while the BGP session with the peer is established."
+    );
+    SHARED_BANS_TOTAL = (
+        "ditchddos_shared_bans_total",
+        "counter",
+        ["outcome"],
+        CLUSTER,
+        "Bans offered to the cluster, and those taken from it or refused."
+    );
     CLIENT_TABLES_FULL_TOTAL = (
         "ditchddos_client_tables_full_total",
         "counter",

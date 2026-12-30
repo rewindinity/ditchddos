@@ -79,7 +79,9 @@ pub(super) fn evaluate(
     let domain = request.ctx.domain()?;
     let gate = &request.policy?.under_attack;
     let guard = guard(request)?;
+    // It judges what a client did over time, in a table shared with the real ones.
     if guard.settings.mode == AdaptiveMode::Off
+        || request.ctx.is_dry_run()
         || is_verify_path(request.req.uri().path())
         || is_exempt(request)
     {
@@ -117,9 +119,7 @@ pub(super) fn evaluate(
         }
     };
     if guard.settings.mode == AdaptiveMode::Observe {
-        if let Some(metrics) = request.ctx.domain_metrics() {
-            metrics.observed(rule_id);
-        }
+        request.ctx.observed(rule_id);
         return None;
     }
     Some(WafDecision::new(rule_id, verdict))

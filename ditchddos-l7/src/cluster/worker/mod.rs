@@ -1,10 +1,13 @@
 mod admission;
 mod certs;
+mod defense;
 mod feeds;
 mod node;
 mod router;
 mod sync;
 mod xdp;
+
+pub use defense::DefenseRequest;
 
 use admission::{WorkerAdmission, restore_peers};
 
@@ -90,6 +93,7 @@ impl WorkerApiContext {
             upstreams: server.upstream_health().clone(),
             feeds: Some(runtime.feeds.clone()),
             under_attack: runtime.under_attack.clone(),
+            defense: Some(runtime.defense.clone()),
         };
         Self {
             engine: runtime.config_engine.clone(),

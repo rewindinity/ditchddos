@@ -2391,6 +2391,9 @@ async fn new_routes_need_a_session_too() {
         (Method::POST, "/api/under-attack"),
         (Method::POST, "/api/domains/a.example/under-attack"),
         (Method::PUT, "/api/under-attack/settings"),
+        (Method::GET, "/api/defense"),
+        (Method::POST, "/api/defense/upstream"),
+        (Method::PUT, "/api/defense/settings"),
         (Method::POST, "/api/feeds/schedule-preview"),
     ] {
         let reply = harness
@@ -4147,6 +4150,9 @@ const ROUTE_MATRIX: &[(Method, &str)] = &[
     (Method::GET, "/api/under-attack"),
     (Method::POST, "/api/under-attack"),
     (Method::PUT, "/api/under-attack/settings"),
+    (Method::GET, "/api/defense"),
+    (Method::POST, "/api/defense/upstream"),
+    (Method::PUT, "/api/defense/settings"),
     (Method::PUT, "/api/domains/a.example/certificate"),
     (Method::POST, "/api/domains/a.example/certificate/renew"),
     (Method::GET, "/api/certificates"),
@@ -4246,9 +4252,7 @@ const ROUTE_MATRIX: &[(Method, &str)] = &[
     (Method::POST, "/api/notifications/test"),
     (Method::POST, "/api/domains/a.example/api/openapi"),
     (Method::POST, "/api/domains/a.example/api/keys"),
-    (Method::GET, "/api/simulation"),
-    (Method::POST, "/api/simulation"),
-    (Method::POST, "/api/simulation/abort"),
+    (Method::POST, "/api/rules/test"),
     (Method::GET, "/api/signatures"),
     (Method::POST, "/api/signatures/a.example/sig1/enforce"),
     (Method::DELETE, "/api/signatures/a.example/sig1"),
@@ -4305,7 +4309,7 @@ const ROUTE_MATRIX: &[(Method, &str)] = &[
     (Method::POST, "/api/account/sessions/end-all"),
 ];
 
-const AREAS: [&str; 17] = [
+const AREAS: [&str; 16] = [
     "stats",
     "reports",
     "activity",
@@ -4322,7 +4326,6 @@ const AREAS: [&str; 17] = [
     "system",
     "backup",
     "captures",
-    "simulation",
 ];
 
 /// Puts back `a.example`, which a column with a write token or a session deletes.
@@ -4632,4 +4635,143 @@ async fn a_domain_can_be_kept_off_every_node_before_it_exists() {
         .await;
     assert_eq!(shared.status, StatusCode::OK);
     assert!(harness.engine.load().cluster.local_domains.is_empty());
+}
+
+#[tokio::test]
+async fn attack_response_settings_keep_their_secrets_and_guard_the_requests() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let settings = json!({
+        "link": {}, "carpet": {}, "escalation": { "mode": "enforce" },
+        "shared_bans": { "mode": "observe" },
+        "upstream": {
+            "mode": "suggest",
+            "own_networks": ["198.51.100.0/24"],
+            "bgp": {
+                "local_as": 64512, "router_id": "192.0.2.2",
+                "peers": [{ "address": "192.0.2.1", "remote_as": 64496, "password": "md5-secret" }],
+            },
+            "http": [{
+                "name": "api",
+                "start": { "url": "https://api.example/on", "headers": { "Authorization": "key-secret" } },
+                "stop": { "url": "https://api.example/off" },
+            }],
+        },
+    });
+    let put = |body: Value| {
+        let (harness, call) = (&harness, &call);
+        async move {
+            harness
+                .post_json(Method::PUT, "/api/defense/settings", &body, call)
+                .await
+        }
+    };
+    assert_eq!(put(json!({})).await.status, StatusCode::BAD_REQUEST);
+    let saved = put(settings).await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    let view = saved.json();
+    assert!(!view.to_string().contains("-secret"), "{view}");
+
+    // The page sends back what it was shown.
+    let mut again = view["settings"].clone();
+    again["upstream"]["http"][0]["stop"]["headers"] = json!({ "Authorization": "<redacted>" });
+    again["upstream"]["max_active"] = json!(3);
+    assert_eq!(put(again.clone()).await.status, StatusCode::OK);
+    let config = fs::read_to_string(harness.layout.config_file()).expect("config");
+    assert!(config.contains("md5-secret") && config.contains("key-secret"));
+    assert!(
+        !config.contains("<redacted>"),
+        "one that was never set is left out"
+    );
+
+    // A header does not follow the request to another host.
+    again["upstream"]["http"][0]["start"]["url"] = json!("https://evil.example/on");
+    assert_eq!(put(again).await.status, StatusCode::OK);
+    let config = fs::read_to_string(harness.layout.config_file()).expect("config");
+    assert!(!config.contains("key-secret"));
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_rule_test_answers_without_leaving_a_trace() {
+    let harness = start(|config| {
+        config.domains = ["a.example", "b.example"]
+            .map(|name| {
+                serde_json::from_value(json!({
+                    "domain": name,
+                    "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:8080" },
+                    "waf": { "ip_blacklist": ["192.0.2.0/24"] },
+                }))
+                .expect("domain")
+            })
+            .into();
+    })
+    .await;
+    let session = harness.login().await;
+    let ask = |ip: &str, url: &str| json!({ "client_ip": ip, "url": url, "headers": [["user-agent", "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"]] });
+    let blocked = harness
+        .post_json(
+            Method::POST,
+            "/api/rules/test",
+            &ask("192.0.2.9", "https://a.example/admin"),
+            &session,
+        )
+        .await;
+    assert_eq!(blocked.status, StatusCode::OK, "{:?}", blocked.body);
+    let blocked = blocked.json();
+    assert_eq!(blocked["domain"], "a.example");
+    assert_eq!(blocked["outcome"]["layer"], "network", "{blocked}");
+    assert_eq!(blocked["steps"][0]["layer"], "ban");
+    assert_eq!(blocked["steps"][0]["action"], "pass");
+
+    let ban = json!({ "target": "198.51.100.7", "duration_secs": 3600 });
+    let added = add_ban(&harness, &session, ban).await;
+    assert_eq!(added.status, StatusCode::OK, "{:?}", added.body);
+    let banned = harness
+        .post_json(
+            Method::POST,
+            "/api/rules/test",
+            &ask("198.51.100.7", "https://a.example/"),
+            &session,
+        )
+        .await
+        .json();
+    assert_eq!(banned["outcome"]["rule"], "ban:manual", "{banned}");
+
+    let (limited, _) = create_token(
+        &harness,
+        &session,
+        "limited",
+        json!({ "permissions": { "domains": "read", "bans": "read" }, "domains": ["b.example"] }),
+    )
+    .await;
+    let limited = bearer(&limited);
+    for (url, status) in [
+        ("https://a.example/", StatusCode::FORBIDDEN),
+        ("https://nowhere.example/", StatusCode::FORBIDDEN),
+        ("https://b.example/", StatusCode::OK),
+        ("ftp://b.example/", StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let reply = harness
+            .post_json(
+                Method::POST,
+                "/api/rules/test",
+                &ask("198.51.100.7", url),
+                &limited,
+            )
+            .await;
+        assert_eq!(reply.status, status, "{url}: {:?}", reply.body);
+        if status == StatusCode::OK {
+            let steps = reply.json()["steps"].clone();
+            assert!(
+                steps
+                    .as_array()
+                    .expect("steps")
+                    .iter()
+                    .all(|step| step["layer"] != "ban"),
+                "bans of the node are not theirs to see"
+            );
+        }
+    }
+    harness.shutdown().await;
 }

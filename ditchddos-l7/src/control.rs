@@ -123,6 +123,8 @@ pub struct ControlBans {
     /// `None` on a node that filters nothing itself.
     pub backend: Option<BanBackend>,
     pub manager: Option<ClusterManager>,
+    /// Told of an unban, so that the cluster does not bring the ban back.
+    pub shared: Option<crate::defense::shared_bans::SharedBans>,
 }
 
 /// A node that runs the panel changes the switches it pushes to every worker; a worker changes only
@@ -361,6 +363,9 @@ async fn bans(control: &ControlBans, request: ControlRequest) -> Result<ControlR
             }
             let mut removed = listed;
             if let BanTarget::Address(ip) = target {
+                if let Some(shared) = &control.shared {
+                    shared.unbanned(ip, crate::challenge::unix_now());
+                }
                 removed |= control
                     .backend
                     .as_ref()

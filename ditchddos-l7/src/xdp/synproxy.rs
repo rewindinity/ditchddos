@@ -249,7 +249,7 @@ impl SynProxyController {
         observed.last_pressure = pressure_total;
 
         let forced = config.xdp.under_attack.synproxy == UnderAttackSynProxy::On
-            && self.under_attack.node_active();
+            && self.under_attack.proves_connections();
         let mode = if forced {
             SynProxyMode::On
         } else {

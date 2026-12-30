@@ -94,6 +94,9 @@ export const api = {
     request("GET", `domains/${segment(name)}/connections${filter ? `?${new URLSearchParams({ filter })}` : ""}`),
   testCacheRule: (name, test) =>
     request("POST", `domains/${segment(name)}/cache/test`, { json: test }),
+  defense: () => request("GET", "defense"),
+  actOnDefense: (command) => request("POST", "defense/upstream", { json: command }),
+  saveDefense: (settings) => request("PUT", "defense/settings", { json: settings }),
   underAttack: () => request("GET", "under-attack"),
   switchUnderAttack: (switchReq) => request("POST", "under-attack", { json: switchReq }),
   switchDomainUnderAttack: (name, switchReq) =>
@@ -176,9 +179,7 @@ export const api = {
   firewall: () => request("GET", "xdp/firewall"),
   captures: () => request("GET", "xdp/captures"),
   signatures: () => request("GET", "signatures"),
-  simulation: (node) => request("GET", node ? `simulation?node=${encodeURIComponent(node)}` : "simulation"),
-  startSimulation: (start) => request("POST", "simulation", { json: start }),
-  abortSimulation: (from) => request("POST", "simulation/abort", { json: from ? { from } : {} }),
+  testRules: (query) => request("POST", "rules/test", { json: query }),
   importOpenApi: (domain, document) => request("POST", `domains/${segment(domain)}/api/openapi`, { json: document }),
   createApiKey: (domain, name) => request("POST", `domains/${segment(domain)}/api/keys`, { json: { name } }),
   enforceSignature: (domain, id) => request("POST", `signatures/${segment(domain)}/${segment(id)}/enforce`),

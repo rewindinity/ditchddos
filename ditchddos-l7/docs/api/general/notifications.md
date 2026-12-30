@@ -27,6 +27,9 @@ shared with every node, since each WAF node detects attacks for itself.
 | `feed_update_failed` | A feed or RIPEstat job failed |
 | `feed_held` | A guard held a feed result back |
 | `blocked_share` | More requests than `blocked_share.percent` were blocked, and once when it is over. Sent only with `blocked_share.mode` `notify` |
+| `link_saturated` | The network link is filling up or full, and once when it has room again |
+| `upstream_mitigation` | A request to the provider was suggested, started, ended or failed |
+| `escalation` | An attack still gets through on the last steps of `defense.escalation` |
 
 ## `GET /api/notifications`
 

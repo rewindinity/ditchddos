@@ -1,0 +1,6 @@
+# comment
+SecRule REQUEST_COOKIES|!REQUEST_COOKIES:/__utm/|ARGS_NAMES|ARGS "@rx (?i)union\s+select" \
+    "id:942100,phase:2,block,capture,t:none,t:urlDecodeUni,t:lowercase,msg:'SQLi',severity:'CRITICAL',setvar:'tx.a=+1'"
+SecRule REQUEST_HEADERS:User-Agent "@pm nikto sqlmap" "id:913100,phase:1,block,t:none,chain"
+    SecRule ARGS "@within a b" "t:none"
+SecAction "id:900000,phase:1,pass,nolog"

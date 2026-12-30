@@ -76,6 +76,7 @@ impl ClusterIncident {
                 "Attack on {domain}",
                 &[("domain", &escape_markdown(domain, 200))],
             ),
+            _ if !self.networks.is_empty() => l.tr("Attack spread over whole networks").to_owned(),
             _ if self.trigger == Trigger::Passed => l.tr("L3 flood passing XDP").to_owned(),
             _ => l.tr("L3 flood dropped by XDP").to_owned(),
         }
@@ -92,6 +93,9 @@ impl ClusterIncident {
         } else {
             message
         };
+        if !self.networks.is_empty() {
+            return message.field(l.tr("Networks"), self.networks.join(", "), false);
+        }
         match self.trigger {
             Trigger::Stopped => {
                 let stopped = self.current.blocked_rps + self.current.challenged_rps;

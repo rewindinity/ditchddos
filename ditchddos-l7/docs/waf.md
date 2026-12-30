@@ -299,12 +299,18 @@ A rule set covering the main CRS attack families is bundled; `crs_feed.url` fetc
 Rules are compiled into regex and phrase sets per transformation chain (`cargo bench --bench
 crs_rules`: about 10 µs for a typical request at PL1). See `api/domain/WAF.md`.
 
-## Checking protection
+## Testing the rules
 
-The panel's "Check protection" view (token permission `simulation`, never part of full access)
-runs the L3 self-test, which sends crafted floods, amplification, fragments and firewall and
-protocol cases through the live XDP program with `BPF_PROG_TEST_RUN`, and short L7 attacks
-(slowloris, slow body, HTTP/2 rapid reset, a scripted bot) against this node over loopback, or from
-a worker against another node over the network. Each part is capped at 30 seconds, 500 requests a
-second and 200 connections, and a watchdog stops the run when the node stops answering. See
-`api/general/simulation.md`.
+**Rule test** in the panel answers what the saved settings would do with a request: enter an address,
+a URL and a client, for example 1.2.3.4 opening `https://api.example.com/admin` in Firefox, and it
+shows whether the request gets through, is challenged, redirected, blocked or banned, which rule
+decided, and what the later checks would have said. Under **More about the request** are the method,
+headers, a body and a number of requests in a row, which shows when a rate limit steps in. Two
+switches ask what happens in Under Attack mode, and to a client that has solved its challenge.
+
+The request goes through the same code as real traffic, but on counters of its own: nothing is sent
+to the backend, logged, counted or banned. Where XDP is attached, one crafted SYN from the address
+also runs through the live program with `BPF_PROG_TEST_RUN`; that one counts as a packet in the drop
+counters and in the per-source limits. The test knows nothing of what a client did before, so adaptive
+protection, scan protection, the limits of API keys and how full a waiting room is are left out. It
+runs on the panel's own node. See `api/general/rule-test.md`.

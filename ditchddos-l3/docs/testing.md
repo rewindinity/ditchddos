@@ -19,6 +19,14 @@ KERNEL=<dir>/boot/vmlinuz-<ver> MODULES=<dir>/lib/modules/<ver> tests/vm-test.sh
 VM_SMP=3 tests/vm-test.sh
 ```
 
+The packet checks end with random and broken packets under several configurations: each gets a verdict,
+a passed one is unchanged, and a banned source never passes. `FUZZ_FRAMES` sends more than the default
+100,000 per configuration, and `FUZZ_SEED` other ones:
+
+```sh
+VM_ONLY=datapath FUZZ_FRAMES=1000000 FUZZ_SEED=7 tests/vm-test.sh
+```
+
 `PREVIOUS_L3` adds an upgrade check: the previous release's loader and object attach first and write a
 ban, then this build must attach over their pins and keep the ban. Point it at a built copy:
 

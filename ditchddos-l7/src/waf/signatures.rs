@@ -476,7 +476,8 @@ impl Signatures {
             .ctx
             .domain_runtime()?
             .signatures(|| self.state(&domain.domain));
-        let sampled = Self::sample(state, request);
+        let counted = !request.ctx.is_dry_run();
+        let sampled = counted.then(|| Self::sample(state, request)).flatten();
         // As with the other guards that act on a guess: these addresses stand for many clients or
         // are vouched for.
         if super::adaptive::is_exempt(request) {
@@ -501,7 +502,7 @@ impl Signatures {
             &|_| false,
             None,
         );
-        if cleared {
+        if cleared && counted {
             state.cleared.fetch_add(1, Ordering::Relaxed);
         }
         let signature = signatures
@@ -510,10 +511,14 @@ impl Signatures {
             .filter(|signature| signature.matches(|index| features.get(index)))
             .find(|signature| signature.action != SignatureAction::Challenge || !*is_api)?;
         if cleared {
-            signature.cleared_hits.fetch_add(1, Ordering::Relaxed);
+            if counted {
+                signature.cleared_hits.fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
-        signature.hits.fetch_add(1, Ordering::Relaxed);
+        if counted {
+            signature.hits.fetch_add(1, Ordering::Relaxed);
+        }
         Some(WafDecision::new(
             &signature.rule,
             match signature.action {

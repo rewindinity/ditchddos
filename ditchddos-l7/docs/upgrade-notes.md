@@ -6,6 +6,10 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.6: `defense` is new ([attack-response.md](attack-response.md)). Without settings it measures the
+  link and notes escalation steps, and changes nothing. Turning on `defense.carpet` or `defense.upstream`
+  needs `ditchddos-xdp@*` reloaded. Update every node before you set `defense` keys on a panel that
+  pushes to it, since older releases refuse a configuration with them.
 - To v0.0.6: reload `ditchddos-xdp@*` for the filter fixes below, which the installer does; L7 alone does
   not bring them.
 - To v0.0.6: countries, networks and ASNs you let through, uptime monitors, `listeners.trusted_proxies`
@@ -29,8 +33,10 @@ the panel) before updating.
 - To v0.0.6: `ditchddos` started by hand as root, on a terminal, refuses a base directory that belongs
   to the service account; use `systemctl start ditchddos`. `install.sh update` no longer takes a node
   back from a newer pre-release to the latest stable one; name it with `--version` for that.
-- To v0.0.6: tokens and panel users with `simulation: write` can aim a protection check only at public
-  addresses and at your nodes.
+- To v0.0.6: **Check protection**, the self-test that attacked the node, is gone with its routes
+  (`/api/simulation`, `/cluster/v1/simulation`). **Rule test** takes its place: it shows what the rules
+  would do with a request you describe ([waf.md](waf.md#testing-the-rules)). Tokens and users that hold
+  the `simulation` permission keep working; it no longer grants anything.
 - To v0.0.6: **API protection** now also covers other spellings of a protected path (`/%61pi`, `//api`,
   `/API`) and `/api` for `/api/`. In enforce mode a repeated API key or `Authorization` header, a token
   whose `exp` or `nbf` is not a number, and a JSON body that names a member twice are refused.

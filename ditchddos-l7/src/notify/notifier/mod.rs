@@ -52,6 +52,9 @@ pub struct ClusterIncident {
     pub stopped_pct: u64,
     #[serde(default)]
     pub strained: bool,
+    /// The networks an attack is spread over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
     pub current: Rates,
     pub peak: Rates,
     pub totals: Totals,
@@ -73,6 +76,7 @@ impl ClusterIncident {
             trigger: Trigger::Requests,
             stopped_pct: 0,
             strained: false,
+            networks: Vec::new(),
             current: Rates::default(),
             peak: Rates::default(),
             totals: Totals::default(),
@@ -157,6 +161,9 @@ struct Book {
     counters: BTreeMap<String, Vec<crate::notify::DomainCounters>>,
     finished_reports: Vec<AttackReport>,
     blocked_share_alerted: bool,
+    /// By node as `counters`: when it was reported, by which `node_id`, and what.
+    defense: BTreeMap<String, (u64, String, crate::defense::DefenseReport)>,
+    defense_seen: HashMap<String, alerts::defense::DefenseSeen>,
 }
 
 /// One switch of a domain as the whole cluster saw it.
@@ -378,6 +385,18 @@ impl Notifier {
             .iter()
             .map(|(domain, seen)| (domain.clone(), seen.nodes.iter().cloned().collect()))
             .collect()
+    }
+
+    /// What each node last said about its answer to attacks, by its URL.
+    #[must_use]
+    pub fn defense_reports(
+        &self,
+    ) -> BTreeMap<String, (u64, String, crate::defense::DefenseReport)> {
+        self.inner
+            .book
+            .lock()
+            .map(|book| book.defense.clone())
+            .unwrap_or_default()
     }
 
     /// A domain's counters added up over every node that reported them.
@@ -664,6 +683,7 @@ impl Notifier {
         outgoing.extend(book.node_alerts(config, reports, statuses, now));
         outgoing.extend(book.certificate_alerts(reports, now));
         outgoing.extend(book.feed_alerts(reports));
+        outgoing.extend(book.defense_alerts(reports, now));
         let announced_before = book.under_attack.clone();
         outgoing.extend(book.under_attack_alerts(reports, now));
         let announced = (book.under_attack != announced_before)

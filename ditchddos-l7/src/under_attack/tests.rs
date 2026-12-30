@@ -700,3 +700,49 @@ fn an_edit_writes_the_pretty_file_only_on_a_change_and_a_refused_one_keeps_every
         pretty(vec![entry("a.example", None)])
     );
 }
+
+#[test]
+fn escalation_goes_from_lower_limits_through_challenges_to_quicker_bans() {
+    let state = UnderAttack::in_memory();
+    let config = Arc::new(config(true));
+    let limits = |state: &UnderAttack| {
+        let derived = state.derive(&config);
+        let rate = &derived.domains[0].waf.rate_limit;
+        (rate.soft_limit_requests, rate.hard_limit_requests)
+    };
+    let step = |step: Step| Posture {
+        enforcing: true,
+        node: step,
+        domains: HashMap::from([("a.example".to_string(), step)]),
+    };
+    assert_eq!(limits(&state), (100, 300));
+    assert!(
+        state.allows_auto(Some("a.example")),
+        "as before there were steps"
+    );
+    assert!(!state.bans_sooner());
+
+    let factor = config.under_attack.rate_limit_factor;
+    state.set_posture(step(Step::Limit));
+    assert_eq!(limits(&state), (factor.scale(100), factor.scale(300)));
+    assert!(!state.allows_auto(Some("a.example")));
+    assert!(!state.allows_auto(Some("b.example")));
+    assert!(state.tightens_limits() && !state.proves_connections());
+    let other = state.derive(&config);
+    assert_eq!(other.domains[1].waf.rate_limit.soft_limit_requests, 100);
+
+    state.set_posture(step(Step::Challenge));
+    assert!(state.allows_auto(Some("a.example")) && state.proves_connections());
+    state.set_posture(step(Step::Ban));
+    let (soft, hard) = limits(&state);
+    assert_eq!(
+        soft,
+        factor.scale(100),
+        "a visitor within the limits sees no change"
+    );
+    assert_eq!(hard, factor.scale(factor.scale(300)).max(soft));
+    assert!(state.bans_sooner());
+
+    state.set_posture(Posture::default());
+    assert_eq!(limits(&state), (100, 300));
+}

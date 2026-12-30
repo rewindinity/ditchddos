@@ -166,7 +166,7 @@ impl<'a> Clearance<'a> {
         }
     }
 
-    fn parse(cookie: &'a str) -> Option<(Self, [u8; SIGNATURE_BYTES])> {
+    pub(crate) fn parse(cookie: &'a str) -> Option<(Self, [u8; SIGNATURE_BYTES])> {
         let mut fields = cookie.split('.');
         let (Some(expires_at), Some(tier), Some(tcp), Some(quic), Some(signature), None) = (
             fields.next(),

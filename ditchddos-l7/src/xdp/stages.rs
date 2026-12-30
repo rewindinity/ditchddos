@@ -1,15 +1,16 @@
 //! Writes the maps of the programs `xdp_filter` tail-calls: protected targets with their profiles
 //! and source lists, service filters, TCP state and the host's own addresses.
 
+use super::destinations::DESTINATION_MAP;
 use super::l3_signatures::{SIGNATURE_SIZE, SIGNATURE_SLOTS, SignatureCell, SignatureStatus};
 use super::manager::ephemeral_port_floor;
 use super::maps::{
-    BUCKET_KEY_SIZE, Expected, GUARD_SIZE, PRESET_SLOTS, PRESET_TCP_STATE, XDP_LIMITS_SIZE,
-    XdpError, open_checked,
+    BUCKET_KEY_SIZE, DST_TRAFFIC_SIZE, Expected, GUARD_SIZE, PRESET_SLOTS, PRESET_TCP_STATE,
+    XDP_LIMITS_SIZE, XdpError, open_checked, open_if_pinned,
 };
 use super::sys::{
-    self, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_LPM_TRIE, BPF_MAP_TYPE_PERCPU_ARRAY,
-    BPF_MAP_TYPE_RINGBUF, Map,
+    self, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_LPM_TRIE,
+    BPF_MAP_TYPE_LRU_PERCPU_HASH, BPF_MAP_TYPE_PERCPU_ARRAY, BPF_MAP_TYPE_RINGBUF, Map,
 };
 use super::{XdpGuardValues, XdpLimitValues, XdpMaps};
 use crate::config::{
@@ -52,6 +53,7 @@ pub(super) const FLAG_TCP_STATE: u32 = 0x4;
 pub(super) const FLAG_SIGNATURES: u32 = 0x8;
 pub(super) const FLAG_SAMPLES: u32 = 0x10;
 const FLAG_LOCAL_ADDRS: u32 = 0x20;
+pub(super) const FLAG_DESTINATIONS: u32 = 0x40;
 
 const PROFILE_OBSERVE: u32 = 0x1;
 const PROFILE_IGNORE_LISTS: u32 = 0x2;
@@ -147,6 +149,8 @@ pub(super) struct StageMaps {
     signature_stats: Map,
     pub(super) samples: Map,
     local_addrs: Map,
+    /// `None` when the loaded `ditchddos-l3` predates destination counters.
+    pub(super) destinations: Option<Map>,
     /// The target each profile slot stands for, which the maps do not hold.
     names: Mutex<BTreeMap<u32, String>>,
 }
@@ -205,6 +209,16 @@ impl StageMaps {
             signature_stats: counters("xdp_signature_stats", 8, SIGNATURE_SLOTS)?,
             samples: open("xdp_samples", BPF_MAP_TYPE_RINGBUF, 0, 0, 4_096)?,
             local_addrs: open("xdp_local_addrs", BPF_MAP_TYPE_HASH, BUCKET_KEY_SIZE, 1, 1)?,
+            destinations: open_if_pinned(
+                pin_dir,
+                &Expected {
+                    name: DESTINATION_MAP,
+                    map_type: BPF_MAP_TYPE_LRU_PERCPU_HASH,
+                    key_size: BUCKET_KEY_SIZE,
+                    value_size: DST_TRAFFIC_SIZE,
+                    min_entries: 1,
+                },
+            )?,
             names: Mutex::default(),
         }))
     }
@@ -879,7 +893,7 @@ impl StageController {
         }
 
         let mut base = config.xdp.effective_limits().unwrap_or_default();
-        if self.under_attack.node_active()
+        if self.under_attack.tightens_limits()
             && let Some(tighter) = &config.xdp.under_attack.limits
         {
             base = tighter.apply(&base);
@@ -1328,6 +1342,7 @@ mod tests {
             ("STAGE_FLAG_SIGNATURES", FLAG_SIGNATURES),
             ("STAGE_FLAG_SAMPLES", FLAG_SAMPLES),
             ("STAGE_FLAG_LOCAL_ADDRS", FLAG_LOCAL_ADDRS),
+            ("STAGE_FLAG_DESTINATIONS", FLAG_DESTINATIONS),
             ("PROFILE_OBSERVE", PROFILE_OBSERVE),
             ("PROFILE_IGNORE_LISTS", PROFILE_IGNORE_LISTS),
             ("PROFILE_LISTS", PROFILE_LISTS),
@@ -1348,5 +1363,19 @@ mod tests {
         has("TARGET_LIST_ALLOW", LIST_ALLOW.to_string());
         has("PRESET_OBSERVE", PRESET_OBSERVE.to_string());
         has("SIGNATURE_SLOTS", SIGNATURE_SLOTS.to_string());
+        let classes = [
+            "TCP_SYN", "TCP", "UDP", "UDP_AMP", "ICMP", "FRAGMENT", "OTHER",
+        ];
+        for (at, name) in classes.iter().enumerate() {
+            has(&format!("DST_CLASS_{name}"), at.to_string());
+        }
+        assert_eq!(
+            classes.len(),
+            crate::defense::carpet::TrafficClass::ALL.len()
+        );
+        has("DST_CLASSES", classes.len().to_string());
+        assert!(header.contains(&format!(
+            "_Static_assert(sizeof(struct dst_traffic) == {DST_TRAFFIC_SIZE}"
+        )));
     }
 }

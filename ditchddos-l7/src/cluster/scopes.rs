@@ -61,7 +61,7 @@ const fn parts(scope: SyncScope) -> ScopeParts {
             files: &[FileKind::Agents],
         },
         SyncScope::UnderAttack => ScopeParts {
-            global: &["under_attack"],
+            global: &["under_attack", "defense.carpet", "defense.escalation"],
             domain: &["waf.under_attack"],
             files: &[],
         },
@@ -91,7 +91,7 @@ const fn parts(scope: SyncScope) -> ScopeParts {
             files: &[FileKind::Geoip, FileKind::Asn],
         },
         SyncScope::Bans => ScopeParts {
-            global: &["threats"],
+            global: &["threats", "defense.shared_bans"],
             domain: &[],
             files: &[FileKind::Bans],
         },

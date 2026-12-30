@@ -50,3 +50,8 @@ pref-test.md
 
 # Prebuilt codemap from `make map-tool-download` (tools/codemap/codemap.sh); never committed.
 tools/codemap/bin/
+
+# Fuzzing: found inputs and crashes stay local; the seeds are tracked.
+/ditchddos-l7/fuzz/corpus/
+/ditchddos-l7/fuzz/artifacts/
+/ditchddos-l7/fuzz/target/

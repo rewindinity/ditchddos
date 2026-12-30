@@ -48,6 +48,8 @@ Layer-specific notes: [ditchddos-l3/AGENTS.md](ditchddos-l3/AGENTS.md),
 | Bench | `cargo bench --bench ipset_lookup` |
 | Run locally | `cargo run -- --all --no-xdp --base-dir ./dev-base` (modes: `--all`/`--waf-only`/`--panel-only`) |
 | Validate config | `cargo run -- --base-dir ./dev-base check-config` |
+| Fuzzing | `fuzz/run.sh [TARGET…]` (libFuzzer on stable, `SECS`, `JOBS`); `cargo test --test http_fuzz` |
+| BGP lab | `tests/deploy/bgp-lab.sh` (KVM, needs `BIRD_DIR`; `ONLY=flowspec,…`, ~6 min) |
 | Release / audit | `make` ; `make audit` (cargo-audit + cargo-deny) |
 | L3 build | `make -C ditchddos-l3` (repo root) |
 | L3 real kernel | `ditchddos-l3/tests/vm-test.sh` (KVM, no sudo, ~3 min; datapath, CLI, `tests/xdp_pinned.rs`, L7, emergency switch, virtio_net) |
@@ -82,6 +84,9 @@ Layer-specific notes: [ditchddos-l3/AGENTS.md](ditchddos-l3/AGENTS.md),
 | IP sets, feeds (countries, ASNs) | `ipset/`, `feeds/{mod,fetch,countries,asn,cron}.rs` | |
 | User-Agent sets (bot categories) | `agents/{mod,pattern,normalize}.rs`, sources `feeds/agents.rs`, panel `panel/agents.rs` + `js/views/agents.js` | built-in data `agents/builtin/*.txt` from `tools/agent_sets.py`; loaded inside the IP set snapshot |
 | Under Attack mode | `under_attack/mod.rs` | |
+| Attack response (link, carpet bombing, escalation, provider, shared bans) | `defense/mod.rs` (one tick a second), `defense/{link,carpet,escalation,mitigation,http,shared_bans}.rs`, `defense/bgp/` (announcing-only speaker) | config `config/defense.rs`, counters `xdp/destinations.rs`, panel `panel/defense.rs` + `js/views/defense.js`, relay `cluster/manager/relay.rs` |
+| Rule test (what the filters would do with a described request) | `rule_test.rs`, panel `panel/rule_test.rs` + `js/views/ruletest.js`, one SYN through XDP `xdp/probe.rs` | runs as a dry run (`RequestContext::is_dry_run`): WAF code that counts, logs or bans has to respect it |
+| Fuzz targets | `fuzzing.rs` (`TARGETS`), runner `fuzz/` | a new parser of outside input gets a target and a seed |
 | XDP control from L7 | `xdp/{mod,manager,synproxy,quic,offload,sys}.rs`, `xdp/maps/` | raw bpf() in `sys.rs`; `maps/`: `abi` (ABI mirrors, constants), `bans`, `cidr`, `limits` (presets, limits, guard), `proxy` (SYN proxy, QUIC), `stats`, `control` (`XdpControl`); `XdpMaps` in `maps/mod.rs` |
 | Telemetry (PostgreSQL) | `telemetry/{mod,worker,store,aggregate,event}.rs` | |
 | Notifications | `notify/{mod,notifier,detect}.rs` | channels `discord, ntfy, smtp, plain`; `reports.rs` |

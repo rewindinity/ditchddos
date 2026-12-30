@@ -37,6 +37,9 @@ const EVENTS = [
   ["under_attack_on", t("Under Attack mode turned on")],
   ["under_attack_off", t("Under Attack mode turned off")],
   ["blocked_share", t("Many requests are being blocked")],
+  ["link_saturated", t("The network link is filling up")],
+  ["upstream_mitigation", t("Filtering at the provider")],
+  ["escalation", t("An attack keeps getting through")],
 ];
 const SHARE_MODES = [["off", t("Off")], ["panel", t("In the panel")], ["notify", t("In the panel and to channels")]];
 const SHARE_HOURS = [["1", t("The last hour")], ["6", t("The last 6 hours")], ["24", t("The last 24 hours")]];

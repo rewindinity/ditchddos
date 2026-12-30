@@ -1,7 +1,7 @@
 pub(crate) mod admin;
 pub(crate) mod admin_h3;
 mod connection;
-mod forwarded;
+pub(crate) mod forwarded;
 pub mod h2_fingerprint;
 mod h3_limit;
 pub mod handler;
@@ -9,7 +9,7 @@ mod limits;
 pub(crate) mod live;
 pub(crate) use limits::{ClientDescriptor, client_descriptor, descriptors};
 pub mod metadata;
-mod proxy_protocol;
+pub(crate) mod proxy_protocol;
 pub(crate) mod quic;
 pub(crate) mod runtime;
 mod tcp;
@@ -155,7 +155,10 @@ impl L7ServerBuilder {
 
         let recorded: Arc<dyn BanSink> = Arc::new(crate::threats::RecordingSink::new(
             Arc::new(crate::bans::repeat::RepeatBanSink::new(
-                Arc::new(runtime.bans.clone()),
+                Arc::new(crate::defense::shared_bans::SharingSink::new(
+                    Arc::new(runtime.bans.clone()),
+                    runtime.defense.shared_bans().clone(),
+                )),
                 runtime.config_engine.clone(),
             )),
             runtime.threats.clone(),

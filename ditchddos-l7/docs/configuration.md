@@ -34,6 +34,7 @@ that is already in the file counts as 100 years, with a warning in the log.
 | `notifications`          | `discord`, `ntfy` and `email` channels and their `language` (kept on the panel node), and the attack detection thresholds every WAF node uses.                                      |
 | `feeds`                  | Lists that update themselves into `ipsets/`, and the country sets, below.                                                                                                           |
 | `under_attack`           | How Under Attack mode challenges and tightens, and when it turns on by itself, below.                                                                                               |
+| `defense`                | How full the link is, attacks on whole networks, escalation, requests to the provider and bans shared in a cluster: [attack-response.md](attack-response.md). |
 | `adaptive`               | `mode` (`off`, `observe` by default, `enforce`), `protect_backend`, `client_backend_secs` (30), `behaviour_score` (100); see [waf.md](waf.md#adaptive-protection).                  |
 | `pentest_guard`          | `mode` (`off`, `observe` by default, `enforce`), `score` (100), `window_secs` (1800), `ban_secs` (3600); see [waf.md](waf.md#pentest-guard).                                        |
 | `repeat_bans`            | `enabled` (off), `factor` (4), `memory_secs` (a day), `max_ban_secs` (7 days): longer bans for clients that are banned again.                                                       |

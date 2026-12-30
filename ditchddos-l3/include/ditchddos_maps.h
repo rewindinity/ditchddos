@@ -484,7 +484,9 @@ struct capture_record {
 #define STAGE_FLAG_SAMPLES 0x10
 /* xdp_local_addrs holds every address of the host, so any other destination is forwarded. */
 #define STAGE_FLAG_LOCAL_ADDRS 0x20
-/* Everything but the target lookup and the address list needs the second program. */
+/* Counts what arrives for each destination in xdp_destinations, before any filter. */
+#define STAGE_FLAG_DESTINATIONS 0x40
+/* The target lookup, the address list and the destination counters need no second program. */
 #define STAGE_FLAGS_SECOND 0x1f
 
 struct xdp_stage_config {
@@ -653,6 +655,27 @@ struct packet_sample {
 
 #define SAMPLE_RING_BYTES (1 << 19)
 
+/* What a packet counts as in dst_traffic. A fragment is one whatever it carries. */
+#define DST_CLASS_TCP_SYN 0
+#define DST_CLASS_TCP 1
+#define DST_CLASS_UDP 2
+#define DST_CLASS_UDP_AMP 3 /* from a source port of xdp_amp_ports */
+#define DST_CLASS_ICMP 4
+#define DST_CLASS_FRAGMENT 5
+#define DST_CLASS_OTHER 6
+#define DST_CLASSES 7
+#define DST_MAX_ENTRIES (1 << 13)
+
+/* One CPU's share of what arrived for a destination, keyed by a bucket_key. */
+struct dst_traffic {
+	__u64 packets;
+	__u64 bytes; /* of whole frames, as the link carries them */
+	__u64 class_bytes[DST_CLASSES];
+	__u32 amp_port; /* source port of the last DST_CLASS_UDP_AMP packet */
+	__u32 reserved;
+};
+
+_Static_assert(sizeof(struct dst_traffic) == 80, "dst_traffic ABI");
 _Static_assert(sizeof(struct xdp_stage_config) == 64, "xdp_stage_config ABI");
 _Static_assert(sizeof(struct target_key) == 20, "target_key ABI");
 _Static_assert(sizeof(struct target_entry) == 64, "target_entry ABI");

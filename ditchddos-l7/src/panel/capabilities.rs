@@ -35,13 +35,8 @@ impl Panel {
                 Ok(request) => reply(self.create_api_key(name, request, grant).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
-            (&Method::GET, ["simulation"]) => reply(self.simulation_view(req.uri()).await),
-            (&Method::POST, ["simulation"]) => match json_body(req).await {
-                Ok(start) => reply(self.start_simulation(start, grant.is_some()).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-            (&Method::POST, ["simulation", "abort"]) => match json_body(req).await {
-                Ok(abort) => reply(self.abort_simulation(abort).await),
+            (&Method::POST, ["rules", "test"]) => match json_body(req).await {
+                Ok(query) => reply(self.test_rules(query, grant).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
             (&Method::GET, ["signatures"]) => reply(Ok::<_, Refusal>(

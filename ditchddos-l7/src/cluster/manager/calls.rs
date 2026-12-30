@@ -134,29 +134,38 @@ impl ClusterManager {
         Some(result.await)
     }
 
-    pub async fn simulation(&self, url: &str) -> Result<crate::simulation::Status, String> {
-        self.on_node(
-            url,
-            |client, node| async move { client.simulation(&node).await },
-        )
-        .await
-    }
-
-    pub async fn start_simulation(
+    pub async fn act_on_defense(
         &self,
         url: &str,
-        request: &crate::simulation::RemoteRequest,
-    ) -> Result<(), String> {
+        request: &crate::cluster::DefenseRequest,
+    ) -> Result<crate::defense::mitigation::Mitigation, String> {
         let body = Bytes::from(serde_json::to_vec(request).map_err(|err| err.to_string())?);
         self.on_node(url, |client, node| async move {
-            client.start_simulation(&node, body).await
+            client.act_on_defense(&node, body).await
         })
         .await
     }
 
-    pub async fn abort_simulation(&self, url: &str) -> Result<bool, String> {
+    pub(super) async fn shared_bans(
+        &self,
+        url: &str,
+        epoch: u64,
+        after: u64,
+    ) -> Result<crate::defense::shared_bans::Outgoing, String> {
         self.on_node(url, |client, node| async move {
-            client.abort_simulation(&node).await
+            client.shared_bans(&node, epoch, after).await
+        })
+        .await
+    }
+
+    pub(super) async fn share_bans(
+        &self,
+        url: &str,
+        bans: &[crate::defense::shared_bans::SharedBan],
+    ) -> Result<crate::defense::shared_bans::Accepted, String> {
+        let body = Bytes::from(serde_json::to_vec(bans).map_err(|err| err.to_string())?);
+        self.on_node(url, |client, node| async move {
+            client.share_bans(&node, body).await
         })
         .await
     }
@@ -709,15 +718,10 @@ mod tests {
         let manager = ClusterManager::new(engine, layout);
         let unknown = "http://127.0.0.2:1";
 
-        assert_eq!(
-            manager.simulation(unknown).await.err().as_deref(),
-            Some("no such worker")
-        );
         assert!(manager.set_node_limits(unknown, None).await.is_none());
         assert!(manager.feed_history(unknown, "tor").await.is_none());
 
         let known = "http://127.0.0.1:1";
-        let simulation = manager.simulation(known).await.expect_err("unreachable");
         let limits = manager
             .set_node_limits(known, None)
             .await
@@ -729,9 +733,9 @@ mod tests {
             .expect("a configured worker")
             .expect_err("unreachable");
         assert!(
-            simulation.starts_with("could not connect to the node: "),
-            "{simulation}"
+            limits.starts_with("could not connect to the node: "),
+            "{limits}"
         );
-        assert_eq!((&limits, &history), (&simulation, &simulation));
+        assert_eq!(limits, history);
     }
 }

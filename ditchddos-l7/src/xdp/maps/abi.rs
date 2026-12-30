@@ -98,6 +98,9 @@ pub(super) const SYNPROXY_CONFIG_SIZE: usize = 128;
 pub(super) const QUIC_CONFIG_SIZE: usize = 128;
 pub(super) const SIPHASH_KEY_SIZE: usize = 16;
 pub(in crate::xdp) const BUCKET_KEY_SIZE: usize = 16;
+/// `DST_CLASSES` and `struct dst_traffic`.
+pub(in crate::xdp) const DST_CLASSES: usize = 7;
+pub(in crate::xdp) const DST_TRAFFIC_SIZE: usize = 80;
 pub(super) const PORT_SLOTS: u32 = 65_536;
 
 /// What the filter's 64-bit refill arithmetic holds; see `LIMIT_MAX_*` in the header.

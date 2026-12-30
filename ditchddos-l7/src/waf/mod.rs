@@ -2,12 +2,12 @@ mod adaptive;
 mod antibot;
 mod body;
 pub mod crs;
-mod decode;
+pub(crate) mod decode;
 mod decoy;
 mod expression;
 mod induced;
 pub mod inject;
-mod json;
+pub(crate) mod json;
 pub mod lfi;
 mod login;
 pub(crate) use login::form_decoded;
@@ -121,6 +121,30 @@ pub struct WafRequest<'a> {
 pub struct AgentCategories(std::cell::OnceCell<crate::agents::AgentMatch>);
 
 impl<'a> WafRequest<'a> {
+    fn new(
+        req: &'a Request<ReqBody>,
+        ctx: &'a RequestContext,
+        ip_sets: Option<IpSetLookup<'a>>,
+        compiled: &'a CompiledConfig,
+    ) -> Self {
+        Self {
+            req,
+            ctx,
+            client_ip: ctx.client_ip(),
+            ip_sets,
+            policy: ctx.domain_index().and_then(|index| compiled.domain(index)),
+            path: RequestPath::parse(req.uri()),
+            agent: AgentCategories::default(),
+            clearance: if is_verify_path(req.uri().path()) {
+                // Clients under challenge must reach it. It ends in the handler and never at the
+                // backend, and every drop and rate limit still applies on the way.
+                ClearanceCheck::waived()
+            } else {
+                ClearanceCheck::new(compiled.clearance())
+            },
+        }
+    }
+
     /// The loaded User-Agent sets, or the built-in ones where no IP sets are loaded.
     #[must_use]
     pub fn agent_sets(&self) -> &'a crate::agents::AgentSnapshot {
@@ -241,6 +265,17 @@ impl fmt::Debug for WafEngine {
     }
 }
 
+/// What the rules of [`WafEngine::standard`] look at, in order.
+pub(crate) const STANDARD_LAYERS: [&str; 7] = [
+    "expression",
+    "network",
+    "api",
+    "crs",
+    "bots",
+    "path",
+    "rate",
+];
+
 impl WafEngine {
     #[must_use]
     pub fn new() -> Self {
@@ -249,6 +284,7 @@ impl WafEngine {
 
     #[must_use]
     pub fn standard(ip_sets: IpSetManager) -> Self {
+        // In the order of `STANDARD_LAYERS`.
         Self::new()
             .with_ip_sets(ip_sets)
             .with_rule(ExpressionFilter)
@@ -337,6 +373,28 @@ impl WafEngine {
                     if stricter { later } else { current }
                 }),
         )
+    }
+
+    /// What each rule says on its own, whatever the ones before it decided, and whether a
+    /// clearance the client holds answers it. For the rule test.
+    pub(crate) fn each_rule(
+        &self,
+        req: &Request<ReqBody>,
+        ctx: &RequestContext,
+    ) -> Vec<Option<(WafDecision, bool)>> {
+        let ip_sets = self.ip_sets.as_ref().map(IpSetManager::load);
+        let compiled = self.policies.load(ctx.config_arc());
+        let lookup = ip_sets.as_ref().map(|sets| sets.lookup(ctx.client_ip()));
+        let request = WafRequest::new(req, ctx, lookup, &compiled);
+        self.rules
+            .iter()
+            .map(|rule| {
+                rule.evaluate(&request).map(|decision| {
+                    let settled = request.settle(decision.verdict) != decision.verdict;
+                    (decision, settled)
+                })
+            })
+            .collect()
     }
 
     /// Returns the `Set-Cookie` value for a client that solved `tier`, or `None` if it cannot hold
@@ -570,22 +628,12 @@ impl WafEngine {
         let client_ip = ctx.client_ip();
         let ip_sets = self.ip_sets.as_ref().map(IpSetManager::load);
         let compiled = self.policies.load(ctx.config_arc());
-        let request = WafRequest {
+        let request = WafRequest::new(
             req,
             ctx,
-            client_ip,
-            ip_sets: ip_sets.as_ref().map(|sets| sets.lookup(client_ip)),
-            policy: ctx.domain_index().and_then(|index| compiled.domain(index)),
-            path: RequestPath::parse(req.uri()),
-            agent: AgentCategories::default(),
-            clearance: if is_verify_path(req.uri().path()) {
-                // Clients under challenge must reach it. It ends in the handler and never at the
-                // backend, and every drop and rate limit still applies on the way.
-                ClearanceCheck::waived()
-            } else {
-                ClearanceCheck::new(compiled.clearance())
-            },
-        };
+            ip_sets.as_ref().map(|sets| sets.lookup(client_ip)),
+            &compiled,
+        );
         let decision = self
             .evaluate(&request)
             .or_else(|| signatures::global().evaluate(&request))
@@ -909,9 +957,7 @@ impl WafEngine {
             return Ok((req, Some(attempt)));
         };
         if login.observes() {
-            if let Some(metrics) = ctx.domain_metrics() {
-                metrics.observed(&decision.rule_id);
-            }
+            ctx.observed(&decision.rule_id);
             return Ok((req, Some(attempt)));
         }
         attempt.refund();

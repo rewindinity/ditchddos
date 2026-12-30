@@ -30,6 +30,7 @@ fn incident(id: &str, domain: &str, rps: u64, ended_at: Option<u64>) -> Incident
         trigger: Trigger::Requests,
         stopped_pct: 0,
         strained: false,
+        networks: Vec::new(),
         current: Rates {
             rps,
             blocked_rps: rps / 2,
@@ -134,6 +135,7 @@ fn report(node: &str, incidents: Vec<Incident>) -> (String, Result<NodeReport, S
     (
         node.to_string(),
         Ok(NodeReport {
+            defense: None,
             node_id: node.to_string(),
             incidents,
             xdp_active: false,
@@ -688,6 +690,7 @@ fn summaries_list_the_heavy_hitters_escaped() {
         trigger: Trigger::Requests,
         stopped_pct: 0,
         strained: false,
+        networks: Vec::new(),
         current: Rates::default(),
         peak: Rates {
             rps: 12_345,

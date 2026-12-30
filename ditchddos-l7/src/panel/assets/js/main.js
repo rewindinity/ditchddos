@@ -11,6 +11,7 @@ import * as analytics from "./views/analytics.js";
 import * as backup from "./views/backup.js";
 import * as certificates from "./views/certificates.js";
 import * as clusters from "./views/clusters.js";
+import * as defense from "./views/defense.js";
 import * as domainAccess from "./views/domain/access.js";
 import * as domainCache from "./views/domain/cache.js";
 import * as domainChallenge from "./views/domain/challenge.js";
@@ -34,7 +35,7 @@ import * as settings from "./views/settings.js";
 import * as streams from "./views/streams.js";
 import * as threats from "./views/threats.js";
 import { isActive } from "./views/underattack.js";
-import * as simulation from "./views/simulation.js";
+import * as ruletest from "./views/ruletest.js";
 import { loadNodeNames } from "./nodes.js";
 
 const BADGE_REFRESH_MS = 30_000;
@@ -49,10 +50,11 @@ const GLOBAL_NAV = [
   [t("Security"), [
     ["bans", t("Blocked addresses"), "bx-block", firewall],
     ["xdp", t("Network firewall"), "bx-chip", firewall],
+    ["defense", t("Attack response"), "bx-shield-alt-2", defense],
     ["streams", t("TCP and UDP streams"), "bx-transfer", streams],
     ["ipsets", t("IP sets"), "bx-network-chart", ipsets],
     ["threats", t("Threat database"), "bx-shield-x", threats],
-    ["check", t("Check protection"), "bx-test-tube", simulation],
+    ["check", t("Rule test"), "bx-test-tube", ruletest],
   ]],
   [t("Analytics"), [
     ["analytics", t("Analytics & logs"), "bx-line-chart", analytics],
@@ -104,8 +106,8 @@ const NAV_TABS = { bans: "xdp/bans" };
 
 // The API area each page reads; a panel user sees only the pages their permissions reach.
 const GLOBAL_AREAS = {
-  overview: "stats", domains: "domains", ipsets: "datasets", threats: "threats", xdp: "xdp", bans: "xdp",
-  certificates: "certificates", check: "simulation", analytics: "stats", reports: "reports",
+  overview: "stats", domains: "domains", ipsets: "datasets", threats: "threats", xdp: "xdp", defense: "xdp", bans: "xdp",
+  certificates: "certificates", check: "domains", analytics: "stats", reports: "reports",
   activity: "activity", notifications: "notifications", backup: "backup", settings: "settings",
   clusters: "system", streams: "settings",
 };

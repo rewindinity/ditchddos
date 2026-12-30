@@ -268,7 +268,9 @@ impl UnderAttackGate {
         ) {
             return decision;
         }
-        BAN_LOG.note(request.client_ip, &domain.domain, unix_now());
+        if !request.ctx.is_dry_run() {
+            BAN_LOG.note(request.client_ip, &domain.domain, unix_now());
+        }
         WafDecision::new(
             UNDER_ATTACK_UNSOLVED_RULE_ID,
             WafVerdict::FullDrop {

@@ -32,6 +32,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     crate::config::validate_threats(&config.threats)?;
     config.scan_protection.validate("scan_protection")?;
     config.adaptive.validate("adaptive")?;
+    config.defense.validate()?;
     config.pentest_guard.validate("pentest_guard")?;
     config.repeat_bans.validate("repeat_bans")?;
     crate::feeds::validate_feeds(&config.feeds)?;

@@ -880,7 +880,7 @@ fn try_handle_acme_challenge(
 }
 
 /// Prevents HTTP/2 connection coalescing or domain fronting from bypassing per-domain TLS policy.
-fn validate_transport_and_protocol_policy(
+pub(crate) fn validate_transport_and_protocol_policy(
     req: &Request<ReqBody>,
     ctx: &RequestContext,
     domain_idx: usize,
@@ -951,7 +951,7 @@ const CONFLICTING_HOST: &str = "Host does not match the request target\n";
 /// A request names its target in the URI (`:authority`, or an absolute-form target), in `Host`, or
 /// in both. The policy is chosen from one and a backend may route on the other, so two that
 /// disagree are refused, as is a second `Host`.
-fn extract_request_host<B>(req: &Request<B>, encrypted: bool) -> Result<&str, &'static str> {
+pub(crate) fn extract_request_host<B>(req: &Request<B>, encrypted: bool) -> Result<&str, &'static str> {
     let mut headers = req.headers().get_all(HOST).iter();
     let header = match headers.next() {
         Some(value) => Some(value.to_str().map_err(|_| CONFLICTING_HOST)?.trim()),

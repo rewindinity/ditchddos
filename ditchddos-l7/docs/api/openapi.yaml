@@ -27,10 +27,10 @@ tags:
     description: "`waf.api` describes the API of a domain: which paths belong to it, the contract they follow, who may call them and how often each caller may. It runs in the WAF before any other layer that could challenge a client, because an API client cannot solve a challenge page."
     externalDocs:
       url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/domain/api-protection.md"
-  - name: "Checking protection"
-    description: "A protection check runs crafted attacks and reports which limit stopped each. It has its own token permission, `simulation`, which a \"full access\" token never holds; see [permissions.md](../permissions.md). One check runs at a time on each node."
+  - name: "Rule test"
+    description: "What the saved settings would do with a request that nobody sent. It runs on the panel's node, one at a time (429 while another runs). Nothing is logged, counted or banned."
     externalDocs:
-      url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/simulation.md"
+      url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/rule-test.md"
   - name: "Under Attack mode"
     description: "While Under Attack mode is on for a domain, every client without a valid clearance gets a challenge (or is dropped, by `new_client_policy`), rate limits tighten, and caching widens. The attack detector can turn it on by itself (`auto`), or you can switch it from the panel or the API, which is the usual job of a chat bot."
     externalDocs:
@@ -63,6 +63,10 @@ tags:
     description: "Overviews of every certificate the cluster holds. To upload, renew or set the policy of one domain's certificate, see [domain/certificate.md](../domain/certificate.md)."
     externalDocs:
       url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/certificates.md"
+  - name: "Attack response"
+    description: "The state and settings of [attack response](../../attack-response.md): the link, attacked networks, escalation, requests to the provider and shared bans."
+    externalDocs:
+      url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/attack-response.md"
   - name: "Domains"
     description: "A domain is one site DitchDDoS serves: a reverse proxy to your backends or a static directory, with its own TLS certificate, WAF, challenges, cache, limits, CORS, headers and error pages. All of it is one JSON object, the **domain object**. This page covers the routes and the general fields; the other files in this folder cover each section:"
     externalDocs:
@@ -1594,6 +1598,67 @@ paths:
           "$ref": "#/components/responses/Error"
         "5XX":
           "$ref": "#/components/responses/Error"
+  "/api/defense":
+    get:
+      tags:
+        - "Attack response"
+      operationId: "defense_view"
+      summary: "State of every node, and the settings."
+      x-token-permission:
+        area: "xdp"
+        access: "read"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/attack-response.md#attack-response"
+      description: "Token permission: `xdp: read`."
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+  "/api/defense/settings":
+    put:
+      tags:
+        - "Attack response"
+      operationId: "save_defense"
+      summary: "Save the settings."
+      x-token-permission:
+        area: "system"
+        access: "write"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/attack-response.md#attack-response"
+      description: "Token permission: `system: write`."
+      requestBody:
+        "$ref": "#/components/requestBodies/Json"
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+  "/api/defense/upstream":
+    post:
+      tags:
+        - "Attack response"
+      operationId: "act_on_defense"
+      summary: "Ask the provider, approve, reject or withdraw."
+      x-token-permission:
+        area: "xdp"
+        access: "write"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/attack-response.md#attack-response"
+      description: "Token permission: `xdp: write`."
+      requestBody:
+        "$ref": "#/components/requestBodies/Json"
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
   "/api/domains":
     get:
       tags:
@@ -2706,6 +2771,27 @@ paths:
           "$ref": "#/components/responses/Error"
         "5XX":
           "$ref": "#/components/responses/Error"
+  "/api/rules/test":
+    post:
+      tags:
+        - "Rule test"
+      operationId: "test_rules"
+      summary: "Test a request."
+      x-token-permission:
+        area: "domains"
+        access: "read"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/rule-test.md#rule-test"
+      description: "Token permission: `domains: read`."
+      requestBody:
+        "$ref": "#/components/requestBodies/Json"
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
   "/api/session":
     get:
       tags:
@@ -3133,66 +3219,6 @@ paths:
           required: true
           schema:
             type: "string"
-      requestBody:
-        "$ref": "#/components/requestBodies/Json"
-      responses:
-        "200":
-          "$ref": "#/components/responses/Ok"
-        "4XX":
-          "$ref": "#/components/responses/Error"
-        "5XX":
-          "$ref": "#/components/responses/Error"
-  "/api/simulation":
-    get:
-      tags:
-        - "Checking protection"
-      operationId: "simulation_view"
-      summary: "State and last report."
-      x-token-permission:
-        area: "simulation"
-        access: "read"
-      externalDocs:
-        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/simulation.md#checking-protection"
-      description: "Token permission: `simulation: read`."
-      responses:
-        "200":
-          "$ref": "#/components/responses/Ok"
-        "4XX":
-          "$ref": "#/components/responses/Error"
-        "5XX":
-          "$ref": "#/components/responses/Error"
-    post:
-      tags:
-        - "Checking protection"
-      operationId: "start_simulation"
-      summary: "Start."
-      x-token-permission:
-        area: "simulation"
-        access: "write"
-      externalDocs:
-        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/simulation.md#checking-protection"
-      description: "Token permission: `simulation: write`."
-      requestBody:
-        "$ref": "#/components/requestBodies/Json"
-      responses:
-        "200":
-          "$ref": "#/components/responses/Ok"
-        "4XX":
-          "$ref": "#/components/responses/Error"
-        "5XX":
-          "$ref": "#/components/responses/Error"
-  "/api/simulation/abort":
-    post:
-      tags:
-        - "Checking protection"
-      operationId: "abort_simulation"
-      summary: "Stop."
-      x-token-permission:
-        area: "simulation"
-        access: "write"
-      externalDocs:
-        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/simulation.md#checking-protection"
-      description: "Token permission: `simulation: write`."
       requestBody:
         "$ref": "#/components/requestBodies/Json"
       responses:
@@ -4210,6 +4236,25 @@ paths:
           "$ref": "#/components/responses/Error"
       security:
         - clusterKey: []
+  "/cluster/v1/defense":
+    post:
+      tags:
+        - "Cluster worker API"
+      operationId: "act_on_defense_2"
+      summary: "Ask the provider, approve or withdraw (`action` as in the panel API, and `by`)."
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/cluster.md#routes"
+      requestBody:
+        "$ref": "#/components/requestBodies/Json"
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+      security:
+        - clusterKey: []
   "/cluster/v1/feeds":
     get:
       tags:
@@ -4431,12 +4476,12 @@ paths:
           "$ref": "#/components/responses/Error"
       security:
         - clusterKey: []
-  "/cluster/v1/simulation":
+  "/cluster/v1/shared-bans":
     get:
       tags:
         - "Cluster worker API"
-      operationId: "status"
-      summary: "Protection check state and last report."
+      operationId: "shared_bans"
+      summary: "Bans this node offers, after `?epoch=` and `&after=`."
       externalDocs:
         url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/cluster.md#routes"
       responses:
@@ -4451,27 +4496,8 @@ paths:
     post:
       tags:
         - "Cluster worker API"
-      operationId: "start_simulation_2"
-      summary: "Start a protection check."
-      externalDocs:
-        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/cluster.md#routes"
-      requestBody:
-        "$ref": "#/components/requestBodies/Json"
-      responses:
-        "200":
-          "$ref": "#/components/responses/Ok"
-        "4XX":
-          "$ref": "#/components/responses/Error"
-        "5XX":
-          "$ref": "#/components/responses/Error"
-      security:
-        - clusterKey: []
-  "/cluster/v1/simulation/abort":
-    post:
-      tags:
-        - "Cluster worker API"
-      operationId: "abort"
-      summary: "Stop a protection check."
+      operationId: "accept_shared_bans"
+      summary: "Bans from other nodes."
       externalDocs:
         url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/cluster.md#routes"
       requestBody:

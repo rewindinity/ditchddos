@@ -79,6 +79,15 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } xdp_service_pending SEC(".maps");
 
+/* Per CPU, so that a flood spread over every core adds up without contention. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
+	__uint(max_entries, DST_MAX_ENTRIES);
+	__type(key, struct bucket_key);
+	__type(value, struct dst_traffic);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_destinations SEC(".maps");
+
 /* What the first program found out about a packet, for the ones after it. */
 struct stage_scratch {
 	__u32 profile;

@@ -91,6 +91,7 @@ fn report() -> AttackReport {
             trigger: Trigger::Requests,
             stopped_pct: 0,
             strained: false,
+            networks: Vec::new(),
             current: Rates::default(),
             peak: Rates {
                 rps: 900,

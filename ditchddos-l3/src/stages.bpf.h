@@ -934,11 +934,107 @@ int xdp_filter_target(struct xdp_md *ctx)
 	return filter_with(ctx, stage_config(), (profile & (PROFILE_SLOTS - 1)) | PROFILE_SET);
 }
 
+/*
+ * Before the filters, since a flood spread over a network shows in what arrives for each address,
+ * whether or not it is dropped here. Global for the reason given at settle_drop.
+ */
+__noinline int count_destination(struct xdp_md *ctx)
+{
+	void *data = (void *)(long)ctx->data, *data_end = (void *)(long)ctx->data_end;
+	struct ethhdr *eth = data;
+	void *l3 = eth + 1;
+	struct bucket_key key = {};
+	struct dst_traffic *seen;
+	__u32 class = DST_CLASS_OTHER, amp_port = 0;
+	__u64 length = data_end - data;
+	__u8 proto, *l4;
+	__u16 type;
+	int is_v4, fragment;
+
+	if (l3 > data_end)
+		return 0;
+	type = eth->h_proto;
+#pragma clang loop unroll(full)
+	for (int i = 0; i < 2; i++) {
+		struct vlan_tag *tag = l3;
+
+		if (type != bpf_htons(ETH_P_8021Q) && type != bpf_htons(ETH_P_8021AD) &&
+		    type != bpf_htons(ETH_P_QINQ1))
+			break;
+		if ((void *)(tag + 1) > data_end)
+			return 0;
+		type = tag->encapsulated_proto;
+		l3 = tag + 1;
+	}
+	if (type == bpf_htons(ETH_P_IP)) {
+		struct iphdr *ip = l3;
+
+		if ((void *)(ip + 1) > data_end)
+			return 0;
+		is_v4 = 1;
+		proto = ip->protocol;
+		fragment = !!(ip->frag_off & bpf_htons(0x3fff));
+		l4 = l3 + (((__u32)ip->ihl * 4) & 63);
+	} else if (type == bpf_htons(ETH_P_IPV6)) {
+		struct ipv6hdr *ip = l3;
+
+		if ((void *)(ip + 1) > data_end)
+			return 0;
+		is_v4 = 0;
+		proto = ip->nexthdr;
+		fragment = proto == IPPROTO_FRAGMENT_;
+		l4 = (__u8 *)(ip + 1);
+	} else {
+		return 0;
+	}
+
+	if (fragment) {
+		class = DST_CLASS_FRAGMENT;
+	} else if (proto == IPPROTO_TCP) {
+		class = DST_CLASS_TCP;
+		if ((void *)(l4 + 14) <= data_end && (l4[13] & 0x17) == 0x02)
+			class = DST_CLASS_TCP_SYN;
+	} else if (proto == IPPROTO_UDP) {
+		class = DST_CLASS_UDP;
+		if ((void *)(l4 + 2) <= data_end) {
+			__u32 port = ((__u32)l4[0] << 8) | l4[1];
+			__u8 *reflector = bpf_map_lookup_elem(&xdp_amp_ports, &port);
+
+			if (reflector && *reflector) {
+				class = DST_CLASS_UDP_AMP;
+				amp_port = port;
+			}
+		}
+	} else if (proto == (is_v4 ? IPPROTO_ICMP : IPPROTO_ICMPV6_)) {
+		class = DST_CLASS_ICMP;
+	}
+
+	address_at(key.addr, l3, is_v4, 0, data_end);
+	seen = bpf_map_lookup_elem(&xdp_destinations, &key);
+	if (!seen) {
+		struct dst_traffic first = {};
+
+		bpf_map_update_elem(&xdp_destinations, &key, &first, BPF_NOEXIST);
+		seen = bpf_map_lookup_elem(&xdp_destinations, &key);
+		if (!seen)
+			return 0;
+	}
+	seen->packets++;
+	seen->bytes += length;
+	if (class < DST_CLASSES)
+		seen->class_bytes[class] += length;
+	if (amp_port)
+		seen->amp_port = amp_port;
+	return 1;
+}
+
 SEC("xdp")
 int xdp_filter(struct xdp_md *ctx)
 {
 	struct xdp_stage_config *config = stage_config();
 
+	if (config && (config->flags & STAGE_FLAG_DESTINATIONS))
+		count_destination(ctx);
 	if (config && (config->flags & STAGE_FLAG_TARGETS)) {
 		__u32 profile = find_target(ctx);
 		struct stage_scratch *scratch = stage_scratch();

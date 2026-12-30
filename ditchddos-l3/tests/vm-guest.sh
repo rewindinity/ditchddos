@@ -118,7 +118,7 @@ scenario_standalone() {
 		xdp_icmp_budget xdp_fw_config xdp_fw_ports xdp_fw_src_rules xdp_fw_flows xdp_fw_forwards \
 		xdp_stage_config xdp_observed xdp_targets xdp_profiles xdp_target_lists \
 		xdp_target_stats xdp_service_config xdp_service_stats xdp_local_addrs xdp_tcp_flows \
-		xdp_tcp_half xdp_service_pending xdp_signatures xdp_signature_stats xdp_samples \
+		xdp_tcp_half xdp_service_pending xdp_signatures xdp_signature_stats xdp_samples xdp_destinations \
 		xdp_proto_config xdp_proto_stats xdp_bucket_proto xdp_capture_config xdp_capture \
 		xdp_capture_budget xdp_capture_scratch prog_xdp_filter; do
 		check "$map is pinned" test -e "$PINS/$map"

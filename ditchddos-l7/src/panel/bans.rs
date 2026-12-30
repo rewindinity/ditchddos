@@ -404,6 +404,16 @@ impl Panel {
     pub(super) async fn unban(&self, ip: IpAddr) -> serde_json::Value {
         let ip = ip.to_canonical();
 
+        if let Some(defense) = self
+            .context
+            .local
+            .as_ref()
+            .and_then(|local| local.watch.defense.as_ref())
+        {
+            defense
+                .shared_bans()
+                .unbanned(ip, crate::challenge::unix_now());
+        }
         let removed_here = self
             .context
             .local

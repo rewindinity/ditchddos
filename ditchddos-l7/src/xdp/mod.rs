@@ -1,11 +1,12 @@
 pub mod capture;
+mod destinations;
 mod firewall;
 pub mod l3_signatures;
 mod manager;
 mod maps;
 mod offload;
 pub mod quic;
-pub mod selftest;
+pub mod probe;
 mod stages;
 mod synproxy;
 mod sys;

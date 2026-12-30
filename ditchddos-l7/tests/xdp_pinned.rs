@@ -1604,35 +1604,39 @@ async fn a_capture_reads_dropped_packets_from_the_ring() {
 
 #[test]
 #[ignore = "needs CAP_BPF and the program pinned by ditchddos-xdp attach"]
-fn the_self_test_runs_crafted_packets_through_the_live_program() {
-    use ditchddos_l7::xdp::selftest::{self, Targets};
+fn a_crafted_connection_attempt_gets_the_answer_of_the_live_program() {
+    use ditchddos_l7::xdp::probe;
 
     let dir = pin_dir();
     assert!(
-        selftest::available(&dir),
+        probe::available(&dir),
         "the program and its scratch map are pinned"
     );
-    let results = selftest::run(&dir, Targets::default()).expect("self-test");
-    for case in &results {
-        eprintln!("{case:?}");
-    }
-    let by_name = |name: &str| {
-        results
-            .iter()
-            .find(|case| case.name == name)
-            .expect(name)
-            .clone()
+    let ask = |from: &str, to: &str| {
+        probe::connect(&dir, from.parse().expect("from"), to.parse().expect("to"))
+            .expect("test run")
+            .expect("one address family")
     };
-    assert_eq!(results.len(), 8);
-    assert!(results.iter().all(|case| case.verdict != "aborted"));
-    let xmas = by_name("xmas");
-    assert_eq!(
-        (xmas.verdict.as_str(), xmas.counter.as_str()),
-        ("drop", "l4_anomaly"),
-        "{xmas:?}"
-    );
-    let syn = by_name("syn_flood");
-    assert!(matches!(syn.verdict.as_str(), "drop" | "tx"), "{syn:?}");
+    let maps = XdpMaps::open(&dir).expect("maps");
+    for (client, server) in [
+        ("192.0.2.77", "198.51.100.1:443"),
+        ("2001:db8:77::1", "[2001:db8:1::1]:443"),
+    ] {
+        let from = std::net::SocketAddr::new(ip(client), 40_000).to_string();
+        let before = ask(&from, server);
+        assert!(matches!(before.verdict, "pass" | "tx"), "{before:?}");
+        maps.ban(BanRequest {
+            ip: ip(client),
+            duration: Duration::from_secs(60),
+            preset: BanPreset::Manual,
+        });
+        let banned = ask(&from, server);
+        assert_eq!(
+            (banned.verdict, banned.counter.as_str()),
+            ("drop", "manual")
+        );
+        assert!(maps.unban(ip(client)));
+    }
 }
 
 #[tokio::test]

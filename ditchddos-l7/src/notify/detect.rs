@@ -3,6 +3,7 @@ use crate::adaptive::UsualLoad;
 use crate::config::{
     AttackDetectionConfig, DetectionMode, DitchConfig, DomainThresholds, WafAction,
 };
+use crate::defense::carpet::Flood;
 use crate::ipset::IpSetManager;
 use crate::metrics::XDP_DROP_SLOTS;
 use crate::server::handler::ReqBody;
@@ -21,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 const TOP_CAPACITY: usize = 32;
 pub(crate) const TOP_LISTED: usize = 5;
+pub(crate) const NETWORKS_LISTED: usize = 20;
 const CLIENT_CAPACITY: usize = 256;
 pub(crate) const CLIENTS_LISTED: usize = 100;
 /// Each report repeats this many seconds, so a panel that misses a few polls loses none.
@@ -181,6 +183,10 @@ pub struct Incident {
     /// know.
     #[serde(default)]
     pub strained: bool,
+    /// The networks an attack is spread over, the heaviest first. Not a [`Trigger`] for the same
+    /// reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
     pub current: Rates,
     pub peak: Rates,
     pub totals: Totals,
@@ -417,6 +423,8 @@ struct L3Track {
     lifecycle: Lifecycle,
     acc: Accumulated,
     presets: HashMap<&'static str, u64>,
+    /// Packets dropped in the last second, attack or not.
+    dropping: u64,
 }
 
 struct TickState {
@@ -424,6 +432,8 @@ struct TickState {
     /// Baselines read from disk, taken by each track when it starts.
     restored: HashMap<String, SavedBaseline>,
     l3: L3Track,
+    /// The attack on whole networks, while there is one.
+    networks: Option<Incident>,
     ended: VecDeque<Incident>,
     sequence: u64,
 }
@@ -496,6 +506,7 @@ impl AttackDetector {
                     domains: HashMap::new(),
                     restored: HashMap::new(),
                     l3: L3Track {
+                        dropping: 0,
                         last: None,
                         baseline: 0.0,
                         samples: 0,
@@ -504,6 +515,7 @@ impl AttackDetector {
                         presets: HashMap::new(),
                     },
                     ended: VecDeque::new(),
+                    networks: None,
                     sequence: 0,
                 }),
             }),
@@ -783,6 +795,83 @@ impl AttackDetector {
     }
 
     /// Open incidents first, then those that ended within the last hour.
+    /// Keeps one L3 incident open while [`crate::defense`] sees attacks spread over networks. They
+    /// come with the thresholds and delays already applied.
+    pub fn follow_networks(&self, floods: &[Flood], now: u64) {
+        let Ok(mut state) = self.inner.state.lock() else {
+            return;
+        };
+        let state = &mut *state;
+        if floods.is_empty() {
+            if let Some(mut over) = state.networks.take() {
+                over.ended_at = Some(now);
+                over.updated_at = now;
+                over.current = Rates::default();
+                if state.ended.len() >= ENDED_KEPT {
+                    state.ended.pop_front();
+                }
+                state.ended.push_back(over);
+            }
+            return;
+        }
+        // Destinations are counted before the filter, so what it dropped has to come off.
+        let arrived: u64 = floods.iter().map(|flood| flood.load.pps).sum();
+        let dropped = state.l3.dropping.min(arrived);
+        let current = if state.l3.lifecycle.is_active() {
+            // The other L3 incident of this node reports the same packets, and a panel adds both.
+            Rates::default()
+        } else {
+            Rates {
+                pps: dropped,
+                passed_pps: arrived - dropped,
+                ..Rates::default()
+            }
+        };
+        let dropped = current.pps;
+        let started_at = floods.iter().map(|flood| flood.since).min().unwrap_or(now);
+        let sequence = &mut state.sequence;
+        let incident = state.networks.get_or_insert_with(|| Incident {
+            id: next_id(sequence, started_at),
+            kind: IncidentKind::L3,
+            domain: None,
+            layer: "none: packets passed the filter".to_string(),
+            started_at,
+            ended_at: None,
+            updated_at: now,
+            threshold: 0,
+            trigger: Trigger::Passed,
+            stopped_pct: 0,
+            strained: false,
+            networks: Vec::new(),
+            current,
+            peak: current,
+            totals: Totals::default(),
+            top: TopLists::default(),
+            timeline: Vec::new(),
+            clients: Vec::new(),
+        });
+        incident.updated_at = now;
+        incident.current = current;
+        incident.peak = incident.peak.max(current);
+        incident.totals.dropped_packets = incident.totals.dropped_packets.saturating_add(dropped);
+        if incident.timeline.len() >= TIMELINE_SENT {
+            incident.timeline.remove(0);
+        }
+        incident.timeline.push(Second {
+            at: now,
+            passed: current.passed_pps,
+            dropped,
+            ..Second::default()
+        });
+        // Networks stay listed after their share of the attack moved on.
+        for flood in floods {
+            let network = flood.load.network.to_string();
+            if incident.networks.len() < NETWORKS_LISTED && !incident.networks.contains(&network) {
+                incident.networks.push(network);
+            }
+        }
+    }
+
     #[must_use]
     pub fn incidents(&self, now: u64) -> Vec<Incident> {
         let Ok(state) = self.inner.state.lock() else {
@@ -794,6 +883,7 @@ impl AttackDetector {
             .filter_map(|(name, track)| track.open_incident(name, now))
             .collect();
         incidents.extend(state.l3.open_incident(now));
+        incidents.extend(state.networks.clone());
         incidents.sort_by_key(|incident| incident.started_at);
         incidents.extend(state.ended.iter().rev().cloned());
         incidents
@@ -1039,6 +1129,7 @@ impl DomainTrack {
             trigger: self.acc.trigger,
             stopped_pct: self.acc.stopped_pct,
             strained: self.acc.strained,
+            networks: Vec::new(),
             current: self.acc.current,
             peak: self.acc.peak,
             totals: self.acc.totals,
@@ -1069,6 +1160,7 @@ impl L3Track {
             by_preset.push((name, delta));
         }
         let pps: u64 = by_preset.iter().map(|(_, delta)| delta).sum();
+        self.dropping = pps;
         let passed_slot = crate::xdp::STAT_PASSED as usize;
         let passed = counters
             .get(passed_slot)
@@ -1186,6 +1278,7 @@ impl L3Track {
             trigger: self.acc.trigger,
             stopped_pct: 0,
             strained: false,
+            networks: Vec::new(),
             current: self.acc.current,
             peak: self.acc.peak,
             totals: self.acc.totals,
@@ -1246,6 +1339,46 @@ mod tests {
                 preset: crate::waf::BanPreset::DitchDdos,
             },
         }
+    }
+
+    #[test]
+    fn an_attack_on_whole_networks_is_one_incident_from_start_to_end() {
+        let detector = AttackDetector::new(None);
+        let flood = |network: &str, pps, since| -> Flood {
+            serde_json::from_value(json!({
+                "network": network, "bps": pps * 8000, "pps": pps, "classes": [],
+                "addresses": 200, "since": since, "peak_bps": 0, "peak_pps": 0,
+            }))
+            .expect("flood")
+        };
+        detector.follow_networks(&[], 90);
+        assert!(detector.incidents(90).is_empty());
+        detector.follow_networks(&[flood("192.0.2.0/24", 9000, 95)], 100);
+        let first = detector.incidents(100);
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].kind, first[0].started_at), (IncidentKind::L3, 95));
+        assert_eq!(first[0].current.passed_pps, 9000);
+
+        let both = [
+            flood("192.0.2.0/24", 4000, 95),
+            flood("2001:db8::/48", 1000, 101),
+        ];
+        detector.follow_networks(&both, 102);
+        let now = detector.incidents(102);
+        assert_eq!((now.len(), &now[0].id), (1, &first[0].id));
+        assert_eq!(now[0].networks.len(), 2);
+        assert_eq!(now[0].current.passed_pps, 5000);
+        assert_eq!(now[0].peak.passed_pps, 9000);
+
+        detector.follow_networks(&[], 110);
+        assert_eq!(detector.incidents(110)[0].ended_at, Some(110));
+        detector.follow_networks(&[flood("192.0.2.0/24", 9000, 120)], 125);
+        let again = detector.incidents(125);
+        assert!(
+            again
+                .iter()
+                .any(|new| new.id != first[0].id && new.ended_at.is_none())
+        );
     }
 
     /// A node that already learnt `rps` before the test starts.

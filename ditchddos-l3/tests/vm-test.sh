@@ -2,7 +2,8 @@
 # Boots the host kernel in a throwaway KVM guest: bpf() and XDP need no sudo there, and nothing can
 # touch this machine's interfaces or /sys/fs/bpf. Needs /dev/kvm and a readable kernel image.
 # VM_ONLY=name,... runs only those scenarios of vm-guest.sh (scenario_ left out). OBJECT=path tests
-# that BPF object instead of the one this checkout builds.
+# that BPF object instead of the one this checkout builds. FUZZ_FRAMES and FUZZ_SEED send more, or
+# other, random packets in the datapath scenario.
 set -euo pipefail
 
 tests=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -109,6 +110,6 @@ timeout "${VM_TIMEOUT:-600}" qemu-system-x86_64 -enable-kvm -cpu host -smp "${VM
 	-nographic -kernel "$kernel" -initrd "$work/initramfs.zst" \
 	-netdev user,id=n0,restrict=on -device virtio-net-pci,netdev=n0 \
 	-netdev user,id=n1,restrict=on -device virtio-net-pci,netdev=n1,ctrl_guest_offloads=off \
-	-append "console=ttyS0 quiet panic=-1 rdinit=/init ditchddos.only=${VM_ONLY:-all}" | tr -d '\r' | tee "$work/console.log"
+	-append "console=ttyS0 quiet panic=-1 rdinit=/init ditchddos.only=${VM_ONLY:-all} DATAPATH_FUZZ_FRAMES=${FUZZ_FRAMES:-100000} DATAPATH_FUZZ_SEED=${FUZZ_SEED:-0}" | tr -d '\r' | tee "$work/console.log"
 
 grep -q '^VM_RESULT=0$' "$work/console.log"

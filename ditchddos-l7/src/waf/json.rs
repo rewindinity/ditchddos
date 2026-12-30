@@ -8,7 +8,7 @@ const MAX_PATH_BYTES: usize = 1024;
 /// Deeper containers share the path of this one.
 const MAX_TRACKED_DEPTH: usize = 256;
 
-pub(super) enum Token<'a> {
+pub(crate) enum Token<'a> {
     /// The name of a member of the object at the path.
     Name(Cow<'a, [u8]>),
     Text(Cow<'a, [u8]>),
@@ -20,7 +20,7 @@ pub(super) enum Token<'a> {
 /// and the elements of an array stay at the path of the array. `whole` tells that `body` is not
 /// the start of a longer one. Returns whether it looks like JSON: only strings, numbers, literals
 /// and punctuation, with every string closed.
-pub(super) fn scan<'a>(
+pub(crate) fn scan<'a>(
     body: &'a [u8],
     whole: bool,
     visit: &mut impl FnMut(&str, Token<'a>),

@@ -61,10 +61,12 @@ build_initramfs() {
 	ln -s usr/bin "$root/bin"
 	ln -s usr/lib "$root/lib"
 	ln -s usr/lib "$root/lib64"
-	local tool library
+	local tool library path
 	for tool in bash mount insmod mkdir cp cut cat rm switch_root; do
-		cp -L "$(command -v "$tool")" "$root/usr/bin/"
-		ldd "$(command -v "$tool")" | grep -o '/[^ ]*' | while read -r library; do
+		# From the system directories: a wrapper earlier in PATH is a script the guest cannot run.
+		path=$(PATH=/usr/bin:/usr/sbin:/bin:/sbin type -P "$tool")
+		cp -L "$path" "$root/usr/bin/"
+		ldd "$path" | grep -o '/[^ ]*' | while read -r library; do
 			[ -e "$root/usr/lib/${library##*/}" ] || cp -L "$library" "$root/usr/lib/"
 		done
 	done
@@ -72,7 +74,7 @@ build_initramfs() {
 	# the guest's root is the host's, whose /usr/lib/modules has nothing for a distro kernel booted
 	# with KERNEL=. A module built into the kernel is skipped. Arch compresses with zstd, Ubuntu
 	# with zstd or xz, Debian not at all (run `depmod -b` on its tree for modules.dep).
-	local module wanted=() ordered=() path dep
+	local module wanted=() ordered=() dep
 	for module in drivers/virtio/virtio_pci fs/netfs/netfs net/9p/9pnet net/9p/9pnet_virtio fs/9p/9p \
 		fs/overlayfs/overlay drivers/net/virtio_net net/sched/sch_ingress net/sched/cls_bpf; do
 		path=$(grep -oE "^kernel/$module\.ko(\.zst|\.xz)?" "$modules/modules.dep" || true)

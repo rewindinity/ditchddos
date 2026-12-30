@@ -3,7 +3,7 @@
 static int stage_map, targets_map, profiles_map, target_lists_map, target_stats_map, observed_map;
 static int local_addrs_map, tcp_flows_map, tcp_half_map, service_config_map, service_stats_map;
 static int signatures_map, signature_stats_map, samples_ring, service_pending_map, programs_map;
-static int unknown_budget_map;
+static int unknown_budget_map, destinations_map;
 static struct xdp_stage_config stage;
 static struct xdp_profile profile_one;
 
@@ -1295,8 +1295,232 @@ static void test_a_pass_set_does_not_open_the_firewall(void)
 	reset_stages();
 }
 
+static struct dst_traffic destination_total(const struct bucket_key *key)
+{
+	int cpus = libbpf_num_possible_cpus();
+	struct dst_traffic values[cpus > 0 ? cpus : 1], total = { 0 };
+
+	if (bpf_map_lookup_elem(destinations_map, key, values))
+		return total;
+	for (int i = 0; i < cpus; i++) {
+		total.packets += values[i].packets;
+		total.bytes += values[i].bytes;
+		for (int class = 0; class < DST_CLASSES; class++)
+			total.class_bytes[class] += values[i].class_bytes[class];
+		if (values[i].amp_port)
+			total.amp_port = values[i].amp_port;
+	}
+	return total;
+}
+
+static void test_destinations_count_what_arrives_by_class(void)
+{
+	struct bucket_key key = { 0 };
+	__u32 addr = v4(HOST_ADDRESS), source = v4("198.18.203.1"), ntp = 123;
+	__u8 on = 1, l4[64] = { 0 };
+	struct dst_traffic seen;
+	__u64 sum = 0;
+
+	reset_stages();
+	clear_map(destinations_map, sizeof(key));
+	key.addr[10] = key.addr[11] = 0xff;
+	memcpy(&key.addr[12], &addr, 4);
+	if (bpf_map_update_elem(amp_ports, &ntp, &on, BPF_ANY))
+		abort();
+
+	udp_v4(source, 5000, GAME_PORT, "x", 1);
+	CHECK(destination_total(&key).packets == 0);
+
+	push_stage(STAGE_FLAG_DESTINATIONS);
+	udp_v4(source, 5000, GAME_PORT, "x", 1);
+	/* Dropped here, but the link carried it all the same. */
+	CHECK(udp_v4(source, 123, 443, "x", 1) == XDP_DROP_RESULT);
+	tcp_v4(source, 443, TCP_SYN, NULL, 0);
+	tcp_v4(source, 443, TCP_ACK, NULL, 0);
+	send_v4(source, 1, l4, 8, NO_FRAGMENT);
+	send_v4(source, 17, l4, 16, htons(0x2000));
+	send_v4(source, 47, l4, 16, NO_FRAGMENT);
+
+	seen = destination_total(&key);
+	CHECK(seen.packets == 7);
+	CHECK(seen.amp_port == 123);
+	for (int class = 0; class < DST_CLASSES; class++) {
+		CHECK(seen.class_bytes[class] > 0);
+		sum += seen.class_bytes[class];
+	}
+	CHECK(sum == seen.bytes);
+	clear_map(destinations_map, sizeof(key));
+	reset_stages();
+}
+
+static __u64 fuzz_state;
+
+static __u32 fuzz_below(__u32 limit)
+{
+	fuzz_state ^= fuzz_state << 13;
+	fuzz_state ^= fuzz_state >> 7;
+	fuzz_state ^= fuzz_state << 17;
+	return (__u32)(fuzz_state >> 33) % limit;
+}
+
+/* A packet for one of the declared services, with what often starts one of its messages. */
+static void fuzz_frame(struct frame *f, __u32 source4, struct in6_addr source6)
+{
+	static const __u8 protocols[] = { 6, 6, 6, 17, 17, 17, 17, 1, 58, 47 };
+	static const __u8 starts[][8] = {
+		{ 0xff, 0xff, 0xff, 0xff, 0x54, 'S', 'o', 'u' }, { 0x16, 3, 1, 2, 0, 1, 0, 1 },
+		{ 'G', 'E', 'T', ' ', '/', ' ', 'H', 'T' },      { 0xc0, 0, 0, 0, 1, 8, 1, 2 },
+		{ 0x10, 0, 0xff, 0xff, 0xfe, 9, 'l', 'o' },      { 0, 1, 0, 8, 0x21, 0x12, 0xa4, 0x42 },
+		{ 1, 0, 0, 0, 0, 0, 0, 0 },                      { 0x12, 0x34, 1, 0, 0, 1, 0, 0 },
+	};
+	__u8 l4[1400], proto = protocols[fuzz_below(sizeof(protocols))];
+	__u8 chain[24] = { proto, 0 };
+	__u32 size = 8 + fuzz_below(fuzz_below(4) ? 100 : 1300);
+	__u32 header = proto == 6 ? 20 : 8;
+	__u16 port = htons((__u16)(2000 + fuzz_below(SERVICE_KINDS)));
+
+	for (__u32 i = 0; i < size; i++)
+		l4[i] = (__u8)fuzz_below(256);
+	if (proto == 6 || proto == 17)
+		memcpy(&l4[2], &port, sizeof(port));
+	if (proto == 6 && size >= 20) {
+		static const __u8 flags[] = { TCP_SYN, TCP_SYN, TCP_ACK, TCP_PSH | TCP_ACK, TCP_RST };
+
+		l4[12] = (__u8)((5 + fuzz_below(4)) << 4);
+		l4[13] = flags[fuzz_below(sizeof(flags))];
+	}
+	if (proto == 17) {
+		__u16 length = htons((__u16)size);
+
+		memcpy(&l4[4], &length, sizeof(length));
+	}
+	if (size >= header + 8 && fuzz_below(3))
+		memcpy(&l4[header], starts[fuzz_below(8)], 8);
+
+	frame_ether(f, 0);
+	if (!fuzz_below(8)) {
+		__u16 tag[2] = { htons(5), 0 };
+
+		f->bytes[12] = 0x81;
+		frame_put(f, tag, sizeof(tag));
+	}
+	__u16 type = htons(fuzz_below(2) ? ETH_P_IP : ETH_P_IPV6);
+
+	memcpy(&f->bytes[f->size - 2], &type, sizeof(type));
+	if (type == htons(ETH_P_IP)) {
+		frame_v4(f, source4, proto, l4, size, fuzz_below(8) ? NO_FRAGMENT : (__u16)fuzz_below(65536));
+	} else {
+		static const __u8 kinds[] = { NEXT_HOPOPTS, NEXT_ROUTING, NEXT_FRAGMENT, NEXT_DSTOPTS };
+		__u32 extension = fuzz_below(4) ? 0 : 8 * (1 + fuzz_below(3));
+
+		chain[1] = extension ? (__u8)(extension / 8 - 1) : 0;
+		frame_v6(f, source6, extension ? kinds[fuzz_below(4)] : proto, chain, extension, l4, size);
+	}
+}
+
+/* Changes up to four bytes and sometimes the length, but never where the source is read. */
+static void fuzz_mutate(struct frame *f, int keep_source)
+{
+	__u32 ip = f->bytes[12] == 0x81 ? 18 : 14;
+	int six = f->bytes[ip - 2] == 0x86;
+	__u32 source = ip + (six ? 8 : 12), source_end = source + (six ? 16 : 4);
+
+	for (__u32 count = fuzz_below(5); count; count--) {
+		__u32 at = fuzz_below(4) ? ip + fuzz_below(64) : fuzz_below(f->size);
+
+		if (at >= f->size)
+			continue;
+		if (keep_source && (at < ip || at == ip || (at >= source && at < source_end)))
+			continue;
+		f->bytes[at] = fuzz_below(2) ? (__u8)fuzz_below(256) : f->bytes[at] ^ (__u8)(1 << fuzz_below(8));
+	}
+	if (!fuzz_below(8))
+		f->size = 14 + fuzz_below(f->size - 13);
+}
+
+static int fuzz_failed(const char *what, const struct frame *f, int verdict)
+{
+	printf("fuzz: %s (verdict %d):", what, verdict);
+	for (__u32 i = 0; i < f->size && i < 160; i++)
+		printf("%s%02x", i % 4 ? "" : " ", f->bytes[i]);
+	puts("");
+	return 1;
+}
+
+/* DATAPATH_FUZZ_FRAMES sends more, DATAPATH_FUZZ_SEED others. */
+static void test_random_packets_break_no_promise(void)
+{
+	static const char *const what[] = { "defaults", "every stage" };
+	const char *raw = getenv("DATAPATH_FUZZ_FRAMES"), *seed = getenv("DATAPATH_FUZZ_SEED");
+	__u32 frames = raw ? (__u32)atoi(raw) : 100000;
+	struct xdp_proto_config meter = { .rate_milli = 1000 * 1000, .burst = 1000 };
+	struct xdp_service_config service = { .rate_milli = 1000 * 1000, .burst = 1000 };
+	__u32 passed = 0, answered = 0;
+	struct frame f, out;
+
+	for (int stages = 0; stages < 2; stages++) {
+		int failed = 0;
+
+		fuzz_state = 0x9e3779b97f4a7c15ULL + (seed ? strtoull(seed, NULL, 0) : 0);
+		reset_limits();
+		reset_stages();
+		if (stages) {
+			for (__u32 kind = 1; kind < SERVICE_KINDS; kind++) {
+				if (kind < PROTO_KINDS)
+					declare(2000 + kind, kind, kind != PROTO_SSH && kind != PROTO_FTP, &meter);
+				else
+					declare_service(2000 + kind, kind, kind != SERVICE_MINECRAFT &&
+							(kind < SERVICE_TLS || kind > SERVICE_RDP), &service);
+			}
+			target_whole_host();
+			put_local(HOST_ADDRESS);
+			push_stage(0x7f);
+			reset_synproxy();
+			for (__u32 kind = SERVICE_TLS; kind <= SERVICE_RDP; kind++)
+				list_port(2000 + kind, 1);
+		}
+		put_ban4(v4("198.18.250.1"), 0, PRESET_DITCHDDOS);
+		put_ban6(v6("2001:db8:fa:1::1"), 0, PRESET_DITCHDDOS);
+		for (__u32 i = 0; i < frames && failed < 5; i++) {
+			int banned = !fuzz_below(4), verdict;
+			struct in6_addr six = v6("2001:db8:fb::1");
+
+			six.s6_addr[7] = (__u8)fuzz_below(256);
+			fuzz_frame(&f, banned ? v4("198.18.250.1") : htonl(0xc612fb00U + fuzz_below(256)),
+				   banned ? v6("2001:db8:fa:1::1") : six);
+			fuzz_mutate(&f, banned);
+			verdict = run_out(&f, &out);
+			/* The note for the tc program comes out ahead of the packet, which it does not touch. */
+			if (verdict == XDP_PASS_RESULT && out.size == f.size + 4) {
+				out.size -= 4;
+				memmove(out.bytes, out.bytes + 4, out.size);
+			}
+			passed += verdict == XDP_PASS_RESULT;
+			answered += verdict == XDP_TX_RESULT;
+			if (verdict != XDP_PASS_RESULT && verdict != XDP_DROP_RESULT && verdict != XDP_TX_RESULT)
+				failed += fuzz_failed("no verdict", &f, verdict);
+			else if (verdict == XDP_PASS_RESULT &&
+				 (out.size != f.size || memcmp(out.bytes, f.bytes, f.size)))
+				failed += fuzz_failed("a packet that passes was changed", &f, verdict);
+			else if (banned && verdict != XDP_DROP_RESULT)
+				failed += fuzz_failed("a banned source got through", &f, verdict);
+		}
+		printf("fuzz with %s: %u frames, %u passed, %u answered\n", what[stages], frames, passed, answered);
+		CHECK(failed == 0);
+		CHECK(passed > frames / 100);
+		CHECK(!stages || answered > frames / 1000);
+		passed = answered = 0;
+	}
+	for (__u32 kind = SERVICE_TLS; kind <= SERVICE_RDP; kind++)
+		list_port(2000 + kind, 0);
+	stop_proxy();
+	reset_limits();
+	reset_stages();
+}
+
 static void test_stages(struct bpf_object *object)
 {
+	destinations_map = map_fd(object, "xdp_destinations");
 	stage_map = map_fd(object, "xdp_stage_config");
 	targets_map = map_fd(object, "xdp_targets");
 	profiles_map = map_fd(object, "xdp_profiles");
@@ -1348,6 +1572,8 @@ static void test_stages(struct bpf_object *object)
 	test_a_forged_syn_does_not_stall_a_connection();
 	test_an_ipv6_length_of_zero_is_the_frame();
 	test_a_pass_set_does_not_open_the_firewall();
+	test_destinations_count_what_arrives_by_class();
+	test_random_packets_break_no_promise();
 	/* Last: it takes the programs out of the array. */
 	test_a_missing_stage_leaves_the_verdict();
 }

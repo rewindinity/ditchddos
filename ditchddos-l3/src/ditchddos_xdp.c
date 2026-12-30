@@ -1043,6 +1043,7 @@ static const char *const sized_maps[] = {
 	"xdp_bucket_synproxy",	"xdp_syn_validated",	"xdp_syn_validated_v4", "xdp_syn_validated_nets",
 	"xdp_strikes",		"xdp_bucket_proto",
 	"xdp_tcp_flows",	"xdp_tcp_half",		"xdp_service_pending",
+	"xdp_destinations",
 };
 
 /*
@@ -1679,7 +1680,7 @@ static void pin_program(struct bpf_program *program)
 	if (unlink(path) && errno != ENOENT)
 		fprintf(stderr, "ditchddos-xdp: replacing %s: %s\n", path, strerror(errno));
 	if (bpf_program__pin(program, path))
-		fprintf(stderr, "ditchddos-xdp: pinning %s (the self-test needs it): %s\n", path,
+		fprintf(stderr, "ditchddos-xdp: pinning %s (the rule test needs it): %s\n", path,
 			strerror(errno));
 }
 

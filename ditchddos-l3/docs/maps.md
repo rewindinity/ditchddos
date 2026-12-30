@@ -58,6 +58,7 @@ drop counter in `xdp_stats`.
 | `xdp_signatures`                   | array         | slot            | `struct xdp_signature` |
 | `xdp_signature_stats`              | per-CPU array | slot            | packets that matched |
 | `xdp_samples`, `xdp_sample_budget` | ring buffer, array | —          | packet samples for L7, 512 KB, and their rate |
+| `xdp_destinations`                 | per-CPU LRU hash | destination address, IPv4 as `::ffff:a.b.c.d` | `struct dst_traffic`: packets and bytes that arrived, by class, while L7 asks for it |
 
 The TC programs are pinned as `tc_in_IFACE` and `tc_eg_IFACE` next to `link_IFACE`. Pins from
 before the SYN proxy lack its maps: `attach` creates and seeds them, and L7 reports them missing

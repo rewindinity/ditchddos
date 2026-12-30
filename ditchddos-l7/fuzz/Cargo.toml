@@ -1,0 +1,28 @@
+[package]
+name = "ditchddos-l7-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# On its own, so that the release build never sees libFuzzer.
+[workspace]
+
+[dependencies]
+ditchddos-l7 = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "fuzz"
+path = "src/main.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+opt-level = 2
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
