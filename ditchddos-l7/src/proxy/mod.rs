@@ -1,10 +1,11 @@
 pub mod body_limit;
+pub(crate) mod grpc;
 pub mod pool;
 mod upstream;
 pub mod websocket;
 
 use crate::adaptive::{Admission, HeldBack};
-use crate::config::{AccessMode, DomainLimits, DomainMode, ProxyConfig};
+use crate::config::{AccessMode, DomainConfig, DomainLimits, DomainMode, ProxyConfig};
 use crate::error_pages::{RayId, mark_rejected};
 use crate::metrics::{BackendErrorKind, DomainMetrics};
 use crate::server::handler::{
@@ -43,9 +44,9 @@ pub use pool::{
     UpstreamOrigin as BackendOrigin, UpstreamPool as BackendPool, UpstreamScheme as BackendScheme,
     UpstreamTls as BackendTls,
 };
-pub(crate) use upstream::{Routing, UpstreamSlot};
 use upstream::Upstreams;
 pub use upstream::{BackendState, DomainUpstreams, UpstreamHealth, validate_upstream};
+pub(crate) use upstream::{Routing, UpstreamSlot};
 pub use websocket::{
     ClientWsFrameInspector as WsFrameInspector, WsConnectionGuard as ActiveWsGuard,
     WsConnectionTracker as ActiveWsTracker, WsFrameViolation as WebSocketFrameViolation,
@@ -177,6 +178,9 @@ pub enum ProxyError {
     #[error("upstream HTTP protocol error: {0}")]
     UpstreamHttp(#[source] hyper::Error),
 
+    #[error("the backend does not offer HTTP/2, which gRPC needs")]
+    NoHttp2,
+
     #[error("the node has no file descriptor left for another backend connection")]
     NoDescriptor,
 }
@@ -287,6 +291,21 @@ impl ReverseProxy {
         &self.ws_tracker
     }
 
+    /// The backends of a domain, built once per configuration.
+    fn routing<'a>(
+        &self,
+        domain: &DomainConfig,
+        proxy: &ProxyConfig,
+        runtime: &'a crate::server::runtime::DomainRuntime,
+    ) -> Result<Cow<'a, Arc<Routing>>, ProxyError> {
+        if let Some(routing) = runtime.upstreams.get(&self.upstreams) {
+            return Ok(Cow::Borrowed(routing));
+        }
+        let built = self.upstreams.routing(&domain.domain, proxy)?;
+        runtime.upstreams.set(&self.upstreams, Arc::clone(&built));
+        Ok(Cow::Owned(built))
+    }
+
     pub async fn forward(
         &self,
         mut req: Request<ReqBody>,
@@ -306,18 +325,9 @@ impl ReverseProxy {
             }
         };
 
-        let domain = domain_cfg.domain.as_str();
-        let built;
-        let routing = match runtime.upstreams.get(&self.upstreams) {
-            Some(routing) => routing,
-            None => {
-                built = match self.upstreams.routing(domain, proxy_cfg) {
-                    Ok(routing) => routing,
-                    Err(err) => return backend_failed(stats, &err),
-                };
-                runtime.upstreams.set(&self.upstreams, Arc::clone(&built));
-                &built
-            }
+        let routing = match self.routing(domain_cfg, proxy_cfg, runtime) {
+            Ok(routing) => routing,
+            Err(err) => return backend_failed(stats, &err),
         };
         let picked = if proxy_cfg.routes.is_empty() {
             routing.pick("")
@@ -1154,6 +1164,7 @@ pub(crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody> {
         | ProxyError::InvalidTlsServerName { .. }
         | ProxyError::UpstreamTlsConfig(_)
         | ProxyError::ConnectIo(_)
+        | ProxyError::NoHttp2
         | ProxyError::UpstreamHttp(_) => {
             plain_status_response(StatusCode::BAD_GATEWAY, "Bad Gateway\n")
         }
@@ -1443,6 +1454,8 @@ mod tests {
             headers: HeadersConfig::default(),
             redirects: Vec::new(),
             waiting_room: Default::default(),
+            grpc: Default::default(),
+            rule_tests: Vec::new(),
         });
         let ctx = RequestContext::new(
             Arc::new(ConnectionMetadata::plaintext(

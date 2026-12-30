@@ -20,6 +20,7 @@ pub mod export;
 pub mod feeds;
 #[cfg(any(test, fuzzing))]
 pub mod fuzzing;
+pub mod graphql;
 pub mod i18n;
 pub mod ipset;
 pub mod layout;
@@ -32,6 +33,7 @@ pub mod optimization;
 pub mod panel;
 pub mod postgres_tls;
 pub mod proxy;
+pub mod replay;
 pub(crate) mod rule_test;
 pub mod server;
 pub mod setup;

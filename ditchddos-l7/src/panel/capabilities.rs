@@ -39,6 +39,16 @@ impl Panel {
                 Ok(query) => reply(self.test_rules(query, grant).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
+            (&Method::GET, ["rules", "tests"]) => reply(self.all_rule_tests(grant).await),
+            (&Method::PUT, ["rules", "tests", name]) => match super::api::config_body(req).await {
+                Ok(tests) => reply(self.put_rule_tests(name, tests, grant).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["rules", "sample"]) => reply(Ok::<_, Refusal>(self.traffic_sample())),
+            (&Method::PUT, ["rules", "sample"]) => match super::api::config_body(req).await {
+                Ok(settings) => reply(self.put_traffic_sample(settings).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             (&Method::GET, ["signatures"]) => reply(Ok::<_, Refusal>(
                 crate::waf::signatures::global()
                     .list()

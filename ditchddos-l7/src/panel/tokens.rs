@@ -224,7 +224,12 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
         ("PUT", ["defense", "settings"]) => Needs(System, Write),
         ("GET", ["xdp"] | ["xdp", "drops" | "firewall" | "shield"]) => Needs(Xdp, Read),
         ("GET", ["xdp", "captures", ..]) => Needs(Captures, Read),
-        ("POST", ["rules", "test"]) => Needs(Domains, Read),
+        ("POST", ["rules", "test"])
+        | ("GET", ["rules", "tests" | "sample"])
+        // It answers with what a change would do and stores nothing.
+        | ("POST", ["domains", _, "preview"]) => Needs(Domains, Read),
+        ("PUT", ["rules", "tests", _]) => Needs(Domains, Write),
+        ("PUT", ["rules", "sample"]) => Needs(Settings, Write),
         ("POST", ["xdp", "captures"]) | ("DELETE", ["xdp", "captures", _]) => {
             Needs(Captures, Write)
         }
@@ -360,7 +365,8 @@ fn domain_refusal(
     match (method.as_str(), parts) {
         ("GET", ["token"]) | ("GET" | "POST", ["domains"]) => None,
         // The handler knows the domain, which is in the body.
-        ("POST", ["rules", "test"]) => None,
+        ("POST", ["rules", "test"]) | ("GET", ["rules", "tests" | "sample"]) => None,
+        ("PUT", ["rules", "tests", name]) => (!grant.covers(name)).then(|| outside(name)),
         (_, ["domains", name, ..]) => (!grant.covers(name)).then(|| outside(name)),
         ("GET", ["analytics" | "logs"]) => {
             match query_param(uri, "domain").filter(|domain| !domain.is_empty()) {

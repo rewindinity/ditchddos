@@ -30,6 +30,7 @@ shared with every node, since each WAF node detects attacks for itself.
 | `link_saturated` | The network link is filling up or full, and once when it has room again |
 | `upstream_mitigation` | A request to the provider was suggested, started, ended or failed |
 | `escalation` | An attack still gets through on the last steps of `defense.escalation` |
+| `ha_changed` | An address of `ha.vrrp` moved to another node, or none or several nodes hold it |
 
 ## `GET /api/notifications`
 

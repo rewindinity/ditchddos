@@ -18,8 +18,10 @@ DitchDDoS has two layers with their own documentation, and this folder for the s
 | Installing, updating, packages, releases | [installing.md](../ditchddos-l7/docs/installing.md), [upgrade-notes.md](../ditchddos-l7/docs/upgrade-notes.md) |
 | First-run setup | [setup.md](../ditchddos-l7/docs/setup.md) |
 | `config.json` reference | [configuration.md](../ditchddos-l7/docs/configuration.md) |
-| WAF layers and rules | [waf.md](../ditchddos-l7/docs/waf.md) |
+| WAF layers and rules, GraphQL, gRPC, rule tests | [waf.md](../ditchddos-l7/docs/waf.md) |
 | Under Attack mode | [under-attack.md](../ditchddos-l7/docs/under-attack.md) |
+| Link, provider mitigation (BGP, API, DNS), escalation, shared bans | [attack-response.md](../ditchddos-l7/docs/attack-response.md) |
+| High availability: shared address, anycast | [high-availability.md](../ditchddos-l7/docs/high-availability.md) |
 | Cache and compression | [cache.md](../ditchddos-l7/docs/cache.md) |
 | Feeds, country and ASN sets | [feeds.md](../ditchddos-l7/docs/feeds.md) |
 | Controlling XDP from L7 | [xdp.md](../ditchddos-l7/docs/xdp.md) |
@@ -34,7 +36,7 @@ DitchDDoS has two layers with their own documentation, and this folder for the s
 lists every category (statistics, domains, WAF, bans, XDP, backups, ...); tokens and permissions
 are in [authentication.md](../ditchddos-l7/docs/api/authentication.md) and
 [permissions.md](../ditchddos-l7/docs/api/permissions.md). The complete machine-readable
-description of all 200 routes (panel, cluster workers, setup) is
+description of all 217 routes (panel, cluster workers, setup) is
 [`openapi.yaml`](../ditchddos-l7/docs/api/openapi.yaml), generated from the code and those pages.
 
 ## L3: XDP filter ([`ditchddos-l3/docs/`](../ditchddos-l3/docs/))

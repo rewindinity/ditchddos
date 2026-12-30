@@ -35,7 +35,7 @@ pub(super) fn media_types(headers: &HeaderMap) -> impl Iterator<Item = (&[u8], &
 }
 
 /// Whether the body is compressed, so that its bytes say nothing about what the backend will read.
-pub(super) fn is_encoded(headers: &HeaderMap) -> bool {
+pub(crate) fn is_encoded(headers: &HeaderMap) -> bool {
     headers
         .get_all(http::header::CONTENT_ENCODING)
         .iter()

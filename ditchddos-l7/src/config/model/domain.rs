@@ -29,6 +29,11 @@ pub struct DomainConfig {
     pub redirects: Vec<RedirectRule>,
     #[serde(default, skip_serializing_if = "WaitingRoomConfig::is_default")]
     pub waiting_room: WaitingRoomConfig,
+    #[serde(default, skip_serializing_if = "crate::config::GrpcConfig::is_default")]
+    pub grpc: crate::config::GrpcConfig,
+    /// Requests with the answer they must get. Saving the domain in the panel runs them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_tests: Vec<crate::config::RuleTestCase>,
     /// Who may reach the domain at all.
     #[serde(
         default,

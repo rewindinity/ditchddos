@@ -172,3 +172,40 @@ fn a_server_without_a_setup_says_how_to_finish_it() {
         "asking for the status writes nothing"
     );
 }
+
+#[test]
+fn a_drained_node_says_so_and_stays_drained_after_a_restart() {
+    let tmp = TempDir::new().expect("tempdir");
+    let base = tmp.path();
+    fs::write(
+        base.join("config.json"),
+        r#"{ "setup_completed": true,
+             "role": { "mode": "waf-only", "xdp": false },
+             "listeners": { "http_bind": "127.0.0.1:0", "https_bind": "127.0.0.1:0" },
+             "ha": { "vrrp": { "addresses": ["127.0.0.1/8", "203.0.113.10/24"],
+                 "interface": "eth0", "router_id": 51, "priority": 150,
+                 "peers": ["10.0.0.2"], "source": "10.0.0.1" } } }"#,
+    )
+    .expect("config");
+    assert!(
+        succeeds(base, &["ha", "keepalived"]).contains("203.0.113.10/24"),
+        "without a running node"
+    );
+    fails(base, &["ha", "check"]);
+
+    let (node, _) = start(base);
+    succeeds(base, &["ha", "check"]);
+    let status = succeeds(base, &["ha", "status"]);
+    assert!(
+        status.contains("127.0.0.1  held here") && status.contains("203.0.113.10  elsewhere"),
+        "{status}"
+    );
+    succeeds(base, &["ha", "drain"]);
+    assert!(fails(base, &["ha", "check"]).contains("drained"));
+
+    drop(node);
+    let (_node, _) = start(base);
+    assert!(fails(base, &["ha", "check"]).contains("drained"));
+    succeeds(base, &["ha", "resume"]);
+    succeeds(base, &["ha", "check"]);
+}

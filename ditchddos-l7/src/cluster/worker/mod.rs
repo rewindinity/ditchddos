@@ -3,6 +3,7 @@ mod certs;
 mod defense;
 mod feeds;
 mod node;
+mod replay;
 mod router;
 mod sync;
 mod xdp;

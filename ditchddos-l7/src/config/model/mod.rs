@@ -110,6 +110,10 @@ pub struct DitchConfig {
     pub repeat_bans: super::RepeatBansConfig,
     #[serde(skip_serializing_if = "super::DefenseConfig::is_default")]
     pub defense: super::DefenseConfig,
+    #[serde(skip_serializing_if = "super::HaConfig::is_default")]
+    pub ha: super::HaConfig,
+    #[serde(skip_serializing_if = "super::TrafficSampleConfig::is_default")]
+    pub traffic_sample: super::TrafficSampleConfig,
     /// Of challenge and error pages: `auto` follows the visitor's `Accept-Language`. A domain may
     /// set `challenge.page_language`.
     pub page_language: String,
@@ -170,6 +174,7 @@ impl DitchConfig {
                 upstream: local.defense.upstream.clone(),
                 ..self.defense
             },
+            ha: local.ha.clone(),
             event_export: local.event_export.clone(),
             xdp: XdpConfig {
                 bpf_pin_dir: local.xdp.bpf_pin_dir.clone(),
@@ -256,6 +261,8 @@ impl Default for DitchConfig {
             adaptive: super::AdaptiveConfig::default(),
             pentest_guard: super::PentestGuardConfig::default(),
             repeat_bans: super::RepeatBansConfig::default(),
+            ha: super::HaConfig::default(),
+            traffic_sample: super::TrafficSampleConfig::default(),
             defense: super::DefenseConfig::default(),
             page_language: crate::i18n::AUTO.to_owned(),
             ja4_tool_fingerprints: Vec::new(),

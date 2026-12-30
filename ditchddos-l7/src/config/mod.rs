@@ -100,12 +100,16 @@ pub mod export;
 pub mod expr;
 pub mod feeds;
 pub mod firewall;
+mod graphql;
+mod grpc;
+mod ha;
 pub mod login;
 pub mod model;
 mod notify;
 pub mod panel;
 mod pentest;
 pub mod postgres;
+mod rule_tests;
 mod shield;
 pub mod streams;
 pub mod sync;
@@ -140,12 +144,16 @@ pub use export::*;
 pub use expr::*;
 pub use feeds::*;
 pub use firewall::*;
+pub use graphql::*;
+pub use grpc::*;
+pub use ha::*;
 pub use login::*;
 pub use model::*;
 pub use notify::*;
 pub use panel::*;
 pub use pentest::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};
+pub use rule_tests::*;
 pub use shield::*;
 pub use streams::*;
 pub use sync::{
@@ -780,6 +788,8 @@ mod tests {
             headers: HeadersConfig::default(),
             redirects: Vec::new(),
             waiting_room: Default::default(),
+            grpc: Default::default(),
+            rule_tests: Vec::new(),
         });
 
         engine.save(updated).await.expect("atomic save succeeds");

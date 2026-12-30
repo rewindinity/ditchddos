@@ -25,6 +25,8 @@ fn config(auto: bool) -> DitchConfig {
             headers: Default::default(),
             redirects: Vec::new(),
             waiting_room: Default::default(),
+            grpc: Default::default(),
+            rule_tests: Vec::new(),
         };
         domain.waf.rate_limit.soft_limit_requests = 100;
         domain.waf.rate_limit.hard_limit_requests = 300;

@@ -6,6 +6,7 @@
 #
 #   BIRD_DIR=DIR    holds `bird` and `birdc` 2 or 3 (default: from PATH)
 #   GOBGP_DIR=DIR   holds `gobgpd` and `gobgp`; without it those checks are skipped
+#   KEEPALIVED_DIR=DIR holds `keepalived`; without it the VRRP takeover is skipped
 #   PROFILE=release tests the release binary, which takes minutes to build (default: debug)
 #   ONLY=a,b        runs only these scenarios of bgp-lab-guest.py
 #   LAB_LOGS=DIR    keeps the console and the logs of the guest's programs
@@ -33,8 +34,11 @@ mkdir -p "$bin"
 cp -L "$l7/target/$profile/ditchddos" "$l7/target/$profile/examples/loadgen" \
 	"$l3/build/ditchddos-xdp" "$l3/build/ditchddos_kern.o" "$bird_dir"/{bird,birdc} "$bin/"
 [ -z "${GOBGP_DIR:-}" ] || cp -L "$GOBGP_DIR"/{gobgp,gobgpd} "$bin/"
+[ -z "${KEEPALIVED_DIR:-}" ] || cp -L "$KEEPALIVED_DIR/keepalived" "$bin/"
 cat >"$work/guest.sh" <<'GUEST'
-modprobe -a veth pktgen sch_tbf sch_prio cls_u32 nf_tables nft_limit
+# keepalived runs no check from a path that others than root own.
+chown 0:0 / /opt; chown -R 0:0 /opt/ditchddos
+modprobe -a veth bridge pktgen sch_tbf sch_prio cls_u32 nf_tables nft_limit
 python3 -u /opt/ditchddos/test/lab.py
 GUEST
 stage_test_unit "$work/lab" "$work/guest.sh"

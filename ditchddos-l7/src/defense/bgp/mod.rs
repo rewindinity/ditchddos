@@ -55,6 +55,11 @@ pub struct FlowRule {
 #[serde(rename_all = "snake_case")]
 pub enum Route {
     Blackhole(IpNetwork),
+    /// Brings the traffic for a network to this node, for as long as it works.
+    Serve {
+        network: IpNetwork,
+        next_hop: std::net::IpAddr,
+    },
     /// Lets a narrower destination through ahead of a rule for the network around it: routers apply
     /// the rule with the most specific destination first and stop there (RFC 8955, 5.1 and 7.3).
     /// Ordered before `Flow`, so that it is announced first and withdrawn last.
@@ -91,8 +96,16 @@ impl Route {
     #[must_use]
     pub const fn family(&self) -> Family {
         match self {
-            Self::Blackhole(IpNetwork::V4(_)) => Family::Ipv4,
-            Self::Blackhole(IpNetwork::V6(_)) => Family::Ipv6,
+            Self::Serve {
+                network: IpNetwork::V4(_),
+                ..
+            }
+            | Self::Blackhole(IpNetwork::V4(_)) => Family::Ipv4,
+            Self::Serve {
+                network: IpNetwork::V6(_),
+                ..
+            }
+            | Self::Blackhole(IpNetwork::V6(_)) => Family::Ipv6,
             Self::Pass(rule) | Self::Flow(rule) => match rule.destination {
                 IpNetwork::V4(_) => Family::FlowspecV4,
                 IpNetwork::V6(_) => Family::FlowspecV6,

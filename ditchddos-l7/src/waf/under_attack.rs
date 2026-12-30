@@ -199,6 +199,10 @@ impl UnderAttackGate {
         self.bypass_paths
             .iter()
             .any(|matcher| matcher.matches(&request.path.normalized))
+            || request
+                .ctx
+                .domain()
+                .is_some_and(|domain| crate::proxy::grpc::is_known_call(request.req, domain))
     }
 
     pub(super) fn is_exempt(&self, request: &WafRequest<'_>) -> bool {

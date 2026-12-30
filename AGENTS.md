@@ -86,6 +86,9 @@ Layer-specific notes: [ditchddos-l3/AGENTS.md](ditchddos-l3/AGENTS.md),
 | Under Attack mode | `under_attack/mod.rs` | |
 | Attack response (link, carpet bombing, escalation, provider, shared bans) | `defense/mod.rs` (one tick a second), `defense/{link,carpet,escalation,mitigation,http,shared_bans}.rs`, `defense/bgp/` (announcing-only speaker) | config `config/defense.rs`, counters `xdp/destinations.rs`, panel `panel/defense.rs` + `js/views/defense.js`, relay `cluster/manager/relay.rs` |
 | Rule test (what the filters would do with a described request) | `rule_test.rs`, panel `panel/rule_test.rs` + `js/views/ruletest.js`, one SYN through XDP `xdp/probe.rs` | runs as a dry run (`RequestContext::is_dry_run`): WAF code that counts, logs or bans has to respect it |
+| Saved rule tests, change preview on recent traffic | `replay.rs` (RAM sample, `begin`/`finish` in `server/handler.rs`), `config/rule_tests.rs`, panel `panel/rule_checks.rs` + `js/views/domain/impact.js`, worker `cluster/worker/replay.rs` | secrets are redacted before anything is kept |
+| GraphQL limits, gRPC proxying | `graphql/{mod,query}.rs`, `proxy/grpc.rs` (`grpc_stream` in `proxy/pool.rs`) | config `config/{graphql,grpc}.rs`, panel `js/views/domain/protocols.js` |
+| High availability (VRRP via keepalived, anycast, drain) | `defense/ha.rs`, config `config/ha.rs`, CLI `ditchddos ha` in `operate.rs`, alerts `notify/notifier/alerts/ha.rs` | lab scenarios `vrrp`, `anycast` |
 | Fuzz targets | `fuzzing.rs` (`TARGETS`), runner `fuzz/` | a new parser of outside input gets a target and a seed |
 | XDP control from L7 | `xdp/{mod,manager,synproxy,quic,offload,sys}.rs`, `xdp/maps/` | raw bpf() in `sys.rs`; `maps/`: `abi` (ABI mirrors, constants), `bans`, `cidr`, `limits` (presets, limits, guard), `proxy` (SYN proxy, QUIC), `stats`, `control` (`XdpControl`); `XdpMaps` in `maps/mod.rs` |
 | Telemetry (PostgreSQL) | `telemetry/{mod,worker,store,aggregate,event}.rs` | |

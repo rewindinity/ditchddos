@@ -4253,6 +4253,11 @@ const ROUTE_MATRIX: &[(Method, &str)] = &[
     (Method::POST, "/api/domains/a.example/api/openapi"),
     (Method::POST, "/api/domains/a.example/api/keys"),
     (Method::POST, "/api/rules/test"),
+    (Method::GET, "/api/rules/tests"),
+    (Method::PUT, "/api/rules/tests/a.example"),
+    (Method::GET, "/api/rules/sample"),
+    (Method::PUT, "/api/rules/sample"),
+    (Method::POST, "/api/domains/a.example/preview"),
     (Method::GET, "/api/signatures"),
     (Method::POST, "/api/signatures/a.example/sig1/enforce"),
     (Method::DELETE, "/api/signatures/a.example/sig1"),
@@ -4773,5 +4778,116 @@ async fn the_rule_test_answers_without_leaving_a_trace() {
             );
         }
     }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_change_that_breaks_a_saved_rule_test_has_to_be_confirmed() {
+    let harness = start(|config| {
+        config.domains = ["a.example", "b.example"]
+            .map(|name| {
+                serde_json::from_value(json!({
+                    "domain": name,
+                    "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:8080" },
+                }))
+                .expect("domain")
+            })
+            .into();
+    })
+    .await;
+    let session = harness.login().await;
+    let send = |method: Method, path: &'static str, body: serde_json::Value| {
+        let (harness, session) = (&harness, &session);
+        async move { harness.post_json(method, path, &body, session).await }
+    };
+    let agent = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+    let case = |name: &str, expect: &str, ip: &str| json!({ "name": name, "expect": expect, "client_ip": ip, "path": "/", "headers": [["user-agent", agent]] });
+
+    let saved = send(
+        Method::PUT,
+        "/api/rules/tests/a.example",
+        json!([
+            case("the office", "pass", "192.0.2.9"),
+            case("already wrong", "block", "198.51.100.1"),
+        ]),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    let results = saved.json()[0]["results"].clone();
+    assert_eq!(
+        (&results[0]["holds"], &results[1]["holds"]),
+        (&json!(true), &json!(false))
+    );
+
+    let nameless = send(
+        Method::PUT,
+        "/api/rules/tests/a.example",
+        json!([case("", "pass", "192.0.2.9")]),
+    )
+    .await;
+    assert_eq!(nameless.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let mut sample = send(Method::PUT, "/api/rules/sample", json!({ "enabled": true })).await;
+    assert_eq!(sample.status, StatusCode::OK, "{:?}", sample.body);
+    assert_eq!(sample.json()["settings"]["enabled"], true);
+
+    let view = harness
+        .send(Method::GET, "/api/domains/a.example", Vec::new(), &session)
+        .await
+        .json();
+    let mut changed = json!({ "domain": view["domain"], "revision": view["revision"] });
+    changed["domain"]["waf"]["ip_blacklist"] = json!(["192.0.2.0/24"]);
+
+    let preview = send(
+        Method::POST,
+        "/api/domains/a.example/preview",
+        changed.clone(),
+    )
+    .await;
+    assert_eq!(preview.status, StatusCode::OK, "{:?}", preview.body);
+    let preview = preview.json();
+    assert_eq!(preview["tests"][0]["broken"], true, "{preview}");
+    assert_eq!(preview["tests"][0]["rule"], "ip-blacklist");
+    assert_eq!(
+        preview["tests"][1]["broken"], false,
+        "it failed before the change too"
+    );
+    assert_eq!(preview["traffic"]["enabled"], true);
+
+    let refused = send(Method::PUT, "/api/domains/a.example", changed.clone()).await;
+    assert_eq!(refused.status, StatusCode::PRECONDITION_FAILED);
+    let message = refused.json()["error"].to_string();
+    assert!(
+        message.contains("the office") && !message.contains("already wrong"),
+        "{message}"
+    );
+    changed["ignore_rule_tests"] = json!(true);
+    let kept = send(Method::PUT, "/api/domains/a.example", changed).await;
+    assert_eq!(kept.status, StatusCode::OK, "{:?}", kept.body);
+
+    let (limited, _) = create_token(
+        &harness,
+        &session,
+        "limited",
+        json!({ "permissions": { "domains": "read" }, "domains": ["b.example"] }),
+    )
+    .await;
+    let limited = bearer(&limited);
+    let seen = harness
+        .send(Method::GET, "/api/rules/tests", Vec::new(), &limited)
+        .await;
+    assert_eq!(
+        seen.json(),
+        json!([]),
+        "tests of a domain outside the token"
+    );
+    sample = harness
+        .post_json(
+            Method::POST,
+            "/api/domains/a.example/preview",
+            &json!({ "domain": view["domain"], "revision": view["revision"] }),
+            &limited,
+        )
+        .await;
+    assert_eq!(sample.status, StatusCode::FORBIDDEN);
     harness.shutdown().await;
 }

@@ -42,6 +42,8 @@ const RULES = [
   ["under-attack", t("Under Attack mode"), "overview"],
   ["challenge", t("Challenge"), "challenge"],
   ["api-", t("API protection"), "api"],
+  ["graphql:", t("GraphQL query over the limits"), "api"],
+  ["grpc:", t("gRPC call refused"), "api"],
   ["access:", t("Access gate"), "access"],
   ["uptime-monitor", t("Uptime monitor"), "cache"],
 ];

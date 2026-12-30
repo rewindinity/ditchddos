@@ -16,6 +16,7 @@ use hyper::body::Incoming;
 use serde::Deserialize;
 use serde_json::json;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 /// A sandbox without scripts: a custom page is the administrator's HTML, shown inside the panel.
 const PREVIEW_POLICY: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; \
@@ -29,6 +30,71 @@ struct DomainUpdate {
     /// uses it, so a bad certificate never leaves a domain behind.
     #[serde(default)]
     certificate: Option<super::certificates::CertificateUpload>,
+    /// Saves although a saved test of the domain would no longer hold.
+    #[serde(default)]
+    ignore_rule_tests: bool,
+}
+
+/// Puts `replacement` where `name` is, with the secrets a form cannot send back.
+fn replace_domain(
+    config: &mut DitchConfig,
+    name: &str,
+    revision: Option<&str>,
+    mut replacement: DomainConfig,
+    rights: DomainRights,
+) -> Result<DomainConfig, Refusal> {
+    let index = find_domain_index(config, name)?;
+    let current = &config.domains[index];
+    if let Some(revision) = revision
+        && *revision != domain_revision(current)?
+    {
+        return Err(Refusal::new(
+            StatusCode::CONFLICT,
+            "someone else changed this domain; reload it and try again",
+        ));
+    }
+
+    // The secret never leaves the server, so a form cannot send it back.
+    replacement.challenge.turnstile_secret_key =
+        match replacement.challenge.turnstile_secret_key.take() {
+            None => current.challenge.turnstile_secret_key.clone(),
+            Some(key) if key.is_empty() => None,
+            some => some,
+        };
+
+    if let (
+        Some(crate::config::ApiAuth::Jwt { hs256_secret, .. }),
+        Some(crate::config::ApiAuth::Jwt {
+            hs256_secret: stored,
+            ..
+        }),
+    ) = (&mut replacement.waf.api.auth, &current.waf.api.auth)
+    {
+        match hs256_secret.as_deref() {
+            None => hs256_secret.clone_from(stored),
+            Some("") => *hs256_secret = None,
+            Some(_) => {}
+        }
+    }
+
+    let (oidc, stored) = (&mut replacement.access.oidc, &current.access.oidc);
+    match oidc.client_secret.as_deref() {
+        // Kept for another issuer, it would be sent to whoever the form named.
+        None if stored.client_secret.is_some()
+            && !oidc.issuer.is_empty()
+            && oidc.issuer != stored.issuer =>
+        {
+            return Err(Refusal::bad_request(
+                "enter the client secret again, since the issuer changed",
+            ));
+        }
+        None => oidc.client_secret.clone_from(&stored.client_secret),
+        Some("") => oidc.client_secret = None,
+        Some(_) => {}
+    }
+
+    place_domain(config, Some(index), replacement, rights)?;
+    Ok(config.domains[index].clone())
 }
 
 /// A domain's address-checked uptime monitor makes every Uptime set pass XDP for the whole node,
@@ -197,6 +263,9 @@ impl Panel {
             (&Method::GET, ["domains", name]) => reply(self.domain(name)),
             (&Method::POST, ["domains"]) => reply(self.create_domain(req, grant).await),
             (&Method::PUT, ["domains", name]) => reply(self.update_domain(name, req, grant).await),
+            (&Method::POST, ["domains", name, "preview"]) => {
+                reply(self.preview_domain(name, req, grant).await)
+            }
             (&Method::DELETE, ["domains", name]) => reply(self.delete_domain(name).await),
             (&Method::POST, ["domains", name, "purge"]) => {
                 reply(self.purge(name, req.into_body()).await)
@@ -342,66 +411,18 @@ impl Panel {
                 "a certificate for an existing domain goes to PUT /api/domains/{name}/certificate",
             ));
         }
-        let mut replacement = update.domain;
+        let mut replacement = update.domain.clone();
         replacement.domain = normalize_domain(&replacement.domain).into_owned();
         outside_token(grant, &replacement.domain)?;
 
         let rights = DomainRights::of(grant);
         let mut stored = None;
         let result = &mut stored;
+        self.check_rule_tests(name, &update, &replacement, rights)
+            .await?;
         self.edit_config(move |config| {
-            let index = find_domain_index(config, name)?;
-            let current = &config.domains[index];
-            if let Some(revision) = &update.revision
-                && *revision != domain_revision(current)?
-            {
-                return Err(Refusal::new(
-                    StatusCode::CONFLICT,
-                    "someone else changed this domain; reload it and try again",
-                ));
-            }
-
-            // The secret never leaves the server, so a form cannot send it back.
-            replacement.challenge.turnstile_secret_key =
-                match replacement.challenge.turnstile_secret_key.take() {
-                    None => current.challenge.turnstile_secret_key.clone(),
-                    Some(key) if key.is_empty() => None,
-                    some => some,
-                };
-
-            if let (
-                Some(crate::config::ApiAuth::Jwt { hs256_secret, .. }),
-                Some(crate::config::ApiAuth::Jwt {
-                    hs256_secret: stored,
-                    ..
-                }),
-            ) = (&mut replacement.waf.api.auth, &current.waf.api.auth)
-            {
-                match hs256_secret.as_deref() {
-                    None => hs256_secret.clone_from(stored),
-                    Some("") => *hs256_secret = None,
-                    Some(_) => {}
-                }
-            }
-
-            let (oidc, stored) = (&mut replacement.access.oidc, &current.access.oidc);
-            match oidc.client_secret.as_deref() {
-                // Kept for another issuer, it would be sent to whoever the form named.
-                None if stored.client_secret.is_some()
-                    && !oidc.issuer.is_empty()
-                    && oidc.issuer != stored.issuer =>
-                {
-                    return Err(Refusal::bad_request(
-                        "enter the client secret again, since the issuer changed",
-                    ));
-                }
-                None => oidc.client_secret.clone_from(&stored.client_secret),
-                Some("") => oidc.client_secret = None,
-                Some(_) => {}
-            }
-
-            place_domain(config, Some(index), replacement, rights)?;
-            *result = Some(config.domains[index].clone());
+            let revision = update.revision.as_deref();
+            *result = Some(replace_domain(config, name, revision, replacement, rights)?);
             Ok(())
         })
         .await?;
@@ -409,6 +430,89 @@ impl Panel {
         let stored = stored.ok_or_else(|| Refusal::internal("domain was not stored"))?;
         let counters = self.notifier.domain_counters(&stored.domain);
         domain_view(&stored, counters)
+    }
+
+    /// The configuration as it would be with `replacement` saved.
+    async fn proposed(
+        &self,
+        name: &str,
+        revision: Option<&str>,
+        replacement: DomainConfig,
+        rights: DomainRights,
+    ) -> Result<(Arc<DitchConfig>, Arc<DitchConfig>, DomainConfig), Refusal> {
+        let before = self.context.engine.snapshot();
+        let mut next = Box::new((*before).clone());
+        let domain = replace_domain(&mut next, name, revision, replacement, rights)?;
+        let next = tokio::task::spawn_blocking(move || {
+            crate::config_check::validate_config(&next).map(|()| next)
+        })
+        .await
+        .map_err(Refusal::internal)?
+        .map_err(Refusal::unprocessable)?;
+        Ok((before, Arc::from(next), domain))
+    }
+
+    /// Refuses a change that breaks a saved test which holds now. One that failed already does not
+    /// stand in the way of other changes.
+    async fn check_rule_tests(
+        &self,
+        name: &str,
+        update: &DomainUpdate,
+        replacement: &DomainConfig,
+        rights: DomainRights,
+    ) -> Result<(), Refusal> {
+        if update.ignore_rule_tests || replacement.rule_tests.is_empty() {
+            return Ok(());
+        }
+        let (before, after, domain) = self
+            .proposed(
+                name,
+                update.revision.as_deref(),
+                replacement.clone(),
+                rights,
+            )
+            .await?;
+        let checked = self
+            .compare_rule_tests(before, after, name, &domain)
+            .await?;
+        let broken: Vec<&str> = checked
+            .iter()
+            .filter(|check| check.broken)
+            .map(|check| check.result.name.as_str())
+            .collect();
+        if broken.is_empty() {
+            return Ok(());
+        }
+        Err(Refusal::new(
+            StatusCode::PRECONDITION_FAILED,
+            format!("this change breaks saved rule tests: {}", broken.join(", ")),
+        ))
+    }
+
+    /// What saving the domain would change: its saved tests, and the traffic of the last day.
+    async fn preview_domain(
+        &self,
+        name: &str,
+        req: Request<Incoming>,
+        grant: Option<&TokenGrant>,
+    ) -> Result<serde_json::Value, Refusal> {
+        let update: DomainUpdate = config_body(req).await?;
+        let mut replacement = update.domain;
+        replacement.domain = normalize_domain(&replacement.domain).into_owned();
+        outside_token(grant, &replacement.domain)?;
+        let (before, after, domain) = self
+            .proposed(
+                name,
+                update.revision.as_deref(),
+                replacement,
+                DomainRights::of(grant),
+            )
+            .await?;
+        let tests = self
+            .compare_rule_tests(Arc::clone(&before), after, name, &domain)
+            .await?;
+        let (traffic, nodes) = self.replay(before, name, domain, grant).await?;
+        Ok(json!({ "tests": tests, "traffic": traffic, "nodes": nodes }))
     }
 
     async fn delete_domain(&self, name: &str) -> Result<serde_json::Value, Refusal> {

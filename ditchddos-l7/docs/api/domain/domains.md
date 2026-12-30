@@ -111,9 +111,22 @@ Replaces the whole domain object.
 - `domain.domain` may differ from `{name}`, which renames the domain.
 - `challenge.turnstile_secret_key`: left out or `null` keeps the stored secret, `""` removes it, any
   other value replaces it.
+- `ignore_rule_tests` (`false`): saves although a test in `domain.rule_tests` that holds now would fail.
 
 Reply: the new domain view. Errors: `404` no such domain; `409` the revision does not match, or the
-new name is taken; `422` as for `POST`.
+new name is taken; `412` the change breaks a saved rule test, and `error` names it; `422` as for `POST`.
+
+## `POST /api/domains/{name}/preview`
+
+What a change would do, without saving it. The body is that of `PUT`. The reply holds:
+
+- `tests`: the domain's [rule tests](../general/rule-test.md#saved-tests) with the changed settings: `name`,
+  `expect`, `got`, `rule`, `error`, `holds`, and `broken` when it holds now and would not.
+- `traffic`: the [sample](../general/rule-test.md#the-traffic-sample) of every node run through both settings: `enabled`, `since`,
+  `requests` (an estimate), `checked`, and `shifts`, one for each pair of different answers (`from`, `to`:
+  `pass`, `challenge` or `block`) with `requests`, `signed_in`, `clients`, `rules` and up to 8 `examples`.
+  Examples name visitors, so a token gets them only with `stats: read`.
+- `nodes`: nodes that could not answer, with the `error`.
 
 ### Changing one setting
 

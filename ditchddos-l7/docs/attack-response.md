@@ -15,9 +15,41 @@ full, visitors are lost before XDP sees them, and only the provider can help.
 | `defense.upstream` | Asks the provider to drop an attack | `off` |
 | `defense.shared_bans` | Passes bans on to the other nodes of a cluster | `off` |
 
+To survive the loss of a node, see [high availability](high-availability.md).
+
 `link` and `upstream` belong to one node and are never pushed to others: set them in each node's own
 `config.json`. The rest reaches the nodes of a cluster like other settings (`carpet` and `escalation`
 with the scope `under_attack`, `shared_bans` with `bans`).
+
+## Before you turn it on
+
+Requests to the provider change what the internet does with your addresses, and a server cannot undo
+every mistake on its own. Read this first:
+
+- **Start with `suggest`.** The node then shows what it would ask for and waits for you. Go to `enforce`
+  once the suggestions were right in a few real cases.
+- **A blackhole is an outage you choose.** The attacked address goes offline for everyone, often in the
+  provider's whole network, so that the others stay reachable. Put addresses that must never go offline in
+  `never`: DNS, mail, VPN, the panel, your monitoring.
+- **BGP needs an agreement.** Few hosting providers offer a session to customers, and fewer accept
+  FlowSpec. Without one, use `http`, or none of this. Ask which communities, how many rules and which
+  prefix lengths they accept, and whether rules are filtered at their edge or only on your port: only the
+  first keeps your link free.
+- **Announce only networks that are yours.** `own_networks` is the only limit the node knows. A
+  wrong entry there, passed on by a peer without filters, takes someone else's addresses offline. Have the
+  provider filter for your networks, and let a router of your own do so too.
+- **FlowSpec also hits the innocent.** A rule against DNS amplification drops all UDP from port 53 to
+  that network, including answers to its own resolvers there; list such servers in `never`.
+- **DNS moves visitors, not attacks**, see [below](#moving-dns).
+- **It was tested in a lab only**: BIRD and GoBGP in virtual machines, with addresses and AS numbers
+  reserved for documentation ([what the lab covers](load-tests.md#attack-response-in-a-bgp-lab)). No real
+  provider, router hardware or Cloudflare account was involved. Try yours at a quiet hour, with one test
+  address and **Ask the provider** on the panel, and check from outside that the address goes away and comes
+  back.
+
+If something went wrong, **Withdraw** on the panel ends one request, `"mode": "off"` with
+`sudo ditchddos reload` all of them, and stopping DitchDDoS withdraws BGP routes at once. Requests sent
+over HTTP can also be undone in the provider's own panel; keep that login at hand.
 
 ## The link
 
@@ -170,6 +202,8 @@ again and leave exports. A failed start is tried three times and then stopped, i
 did act; a failed stop is repeated for a day and alerts you. 404 and 410 count as stopped.
 Private addresses are refused unless `allow_private_outbound` is on.
 
+### Moving DNS
+
 You write each request once, from the provider's API documentation; the panel's form has examples to
 start from. A request may also change a DNS record. This one turns on Cloudflare's proxy for a record
 while the attack lasts, with a token that holds only `DNS: Edit` for that zone:
@@ -189,13 +223,28 @@ while the attack lasts, with a token that holds only `DNS: Edit` for that zone:
 }]
 ```
 
-`{"content": "203.0.113.20"}` in the body points the record at another server instead. Two things to know:
+`{"content": "203.0.113.20"}` in the body points the record at another server instead. Before you rely on it:
 
-- Resolvers keep the old address until the record's TTL ends, and an attacker who already knows the
-  server's address goes on sending to it. DNS moves your visitors away from a full link; it does not
-  empty the link. Only the provider, or a new address, does.
-- Behind Cloudflare's proxy every connection comes from Cloudflare. Add its networks to
-  `listeners.trusted_proxies` beforehand, or its addresses are limited and banned as if they were clients.
+- **It does not empty the link.** An attacker who knows the server's address goes on sending to it, and
+  old addresses can be looked up in public DNS histories. DNS moves your visitors away from a full link.
+  Only the provider, or a new address nobody knows, moves the attack.
+- **It is slow.** Resolvers keep the old address until the record's TTL ends, some of them longer. Set a
+  TTL of 60 to 300 seconds beforehand; lowering it during the attack is too late.
+- **The other server has to be ready**: the same sites, certificates for the same names, enough
+  capacity, and not on the same link.
+- **Behind Cloudflare's proxy every connection comes from Cloudflare.** Add its networks to
+  `listeners.trusted_proxies` beforehand, or its addresses are limited and banned as if they were
+  clients. The proxy passes only HTTP and HTTPS on certain ports, ends TLS itself, and so sees your visitors' traffic.
+  JA4 rules
+  and client certificates then see Cloudflare instead of the visitor.
+- **Mail and other records that name the same host change too.** Give mail a name of its own.
+- **The API can refuse or be out of reach**, most likely during the attack: Cloudflare limits requests per
+  user, and the call leaves over the link that is full. The node tries three times and alerts you. If the
+  `stop` request keeps failing, the record stays changed until you change it back.
+- **The record goes back** when the request ends after `ttl_secs`. With a short `ttl_secs` and a long attack it
+  switches to and fro, so set it well over the TTL: 3600 or more.
+- Put `RECORD_ID` of the A **and** the AAAA record in, as two requests; otherwise visitors with IPv6 stay.
+- The token is stored in `config.json` on the node. Give it `DNS: Edit` for that one zone, nothing else.
 
 ## Bans shared in the cluster
 
@@ -210,6 +259,8 @@ been banned.
 - A node takes at most `max_per_minute` (300), for at most `max_ban_secs` (a day), and never an
   address it protects: its own, its administrators', trusted proxies, backends, cluster nodes, resolvers.
 - An address you unban is not banned again by copies still on their way for ten minutes.
+- One wrong ban now reaches every node. Run `observe` for some days first, and put your own offices and
+  partners in the IP whitelist.
 - The panel carries the bans, so they stop while it is down. Nodes before v0.0.6 are left out.
 
 ## Alerts and metrics

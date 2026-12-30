@@ -875,6 +875,40 @@ function advancedSection(overview, reload) {
   );
 }
 
+// Which node holds each shared address, and which networks each one announces.
+function availabilitySection(nodes) {
+  const holders = new Map();
+  for (const { node, report } of nodes) {
+    for (const { address, held } of report.addresses) {
+      holders.set(address, [...(holders.get(address) ?? []), ...(held ? [node] : [])]);
+    }
+  }
+  const warnings = [...holders].flatMap(([address, held]) => {
+    if (held.length === 1) return [];
+    return [held.length
+      ? notice("bad", t("Several nodes hold {address}", { address }), t("They do not hear each other. Check that VRRP (IP protocol 112) passes between them."))
+      : notice("bad", t("No node holds {address}", { address }), t("What points at it is down. Check keepalived on each node."))];
+  });
+  return section(
+    t("High availability"),
+    t("When a node fails or is drained, another one takes over its addresses."),
+    ...warnings,
+    table([
+      { title: t("Node"), cell: ({ node }) => el("strong", node) },
+      { title: t("State"), cell: ({ report }) => (report.draining ? pill("warn", t("Drained")) : pill("good", t("In service"))) },
+      {
+        title: t("Shared addresses"),
+        cell: ({ report }) => report.addresses.map(({ address, held }) => el("div", el("span.mono", address), " ", held ? pill("good", t("held here")) : pill("idle", t("standby")))),
+      },
+      {
+        title: t("Announced networks"),
+        cell: ({ report }) => report.networks.map((network) => el("div", el("span.mono", network), " ", report.announced ? pill("good", t("announced")) : pill("warn", t("not announced")))),
+      },
+    ], nodes),
+    el("p.hint", t("Take a node out of service with “ditchddos ha drain” on it, and back in with “ditchddos ha resume”.")),
+  );
+}
+
 export async function render(root, params = []) {
   const tabs = paneTabs([
     ["nodes", t("Nodes"), t("The nodes this one sends to, whether they are in step, and how they connect.")],
@@ -914,6 +948,7 @@ export async function render(root, params = []) {
     };
     const receives = overview.mode === "All" || overview.mode === "WafOnly";
     tabs.pane("nodes").replaceChildren(
+      ...(overview.ha.length ? [availabilitySection(overview.ha)] : []),
       section(
         t("Nodes this one sends to"),
         t("This node is {node_id}. Each node gets the settings you choose for it, and keeps the domains added there.", { node_id: overview.node_id }),

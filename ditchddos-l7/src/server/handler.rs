@@ -233,8 +233,12 @@ impl RequestHandler for DefaultL7Handler {
                 return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
             };
 
+            let grpc = ctx
+                .domain()
+                .is_some_and(|domain| crate::proxy::grpc::is_call(&req, domain));
             let started = Instant::now();
             let observation = self.detector.begin(&req, &ctx);
+            let sampled = crate::replay::begin(&req, &ctx);
             let exported = crate::export::wants_requests().then(|| {
                 crate::export::RequestRecord::capture(
                     &req,
@@ -279,6 +283,9 @@ impl RequestHandler for DefaultL7Handler {
                 decision.as_ref(),
                 Some(started.elapsed()),
             );
+            if let Some(sampled) = sampled {
+                sampled.finish(decision.as_ref(), response.status());
+            }
             if let Some(exported) = exported {
                 let (action, rule) = decision
                     .as_ref()
@@ -296,10 +303,14 @@ impl RequestHandler for DefaultL7Handler {
                 self.detector.finish(observation, decision.as_ref());
             }
 
-            match probe {
+            let response = match probe {
                 Some(probe) => probe.finish(response, decision),
                 None => response,
+            };
+            if grpc && matches!(source, Source::Error | Source::Challenge) {
+                return crate::proxy::grpc::as_grpc_error(&response);
             }
+            response
         })
     }
 
@@ -528,6 +539,14 @@ impl DefaultL7Handler {
             }
         };
 
+        let req = match crate::graphql::inspect(req, &ctx, enforcement.decision.as_ref()).await {
+            Ok(req) => req,
+            Err(refused) => {
+                let (response, decision) = *refused;
+                return (response, Some(decision), Source::Error);
+            }
+        };
+
         let mut req =
             match crate::apiguard::inspect_body(req, &ctx, enforcement.decision.as_ref()).await {
                 Ok(req) => req,
@@ -566,10 +585,21 @@ impl DefaultL7Handler {
         }
         let foreign = crate::waf::chosen_by_another_page(req.headers());
         let path = crate::adaptive::hash(req.uri().path().as_bytes());
+        let call = ctx
+            .domain()
+            .filter(|domain| crate::proxy::grpc::is_call(&req, domain));
         let proxied = ctx
             .domain()
             .is_some_and(|domain| matches!(domain.mode, DomainMode::Proxy(_)));
-        let mut response = if proxied && is_ws_upgrade_request(&req) {
+        let mut response = if let Some(domain) = call {
+            match crate::proxy::grpc::admit(&req, &ctx, domain) {
+                Ok(open) => Box::pin(self.proxy.forward_call(req, &ctx, open)).await,
+                Err(refused) => {
+                    let (response, decision) = *refused;
+                    return (response, Some(decision), Source::Error);
+                }
+            }
+        } else if proxied && is_ws_upgrade_request(&req) {
             if let Some(live) = req.extensions_mut().remove::<LiveConfig>() {
                 let check = self.tunnel_check(live, &req, &ctx);
                 req.extensions_mut().insert(check);
@@ -951,7 +981,10 @@ const CONFLICTING_HOST: &str = "Host does not match the request target\n";
 /// A request names its target in the URI (`:authority`, or an absolute-form target), in `Host`, or
 /// in both. The policy is chosen from one and a backend may route on the other, so two that
 /// disagree are refused, as is a second `Host`.
-pub(crate) fn extract_request_host<B>(req: &Request<B>, encrypted: bool) -> Result<&str, &'static str> {
+pub(crate) fn extract_request_host<B>(
+    req: &Request<B>,
+    encrypted: bool,
+) -> Result<&str, &'static str> {
     let mut headers = req.headers().get_all(HOST).iter();
     let header = match headers.next() {
         Some(value) => Some(value.to_str().map_err(|_| CONFLICTING_HOST)?.trim()),
@@ -1118,6 +1151,8 @@ mod tests {
                 headers: HeadersConfig::default(),
                 redirects: Vec::new(),
                 waiting_room: Default::default(),
+                grpc: Default::default(),
+                rule_tests: Vec::new(),
             });
         }
         engine.save_local(cfg).expect("save");
@@ -1259,6 +1294,8 @@ mod tests {
             headers: HeadersConfig::default(),
             redirects: Vec::new(),
             waiting_room: Default::default(),
+            grpc: Default::default(),
+            rule_tests: Vec::new(),
         });
         engine.save_local(cfg.clone()).expect("save");
         let banned = Arc::new(SwitchedBan(std::sync::atomic::AtomicBool::new(false)));
@@ -1366,6 +1403,8 @@ mod tests {
             headers: HeadersConfig::default(),
             redirects: Vec::new(),
             waiting_room: Default::default(),
+            grpc: Default::default(),
+            rule_tests: Vec::new(),
         });
         cfg.domains.push(DomainConfig {
             access: Default::default(),
@@ -1389,6 +1428,8 @@ mod tests {
             headers: HeadersConfig::default(),
             redirects: Vec::new(),
             waiting_room: Default::default(),
+            grpc: Default::default(),
+            rule_tests: Vec::new(),
         });
         engine.save_local(cfg).expect("save");
 

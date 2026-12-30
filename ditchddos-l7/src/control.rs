@@ -71,6 +71,11 @@ pub enum ControlRequest {
     },
     /// Rereads what `SIGHUP` rereads, and reports what was refused.
     Reload,
+    /// Reports the node's part in high availability; `drain` takes it out of service or back in.
+    Ha {
+        #[serde(default)]
+        drain: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +103,11 @@ pub enum ControlReply {
     Reloaded {
         errors: Vec<String>,
     },
+    Ha {
+        /// The node takes traffic.
+        serving: bool,
+        report: Option<crate::defense::ha::HaReport>,
+    },
     Failed {
         error: String,
     },
@@ -111,6 +121,8 @@ pub struct ControlTargets {
     pub under_attack: Option<ControlUnderAttack>,
     pub bans: Option<ControlBans>,
     pub reload: Option<Reload>,
+    /// `None` on a node that serves nothing itself.
+    pub defense: Option<crate::defense::Defense>,
 }
 
 /// Rereads the node's files and returns what went wrong.
@@ -247,6 +259,26 @@ impl ControlServer {
     }
 }
 
+async fn ha(defense: Option<crate::defense::Defense>, drain: Option<bool>) -> ControlReply {
+    let failed = |error: String| ControlReply::Failed { error };
+    let Some(defense) = defense else {
+        return failed("this node serves no domains".to_string());
+    };
+    tokio::task::spawn_blocking(move || {
+        if let Some(on) = drain
+            && let Err(err) = defense.drain(on)
+        {
+            return failed(format!("cannot store it: {err}"));
+        }
+        ControlReply::Ha {
+            serving: !defense.is_draining(),
+            report: defense.ha_report(),
+        }
+    })
+    .await
+    .unwrap_or_else(|err| failed(err.to_string()))
+}
+
 async fn serve(stream: UnixStream, targets: &ControlTargets) -> io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
@@ -303,6 +335,7 @@ async fn serve(stream: UnixStream, targets: &ControlTargets) -> io::Result<()> {
                 error: "this node cannot reload".to_string(),
             },
         },
+        Ok(ControlRequest::Ha { drain }) => ha(targets.defense.clone(), drain).await,
         Ok(
             request @ (ControlRequest::Ban { .. }
             | ControlRequest::Unban { .. }

@@ -118,6 +118,7 @@ impl ApiState {
             (&Method::POST, ["certificates", domain, "renew"]) => {
                 reply(self.renew_certificate(domain).await)
             }
+            (&Method::POST, ["replay"]) => reply(self.replay(req.into_body()).await),
             (&Method::POST, ["defense"]) => reply(self.act_on_defense(req.into_body()).await),
             (&Method::GET, ["shared-bans"]) => {
                 let value = |name| query_value(req.uri().query(), name);

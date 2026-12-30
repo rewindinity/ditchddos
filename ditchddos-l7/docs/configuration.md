@@ -35,6 +35,8 @@ that is already in the file counts as 100 years, with a warning in the log.
 | `feeds`                  | Lists that update themselves into `ipsets/`, and the country sets, below.                                                                                                           |
 | `under_attack`           | How Under Attack mode challenges and tightens, and when it turns on by itself, below.                                                                                               |
 | `defense`                | How full the link is, attacks on whole networks, escalation, requests to the provider and bans shared in a cluster: [attack-response.md](attack-response.md). |
+| `ha`                     | Addresses shared with other nodes and networks announced over BGP. Never pushed by a panel: [high-availability.md](high-availability.md). |
+| `traffic_sample`         | `enabled` (off; on after a first setup): keeps a sample of the last day's requests in memory, to check changes on it: [waf.md](waf.md#checking-a-change-on-recent-traffic). |
 | `adaptive`               | `mode` (`off`, `observe` by default, `enforce`), `protect_backend`, `client_backend_secs` (30), `behaviour_score` (100); see [waf.md](waf.md#adaptive-protection).                  |
 | `pentest_guard`          | `mode` (`off`, `observe` by default, `enforce`), `score` (100), `window_secs` (1800), `ban_secs` (3600); see [waf.md](waf.md#pentest-guard).                                        |
 | `repeat_bans`            | `enabled` (off), `factor` (4), `memory_secs` (a day), `max_ban_secs` (7 days): longer bans for clients that are banned again.                                                       |
@@ -212,6 +214,10 @@ Each entry of `domains`:
 | `waiting_room`    | Queues visitors past `max_active` per node on a page that reloads itself (off by default; see `api/domain/domains.md`). |
 | `access`          | Lets only known people in: `mode` `off`, `oidc` or `client_certificate` (see [Access gate](#access-gate)). |
 | `cors`, `headers` | CORS answered at the edge, and request and response header rules with a security preset.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `grpc`            | gRPC calls to the backend: `enabled` (off), `methods`, `max_message_bytes`, `idle_timeout_secs`, `max_calls_per_client`; see [waf.md](waf.md#grpc). |
+| `rule_tests`      | Requests with the answer expected for them, checked whenever the domain is saved; see [waf.md](waf.md#tests-that-run-by-themselves). |
+
+`waf.api` and `waf.graphql` hold the limits for APIs ([waf.md](waf.md#graphql)).
 
 A WAF action is `pass`, `drop`, `challenge` or `full-drop` (which bans the client, at L3 when XDP
 enforces), or an object such as `{ "action": "full-drop", "ban_secs": 86400 }` or

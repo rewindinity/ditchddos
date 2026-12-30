@@ -4,6 +4,7 @@
 pub mod bgp;
 pub mod carpet;
 pub mod escalation;
+pub mod ha;
 mod http;
 pub mod link;
 pub mod mitigation;
@@ -11,8 +12,7 @@ pub mod shared_bans;
 
 use crate::cluster::files::atomic_write_private;
 use crate::config::{
-    BgpConfig, ConfigEngine, DefenseMode, DitchConfig, SharedBansConfig, Step, UpstreamConfig,
-    UpstreamMode,
+    BgpConfig, ConfigEngine, DefenseMode, DitchConfig, SharedBansConfig, Step, UpstreamMode,
 };
 use crate::notify::{AttackDetector, IncidentKind, Trigger, unix_now};
 use crate::proxy::pool::UpstreamPool;
@@ -25,8 +25,9 @@ use link::{LinkMonitor, LinkState, LinkStatus};
 use mitigation::{Call, ManualMitigation, Mitigation, Mitigations, Situation};
 use serde::{Deserialize, Serialize};
 use shared_bans::{SharedBans, SharedBansStatus};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -91,6 +92,10 @@ struct Inner {
     speaker: Mutex<Option<BgpSpeaker>>,
     wake: Notify,
     shared_bans: SharedBans,
+    /// An operator took the node out of service.
+    draining: AtomicBool,
+    /// The process is about to end.
+    leaving: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -128,6 +133,11 @@ impl Defense {
         Self {
             inner: Arc::new(Inner {
                 shared_bans: SharedBans::new(engine.clone()),
+                draining: AtomicBool::new(
+                    file.as_ref()
+                        .is_some_and(|path| path.with_file_name(ha::DRAIN_FILE).exists()),
+                ),
+                leaving: AtomicBool::new(false),
                 engine,
                 file,
                 state: Mutex::new(State {
@@ -306,7 +316,7 @@ impl Defense {
             );
         }
         if let Some(speaker) = speaker.as_ref() {
-            speaker.announce(state.mitigations.routes(&config.defense.upstream));
+            speaker.announce(self.routes(&state.mitigations, &config));
         }
         let peers = speaker.as_ref().map(BgpSpeaker::status).unwrap_or_default();
         drop(speaker);
@@ -338,11 +348,12 @@ impl Defense {
     }
 
     /// Follows the configured BGP settings: any change ends the sessions and opens new ones.
-    async fn follow_speaker(&self, config: &UpstreamConfig) {
-        let wanted: Option<&BgpConfig> = config
+    async fn follow_speaker(&self, config: &DitchConfig) {
+        let upstream = &config.defense.upstream;
+        let wanted: Option<&BgpConfig> = upstream
             .bgp
             .as_ref()
-            .filter(|_| config.mode != UpstreamMode::Off);
+            .filter(|_| upstream.mode != UpstreamMode::Off || config.ha.anycast.is_some());
         let old = {
             let mut speaker = locked(&self.inner.speaker);
             if speaker.as_ref().map(BgpSpeaker::config) == wanted {
@@ -355,9 +366,24 @@ impl Defense {
         }
         if let Some(wanted) = wanted {
             let started = BgpSpeaker::start(wanted.clone());
-            started.announce(locked(&self.inner.state).mitigations.routes(config));
+            started.announce(self.routes(&locked(&self.inner.state).mitigations, config));
             *locked(&self.inner.speaker) = Some(started);
         }
+    }
+
+    /// Everything the peers should hold now.
+    fn routes(&self, mitigations: &Mitigations, config: &DitchConfig) -> BTreeSet<bgp::Route> {
+        let mut routes = mitigations.routes(&config.defense.upstream);
+        if self.serves() {
+            // Routers know one route a prefix, and a blackhole is there on purpose.
+            routes.extend(config.ha.routes(config).into_iter().filter(|route| {
+                !matches!(route, bgp::Route::Serve { network, .. }
+                    if mitigations
+                        .routes(&config.defense.upstream)
+                        .contains(&bgp::Route::Blackhole(*network)))
+            }));
+        }
+        routes
     }
 
     /// Needs a tokio runtime.
@@ -383,9 +409,7 @@ impl Defense {
                 () = self.inner.wake.notified() => {
                     // The provider need not wait for the next second.
                     let config = self.inner.engine.snapshot();
-                    let routes = locked(&self.inner.state)
-                        .mitigations
-                        .routes(&config.defense.upstream);
+                    let routes = self.routes(&locked(&self.inner.state).mitigations, &config);
                     if let Some(speaker) = locked(&self.inner.speaker).as_ref() {
                         speaker.announce(routes);
                     }
@@ -397,7 +421,7 @@ impl Defense {
                 }
             }
             let config = self.inner.engine.snapshot();
-            self.follow_speaker(&config.defense.upstream).await;
+            self.follow_speaker(&config).await;
             let elapsed = last.elapsed().as_secs_f64();
             last = Instant::now();
             let (defense, sources) = (self.clone(), Arc::clone(&sources));

@@ -317,7 +317,8 @@ export function table(columns, rows, { rowKey } = {}) {
 }
 
 // Renders and keeps a save bar, which only appears once something has changed.
-export function editor(onSave) {
+// `extra` buttons stand between discarding and saving.
+export function editor(onSave, ...extra) {
   let dirty = false;
   let onDiscard = null;
   const bar = el(
@@ -325,6 +326,7 @@ export function editor(onSave) {
     { hidden: true },
     el("span", t("Unsaved changes")),
     button(t("Discard"), () => onDiscard?.(), { kind: "plain" }),
+    ...extra,
     button(t("Save changes"), async () => {
       await onSave();
       setDirty(false);

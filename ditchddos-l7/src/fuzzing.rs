@@ -16,6 +16,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("multipart", multipart),
     ("request_values", request_values),
     ("json_body", json_body),
+    ("graphql", graphql),
     ("crs_rules", crs_rules),
     ("domain_rules", domain_rules),
     ("ip_lists", ip_lists),
@@ -73,6 +74,18 @@ fn websocket(data: &[u8]) {
         .inspect(before, now)
         .and_then(|()| inspector.inspect(after, now));
     assert_eq!(whole, split, "reads split a frame anywhere");
+}
+
+fn graphql(data: &[u8]) {
+    use crate::graphql::{MAX_NESTING, measure};
+    let (variables, query) = split(data);
+    let variables = serde_json::from_slice(variables).unwrap_or_default();
+    if let Ok(found) = measure(&text(query), &variables) {
+        assert!(found.depth as usize <= MAX_NESTING, "{found:?}");
+        assert!(found.cost >= u64::from(found.depth), "{found:?}");
+    }
+    let config = crate::config::GraphqlConfig::default();
+    let _ = crate::graphql::check(&config, None, data);
 }
 
 fn multipart(data: &[u8]) {

@@ -1,7 +1,7 @@
 use super::{Family, FlowMatch, FlowRule, Route};
 use crate::config::{BgpConfig, Community};
 use ip_network::IpNetwork;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use thiserror::Error;
 
 pub(super) const HEADER_BYTES: usize = 19;
@@ -318,13 +318,16 @@ pub(super) fn announce(route: &Route, config: &BgpConfig, external: bool) -> Vec
         path.extend_from_slice(&config.local_as.to_be_bytes());
     }
     attribute(&mut attributes, TRANSITIVE, 2, &path);
-    if let Route::Blackhole(IpNetwork::V4(_)) = route {
-        attribute(
-            &mut attributes,
-            TRANSITIVE,
-            3,
-            &config.blackhole_next_hop_v4().octets(),
-        );
+    let next_hop_v4 = match route {
+        Route::Blackhole(IpNetwork::V4(_)) => Some(config.blackhole_next_hop_v4()),
+        Route::Serve {
+            next_hop: IpAddr::V4(next_hop),
+            ..
+        } => Some(*next_hop),
+        _ => None,
+    };
+    if let Some(next_hop) = next_hop_v4 {
+        attribute(&mut attributes, TRANSITIVE, 3, &next_hop.octets());
     }
     if !external {
         attribute(&mut attributes, TRANSITIVE, 5, &100u32.to_be_bytes());
@@ -361,6 +364,15 @@ pub(super) fn announce(route: &Route, config: &BgpConfig, external: bool) -> Vec
             }
             update(&[], &attributes, plain)
         }
+        Route::Serve { network, next_hop } => {
+            let nlri = unicast_nlri(network);
+            if let IpAddr::V6(next_hop) = next_hop {
+                let value = multiprotocol(Family::Ipv6, Some(&next_hop.octets()), &nlri);
+                attribute(&mut attributes, OPTIONAL, 14, &value);
+                return update(&[], &attributes, &[]);
+            }
+            update(&[], &attributes, &nlri)
+        }
         Route::Pass(rule) => {
             let value = multiprotocol(route.family(), Some(&[]), &flowspec_nlri(rule));
             attribute(&mut attributes, OPTIONAL, 14, &value);
@@ -386,7 +398,7 @@ pub(super) fn announce(route: &Route, config: &BgpConfig, external: bool) -> Vec
 
 pub(super) fn withdraw(route: &Route) -> Vec<u8> {
     let nlri = match route {
-        Route::Blackhole(network) => unicast_nlri(network),
+        Route::Blackhole(network) | Route::Serve { network, .. } => unicast_nlri(network),
         Route::Pass(rule) | Route::Flow(rule) => flowspec_nlri(rule),
     };
     if route.family() == Family::Ipv4 {
@@ -493,5 +505,33 @@ mod tests {
                 .any(|window| window == needle)
         };
         assert!(has(&[0x40, 2, 0]) && has(&[0x40, 5, 4, 0, 0, 0, 100]));
+    }
+
+    #[test]
+    fn a_served_network_names_the_node_and_carries_no_blackhole() {
+        let route = |network: &str, next_hop: &str| Route::Serve {
+            network: network.parse().expect("network"),
+            next_hop: next_hop.parse().expect("next hop"),
+        };
+        let has = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        let v4 = announce(&route("203.0.113.0/24", "192.0.2.9"), &config(), true);
+        assert!(v4.ends_with(&[24, 203, 0, 113]));
+        assert!(has(&v4, &[0x40, 3, 4, 192, 0, 2, 9]), "next hop");
+        assert!(!has(&v4, &[0xff, 0xff, 0x02, 0x9a]), "BLACKHOLE");
+
+        let v6 = announce(&route("2001:db8:10::/48", "2001:db8::9"), &config(), true);
+        let next_hop: std::net::Ipv6Addr = "2001:db8::9".parse().expect("address");
+        assert!(has(&v6, &next_hop.octets()));
+        assert!(has(&v6, &[48, 0x20, 0x01, 0x0d, 0xb8, 0, 0x10]));
+        assert!(!has(&v6, &[0xff, 0xff, 0x02, 0x9a]));
+        for (route, network) in [
+            (route("203.0.113.0/24", "192.0.2.9"), "203.0.113.0/24"),
+            (route("2001:db8:10::/48", "2001:db8::9"), "2001:db8:10::/48"),
+        ] {
+            assert_eq!(
+                withdraw(&route),
+                withdraw(&Route::Blackhole(network.parse().expect("network")))
+            );
+        }
     }
 }

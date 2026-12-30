@@ -21,7 +21,7 @@ use std::io;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -48,6 +48,9 @@ const H2_STREAMS_PER_CLIENT: usize = 32;
 /// within their share cannot fill the peer's slots and queue everyone else behind unread streams.
 /// Past it, requests go over HTTP/1.1.
 const H2_SHARED_STREAMS: usize = 50;
+/// Servers allow at least this many by default. The connection window is wide enough for all of
+/// them, so one client that does not read holds up nobody else.
+const GRPC_STREAMS_PER_CONNECTION: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UpstreamScheme {
@@ -557,6 +560,51 @@ pub struct OriginPool {
     /// Held while dialing an origin known to speak HTTP/2, so a burst opens one connection.
     h2_dial: tokio::sync::Mutex<()>,
     speaks_h2: AtomicBool,
+    /// Apart from `h2`: gRPC servers close connections that ping as often as that one does.
+    grpc: Mutex<Vec<Arc<GrpcConn>>>,
+    grpc_dial: tokio::sync::Mutex<()>,
+}
+
+/// An HTTP/2 connection for gRPC calls.
+struct GrpcConn {
+    sender: H2SendRequest<ReqBody>,
+    streams: AtomicUsize,
+    idle_since_ms: AtomicU64,
+}
+
+/// One call on a [`GrpcConn`], given back when dropped.
+pub(crate) struct GrpcStream {
+    origin: Arc<OriginPool>,
+    conn: Arc<GrpcConn>,
+}
+
+impl GrpcStream {
+    pub(crate) fn is_encrypted(&self) -> bool {
+        self.origin.origin.scheme == UpstreamScheme::Https
+    }
+
+    pub(crate) async fn send(
+        &mut self,
+        req: http::Request<ReqBody>,
+    ) -> hyper::Result<http::Response<Incoming>> {
+        self.conn.sender.clone().send_request(req).await
+    }
+
+    /// Later calls open another connection.
+    pub(crate) fn discard(&self) {
+        self.origin
+            .grpc()
+            .retain(|conn| !Arc::ptr_eq(conn, &self.conn));
+    }
+}
+
+impl Drop for GrpcStream {
+    fn drop(&mut self) {
+        self.conn
+            .idle_since_ms
+            .store(millis(Instant::now()), Ordering::Relaxed);
+        self.conn.streams.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl OriginPool {
@@ -568,7 +616,37 @@ impl OriginPool {
             h2_shares: Mutex::default(),
             h2_dial: tokio::sync::Mutex::new(()),
             speaks_h2: AtomicBool::new(false),
+            grpc: Mutex::default(),
+            grpc_dial: tokio::sync::Mutex::new(()),
         }
+    }
+
+    fn grpc(&self) -> std::sync::MutexGuard<'_, Vec<Arc<GrpcConn>>> {
+        self.grpc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Room on an open gRPC connection, on the busiest one that has any, so that others can idle
+    /// out.
+    fn open_grpc(self: &Arc<Self>, idle_timeout: Duration) -> Option<GrpcStream> {
+        let now = millis(Instant::now());
+        let mut conns = self.grpc();
+        conns.retain(|conn| {
+            let idle = now.saturating_sub(conn.idle_since_ms.load(Ordering::Relaxed));
+            !conn.sender.is_closed()
+                && (conn.streams.load(Ordering::Acquire) > 0
+                    || u128::from(idle) < idle_timeout.as_millis())
+        });
+        let conn = conns
+            .iter()
+            .filter(|conn| conn.streams.load(Ordering::Acquire) < GRPC_STREAMS_PER_CONNECTION)
+            .max_by_key(|conn| conn.streams.load(Ordering::Acquire))?;
+        conn.streams.fetch_add(1, Ordering::AcqRel);
+        Some(GrpcStream {
+            origin: Arc::clone(self),
+            conn: Arc::clone(conn),
+        })
     }
 
     fn idle(&self) -> std::sync::MutexGuard<'_, VecDeque<IdleConn>> {
@@ -649,7 +727,9 @@ impl OriginPool {
         let now = Instant::now();
         let mut deque = self.idle();
         Self::drop_stale_front(&mut deque, now, idle_timeout);
-        !deque.is_empty() || self.shared_h2_alive(now, idle_timeout)
+        !deque.is_empty()
+            || self.shared_h2_alive(now, idle_timeout)
+            || self.grpc().iter().any(|conn| !conn.sender.is_closed())
     }
 
     fn shared_h2_alive(&self, now: Instant, idle_timeout: Duration) -> bool {
@@ -895,6 +975,52 @@ impl UpstreamPool {
             budget: Arc::new(IoTimeoutBudget::new()),
             upload: None,
         }
+    }
+
+    /// A stream for one gRPC call. Plain-text backends are spoken to in HTTP/2 from the first byte.
+    pub(crate) async fn grpc_stream(
+        &self,
+        origin: &Arc<OriginPool>,
+        connect_timeout: Option<Duration>,
+    ) -> Result<GrpcStream, ProxyError> {
+        if let Some(stream) = origin.open_grpc(self.idle_timeout) {
+            return Ok(stream);
+        }
+        let dial = async {
+            // A burst of calls shares the connection the first of them opens.
+            let _dialing = origin.grpc_dial.lock().await;
+            if let Some(stream) = origin.open_grpc(self.idle_timeout) {
+                return Ok(stream);
+            }
+            let stream = self.dial(&origin.origin, connect_timeout, true).await?;
+            if origin.origin.scheme == UpstreamScheme::Https && !stream.negotiated_h2() {
+                return Err(ProxyError::NoHttp2);
+            }
+            let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .timer(TokioTimer::new())
+                .initial_stream_window_size(H2_STREAM_WINDOW)
+                .initial_connection_window_size(H2_CONNECTION_WINDOW)
+                .handshake(TokioIo::new(stream))
+                .await
+                .map_err(ProxyError::UpstreamHttp)?;
+            self.connections_created.fetch_add(1, Ordering::AcqRel);
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let conn = Arc::new(GrpcConn {
+                sender,
+                streams: AtomicUsize::new(1),
+                idle_since_ms: AtomicU64::new(millis(Instant::now())),
+            });
+            origin.grpc().push(Arc::clone(&conn));
+            Ok(GrpcStream {
+                origin: Arc::clone(origin),
+                conn,
+            })
+        };
+        tokio::time::timeout(connect_timeout.unwrap_or(DESCRIPTOR_WAIT), dial)
+            .await
+            .map_err(|_| ProxyError::ConnectTimeout)?
     }
 
     pub(crate) async fn connect_fresh_http1(

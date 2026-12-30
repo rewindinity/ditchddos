@@ -4,7 +4,9 @@ import { ruleCell } from "../explain.js";
 import { countryName, duration } from "../format.js";
 import { t } from "../i18n.js";
 import { dropName } from "../presets.js";
+import { ANSWERS, caseTable } from "./domain/impact.js";
 import {
+  toast,
   advanced, button, CHALLENGE_TYPES, facts, field, header, input, notice, numberInput, panel, pill, segmented, select, table,
   textarea, toggle,
 } from "../ui.js";
@@ -50,6 +52,8 @@ const LAYERS = {
   redirect: t("Redirects"),
   waiting_room: t("Waiting room"),
   body: t("Request body"),
+  graphql: "GraphQL",
+  grpc: "gRPC",
   login: t("Sign-in protection"),
   backend: t("Site"),
   waf: "WAF",
@@ -138,6 +142,74 @@ function report(answer) {
   ];
 }
 
+const ANSWER_OF = { challenge: "challenge", sign_in: "challenge", drop: "block", ban: "block" };
+
+// Tests are kept with their domain, so each change writes that domain's whole list.
+async function storeTests(domain, change) {
+  const held = (await api.ruleTests()).find((entry) => entry.domain === domain)?.tests ?? [];
+  return api.saveRuleTests(domain, change(held));
+}
+
+function keepPanel(answer, request, saved) {
+  const draft = { name: "", expect: ANSWER_OF[answer.outcome.action] ?? "pass" };
+  return panel(
+    t("Keep as a test"),
+    t("It runs whenever this domain is saved, and a change that breaks it has to be confirmed."),
+    el(
+      "div.field-grid",
+      field(t("Name"), input("", (value) => { draft.name = value; }, { class: "input", maxlength: 100, placeholder: t("Googlebot gets through") })),
+      field(t("Expected"), select(draft.expect, Object.entries(ANSWERS).map(([key, [, label]]) => [key, label]), (value) => { draft.expect = value; })),
+    ),
+    el("div.row-actions", button(t("Save the test"), async () => {
+      if (!draft.name.trim()) throw new Error(t("Give the test a name."));
+      const all = await storeTests(answer.domain, (tests) => [
+        ...tests.filter(({ name }) => name !== draft.name.trim()),
+        { ...request, name: draft.name.trim(), expect: draft.expect },
+      ]);
+      toast(t("Test saved"));
+      saved(all);
+    }, { name: "bx-save" })),
+  );
+}
+
+function drawTests(slot, all) {
+  slot.replaceChildren(panel(
+    t("Saved tests"),
+    t("How each one ends with the settings saved now."),
+    all.length
+      ? all.map(({ domain, results }) => el(
+        "div",
+        el("h3.subhead", domain),
+        caseTable(results, [{
+          title: "",
+          cell: (result) => button(t("Remove"), async () => {
+            drawTests(slot, await storeTests(domain, (tests) => tests.filter(({ name }) => name !== result.name)));
+          }),
+        }]),
+      ))
+      : el("p.hint", t("None yet. Test a request and keep it.")),
+    all.length ? el("div.row-actions", button(t("Run all again"), async () => drawTests(slot, await api.ruleTests()), { name: "bx-play" })) : "",
+  ));
+}
+
+function samplePanel(slot, sample) {
+  slot.replaceChildren(panel(
+    t("Recent traffic"),
+    t("With a sample of the last day, “Check on recent traffic” on a domain's pages shows whom a change would block before you save it."),
+    toggle(sample.settings.enabled, async (enabled) => {
+      try {
+        samplePanel(slot, await api.saveTrafficSample({ enabled }));
+      } catch (err) {
+        toast(err.message, "bad");
+        samplePanel(slot, sample);
+      }
+    }, t("Keep a sample of requests"), t("In the memory of each node only, for at most a day: addresses, paths and headers, without cookie values, keys or bodies.")),
+    sample.settings.enabled && sample.held
+      ? el("p.hint", t("Held here: {used} of {most} MiB.", { used: (sample.held.bytes / 1048576).toFixed(1), most: Math.round(sample.held.max_bytes / 1048576) }))
+      : "",
+  ));
+}
+
 const parseHeaders = (text) => text.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
   const at = line.indexOf(":");
   if (at < 1) throw new Error(t("“{line}” is not a header. Write one per line, as Name: value.", { line }));
@@ -156,6 +228,8 @@ export async function render(root) {
     headers: "", body: "", ja4: "", requests: 1, under_attack: false, solved: false,
   };
   const results = el("div.rule-results", { "aria-live": "polite" });
+  const tests = el("div");
+  const sample = el("div");
   const agent = el("div");
   const drawAgent = () => agent.replaceChildren(draft.client === "own"
     ? field("User-Agent", input(draft.agent, (value) => { draft.agent = value; }, { class: "input mono" }))
@@ -169,6 +243,14 @@ export async function render(root) {
     const headers = [...(userAgent ? [["user-agent", userAgent]] : []), ...own].filter(([key]) => !given.has(key));
     let url = draft.url.trim();
     if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+    const parsed = new URL(url);
+    const request = {
+      client_ip: draft.client_ip.trim(),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: draft.method,
+      headers: [...headers, ...extra],
+      body: draft.body,
+    };
     const answer = await api.testRules({
       client_ip: draft.client_ip.trim(),
       url,
@@ -181,7 +263,7 @@ export async function render(root) {
       under_attack: draft.under_attack,
       solved: draft.solved,
     });
-    results.replaceChildren(...report(answer));
+    results.replaceChildren(...report(answer), answer.domain ? keepPanel(answer, request, (all) => drawTests(tests, all)) : "");
   };
   let form;
   const submit = button(t("Test"), async () => {
@@ -223,6 +305,11 @@ export async function render(root) {
       form,
     ),
     results,
+    tests,
+    sample,
   );
+  const failed = (slot) => (err) => slot.replaceChildren(notice("bad", t("This could not be loaded"), err.message));
+  api.ruleTests().then((all) => drawTests(tests, all)).catch(failed(tests));
+  api.trafficSample().then((held) => samplePanel(sample, held)).catch(failed(sample));
   return null;
 }

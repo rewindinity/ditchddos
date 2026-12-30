@@ -149,9 +149,11 @@ protocol bgp ditchddos {{
   neighbor 192.0.2.2 as 64512;
   passive; error wait time 1,2; {secret}
   ipv4 {{ import filter {{
+    if net = {OWN4} then accept;
     if net ~ [ {OWN4}{{32,32}} ] && (65535,666) ~ bgp_community then {{ dest = RTD_BLACKHOLE; accept; }}
     reject; }}; export none; }};
   ipv6 {{ import filter {{
+    if net = {OWN6} then accept;
     if net ~ [ {OWN6}{{128,128}} ] && (65535,666) ~ bgp_community then {{ dest = RTD_BLACKHOLE; accept; }}
     reject; }}; export none; }};{flow}
 }}
@@ -631,6 +633,151 @@ def scenario_mixed():
     print("NOTE steps:", json.dumps(node.report()["steps"]))
     node.stop()
     node.forget()
+
+
+def scenario_anycast():
+    """The node announces its networks for as long as it works, and nothing else routes to it."""
+    sh(f"ip -n isp route del {OWN4}; ip -n isp -6 route del {OWN6}")
+    router = Bird()
+    node = Node({"mode": "off"}, ha={"anycast": {"networks": [OWN4, OWN6], "next_hop_v6": "2001:db8:ff::2"}})
+
+    def routes():
+        return {net for net, six in ((OWN4, ""), (OWN6, "-6"))
+                if sh(f"ip -n isp {six} route show {net}").strip()}
+
+    def tool(command):
+        return sh(f"{BIN}/ditchddos --base-dir {node.base} ha {command}", check=False)
+
+    def both():
+        return routes() == {OWN4, OWN6}
+
+    session(node, router)
+    wait("both networks are announced", both, 15, lambda: router.ctl("show route all"))
+    check("visitors reach the node over them", served() >= 0.95 and served("2001:db8:10::80") >= 0.95)
+    check("its status says so", "announced" in tool("status"), tool("status"))
+    tool("drain")
+    wait("a drained node withdraws them", lambda: not routes(), 5)
+    check("but goes on serving", node.report() is not None)
+    node.stop()
+    node.start()
+    session(node, router)
+    time.sleep(3)
+    check("it stays drained after a restart", not routes())
+    tool("resume")
+    wait("back in service, it announces them again", both, 10)
+    gone = {}
+    watch = threading.Thread(target=lambda: gone.update(at=next(
+        time.time() for _ in iter(int, 1) if not routes() or time.sleep(0.05))))
+    watch.start()
+    node.stop()
+    stopped = time.time()
+    watch.join(5)
+    check("a clean stop withdraws them before the node is gone", gone.get("at", stopped) < stopped,
+          f"{gone} {stopped}")
+    node.start()
+    session(node, router)
+    wait("a new start announces them", both, 15)
+    node.stop(signal.SIGKILL)
+    wait("a node that dies takes them along", lambda: not routes(), 15)
+    node.forget()
+    router.stop()
+    sh(f"ip -n isp route replace {OWN4} via 192.0.2.2; ip -n isp -6 route replace {OWN6} via 2001:db8:ff::2")
+
+
+def scenario_vrrp():
+    """Two nodes behind closed XDP firewalls share an address through keepalived."""
+    if not os.path.exists(f"{BIN}/keepalived"):
+        print("SKIP keepalived is not here: set KEEPALIVED_DIR")
+        return
+    sh("ip link add lan type bridge; ip link set lan up; ip netns add cli; ip -n cli link set lo up")
+    hosts = {"cli": 9, "one": 1, "two": 2}
+    for name, last in hosts.items():
+        if name != "cli":
+            sh(f"ip netns add {name}; ip -n {name} link set lo up")
+        sh(f"ip link add l-{name} type veth peer name eth0 netns {name}; ip link set l-{name} master lan up")
+        sh(f"ip -n {name} addr add 10.20.0.{last}/24 dev eth0; "
+           f"ip -n {name} addr add 2001:db8:20::{last}/64 dev eth0 nodad; ip -n {name} link set eth0 up")
+    nodes = {}
+
+    def start(name):
+        base, last = f"/tmp/ha-{name}", hosts[name]
+        os.makedirs(f"{base}/site", exist_ok=True)
+        with open(f"{base}/site/index.html", "w") as out:
+            out.write(name)
+        with open(f"{base}/config.json", "w") as out:
+            json.dump({
+                "node_id": name, "setup_completed": True, "metrics": {"enabled": False},
+                "listeners": {"http_bind": "[::]:8080", "https_bind": "127.0.0.1:0"},
+                "xdp": {"firewall": {"mode": "allow_selected", "ssh_port": 22}},
+                "ha": {"vrrp": {"addresses": ["10.20.0.100/24", "2001:db8:20::100/64"], "interface": "eth0",
+                                "router_id": 51, "priority": 150 - last, "source": f"10.20.0.{last}",
+                                "peers": [f"10.20.0.{3 - last}"]}},
+                "domains": [{"domain": "lab.test", "tls": {"mode": "none"},
+                             "mode": {"type": "static", "root_dir": f"{base}/site"},
+                             "waf": {"anti_bot": {"cli_tools_action": "pass"}}}]}, out)
+        # Each has pinned maps of its own.
+        nodes[name] = subprocess.Popen(
+            ["ip", "netns", "exec", name, "sh", "-c",
+             f"mount -t bpf bpf /sys/fs/bpf && ditchddos-xdp attach -B -o {BIN}/ditchddos_kern.o eth0 && "
+             f"exec ditchddos --waf-only --base-dir {base}"],
+            stdout=open("/tmp/node.log", "a"), stderr=subprocess.STDOUT, env={**os.environ, "NO_COLOR": "1"})
+
+    def tool(name, command):
+        return sh(f"ip netns exec {name} ditchddos --base-dir /tmp/ha-{name} ha {command}", check=False)
+
+    def holders(address="10.20.0.100"):
+        return [name for name in ("one", "two") if f" {address}/" in sh(f"ip -n {name} addr show dev eth0")]
+
+    def ask(address="10.20.0.100", port=8080):
+        host = f"[{address}]" if ":" in address else address
+        return sh(f"ip netns exec cli curl -s --max-time 0.5 -H 'Host: lab.test' http://{host}:{port}/; echo =$?",
+                  check=False).strip()
+
+    def moved(what, name, seconds=15):
+        started, answer = time.time(), ""
+        while time.time() - started < seconds and answer != f"{name}=0":
+            answer = ask()
+        check(f"{what} (answered again after {time.time() - started:.1f} s)", answer == f"{name}=0",
+              f"{answer} {holders()} " + sh("grep -vE 'ARP|Advert' /tmp/keepalived-one.log | tail -n 25", check=False))
+        check("  over IPv6 as well", any(ask("2001:db8:20::100") == f"{name}=0" or time.sleep(0.3)
+                                         for _ in range(20)), ask("2001:db8:20::100"))
+        time.sleep(4)
+        check("  and one node alone holds the address", holders() == [name] == holders("2001:db8:20::100"), holders())
+
+    guards = []
+    for name in ("one", "two"):
+        start(name)
+    for name in ("one", "two"):
+        wait(f"{name} works", lambda: "takes traffic" in tool(name, "status"), 20)
+        with open(f"/tmp/{name}.conf", "w") as out:
+            out.write(tool(name, "keepalived"))
+        guards.append(subprocess.Popen(
+            ["ip", "netns", "exec", name, "keepalived", "-n", "-l", "-D", "-P", "-f", f"/tmp/{name}.conf",
+             "-p", f"/run/k-{name}.pid", "-r", f"/run/v-{name}.pid"],
+            stdout=open(f"/tmp/keepalived-{name}.log", "w"), stderr=subprocess.STDOUT))
+        time.sleep(4)
+    moved("the first node holds the address", "one", 20)
+    check("the firewall is closed on both", all(
+        ask(f"10.20.0.{last}", 9999) == "=28" for last in (1, 2)), ask("10.20.0.1", 9999))
+    nodes["one"].kill()
+    nodes["one"].wait()
+    moved("after a crash the other one takes over", "two")
+    start("one")
+    wait("the first works again", lambda: "takes traffic" in tool("one", "status"), 20)
+    time.sleep(6)
+    check("and leaves the address where it is", holders() == ["two"], holders())
+    tool("two", "drain")
+    moved("a drained node hands it over", "one")
+    tool("two", "resume")
+    time.sleep(5)
+    sh("ip link set l-one down")
+    started = time.time()
+    while ask() != "two=0" and time.time() - started < 15:
+        pass
+    check(f"a node cut off from the network is replaced ({time.time() - started:.1f} s)", ask() == "two=0", ask())
+    for process in (*guards, *nodes.values()):
+        process.terminate()
+        process.wait()
 
 
 def main():

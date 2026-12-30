@@ -136,6 +136,7 @@ fn report(node: &str, incidents: Vec<Incident>) -> (String, Result<NodeReport, S
         node.to_string(),
         Ok(NodeReport {
             defense: None,
+            ha: None,
             node_id: node.to_string(),
             incidents,
             xdp_active: false,

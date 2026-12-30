@@ -10,6 +10,12 @@ the panel) before updating.
   link and notes escalation steps, and changes nothing. Turning on `defense.carpet` or `defense.upstream`
   needs `ditchddos-xdp@*` reloaded. Update every node before you set `defense` keys on a panel that
   pushes to it, since older releases refuse a configuration with them.
+- To v0.0.6: before you let `defense.upstream` ask your provider or change DNS, read
+  [what it can break](attack-response.md#before-you-turn-it-on). It stays off until you set it.
+- To v0.0.6: `ha`, `traffic_sample`, and `grpc`, `rule_tests` and `waf.graphql` on a domain are new and off.
+  Older releases refuse a configuration with them, so update every node before you set them on a panel.
+  With `traffic_sample.enabled` a node keeps addresses, paths and headers of some visitors in memory for up to a
+  day ([waf.md](waf.md#checking-a-change-on-recent-traffic)); a new installation has it on, an updated one does not.
 - To v0.0.6: reload `ditchddos-xdp@*` for the filter fixes below, which the installer does; L7 alone does
   not bring them.
 - To v0.0.6: countries, networks and ASNs you let through, uptime monitors, `listeners.trusted_proxies`

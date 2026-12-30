@@ -291,6 +291,68 @@ bodies that break the schema 400), API keys or JWT authentication (HS256, or RS2
 JWKS URL) and a limit per key or token subject. `mode` `log`, the default, only records what
 `enforce` would refuse. See `api/domain/api-protection.md`.
 
+## GraphQL
+
+One GraphQL query can ask for a whole database, so rate limits alone do not protect such an API.
+`waf.graphql` on a domain (**API protection** in the panel) reads each query and refuses the ones that ask for too much:
+
+```json
+"graphql": { "mode": "log", "paths": ["/graphql"], "max_depth": 12, "max_cost": 5000 }
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `mode` | `off` | `log` records what `enforce` would refuse and lets it through. Start with `log` |
+| `paths` | `[]` | Path prefixes, at most 32 |
+| `max_depth` | 12 | Fields inside fields |
+| `max_cost` | 5000 | Fields the answer may hold. Lists multiply what is in them by `first`, `last`, `limit`, `take`, `size` or `per_page` |
+| `max_aliases` | 30 | The same field asked for under several names, a way around rate limits |
+| `max_batch` | 10 | Operations in one request |
+| `allow_introspection` | `false` | Whether anyone may read the schema |
+| `max_query_bytes`, `max_body_bytes` | 32 KiB, 1 MiB | The query alone, and the request with its variables |
+
+A refused request gets a GraphQL error with status 400, 403 for introspection, 413 for its size or 415 for
+a body that is not JSON, a form or `application/graphql`. The rules are `graphql:depth`, `graphql:cost` and so on. What to know:
+
+- **The cost is an estimate.** DitchDDoS does not know your schema: a list without an argument counts
+  as one entry, and an expensive field like a cheap one. Keep limits in the backend too.
+- Turning introspection off breaks GraphiQL, code generators and some clients on that address. It hides
+  the schema, it does not protect it.
+- File uploads (`multipart/form-data`) are refused on these paths. In `log` mode they pass.
+- Persisted queries sent as a hash are not judged, since the text is not in the request.
+- Subscriptions over WebSocket are not read after the connection opens.
+- A body over `max_body_bytes` whose length was not announced is refused in `log` mode as well, because
+  it has already been read.
+
+## gRPC
+
+```json
+"grpc": { "enabled": true, "methods": ["shop.v1.Orders", "shop.v1.Users/Get"] }
+```
+
+`grpc` on a proxy domain passes gRPC calls on over HTTP/2, with streams in both directions and trailers.
+Without it such calls are treated as ordinary HTTP. The backend has to speak HTTP/2: without TLS for
+`http://` (h2c), with it for `https://`. Clients need HTTP/2 to this node, which means HTTPS for most.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `methods` | `[]` | Services, or single methods, that may be called; empty allows all. Others get `UNIMPLEMENTED` |
+| `max_message_bytes` | 4 MiB | The largest message a client may send |
+| `idle_timeout_secs` | 300 | Ends a call in which neither side sent anything for that long |
+| `max_calls_per_client` | 100 | Calls one address may have open |
+
+Refusals are gRPC errors, so clients understand them: a blocked client gets `PERMISSION_DENIED`, one over a
+limit `RESOURCE_EXHAUSTED`. What to know:
+
+- A gRPC client cannot solve a challenge. In Under Attack mode only calls to methods listed in `methods`
+  are let through without one, so list them.
+- Client libraries send a User-Agent such as `grpc-go/1.70.0`. If anti-bot rules stop them, add a `pass` rule for it.
+- Messages are not read: attack patterns inside protobuf are not found.
+- Do not put gRPC paths under `waf.api.paths`. The contract check waits for whole bodies, which a stream never has.
+- Path routes choose the backend only; they do not change the path of a call.
+- gRPC-Web is ordinary HTTP and needs none of this. gRPC over HTTP/3 is not supported.
+- `idle_timeout_secs` cuts quiet streams. Let the application send something more often, or raise it.
+
 ## OWASP CRS subset
 
 `waf.crs` on a domain runs rules in OWASP CRS format with anomaly scoring at paranoia level 1 or
@@ -314,3 +376,35 @@ also runs through the live program with `BPF_PROG_TEST_RUN`; that one counts as 
 counters and in the per-source limits. The test knows nothing of what a client did before, so adaptive
 protection, scan protection, the limits of API keys and how full a waiting room is are left out. It
 runs on the panel's own node. See `api/general/rule-test.md`.
+
+### Tests that run by themselves
+
+**Keep as a test** saves the request and the answer you expect, such as "Googlebot gets through" or
+"the office may open /admin", in the domain's `rule_tests` (at most 100). Whenever that domain's page is
+saved, its tests run against the new settings. A change that breaks a test that held before is refused with the
+name of the test, and goes through once you confirm it. Over the API that is status 412 and
+`ignore_rule_tests`.
+
+The tests of a domain run only when that domain is saved. Changes elsewhere are not stopped: `config.json`
+edited by hand, a list or feed that updates itself, global settings, restore points. The **Rule test** page
+shows how each test ends now.
+
+### Checking a change on recent traffic
+
+**Check on recent traffic**, next to **Save changes** on a domain's pages, runs requests of the last day through the
+saved and the changed settings, and shows whose answer would change: how many requests, from how many
+addresses, how many of them signed in, and examples.
+
+It needs `traffic_sample.enabled`, which new installations have on. Existing ones turn it on on the
+**Rule test** page. Each node then keeps a sample in its memory, never on disk: at most a day, 32 MiB, and 40
+requests of each kind (signed in, passed, stopped) per domain and quarter of an hour.
+
+- **It keeps personal data**: addresses, paths with their query, User-Agents and other headers. Values
+  of cookies, `Authorization` and similar headers are replaced. Name it in your privacy notice if you have to have
+  one, or leave it off. Panel users see examples only with `stats: read`.
+- **The numbers are estimates** scaled up from the sample. A small group of clients can be missing from it.
+  "Nothing changes" means nothing in the sample changes.
+- **"Signed in" is a guess**: a request with a session cookie or `Authorization` header that the backend answered without an error.
+- Not judged: request bodies, and so GraphQL queries; rate limits; bans; adaptive, scan and pentest protection; XDP.
+- The sample starts empty with every start of the node.
+- It covers the settings of that domain, not global ones.

@@ -459,6 +459,21 @@ impl ClusterClient {
             .await
     }
 
+    pub(super) async fn replay(
+        &self,
+        node: &NodeAddress,
+        body: Bytes,
+    ) -> Result<crate::replay::ReplayReport, ClusterError> {
+        self.json(
+            node,
+            Method::POST,
+            "replay",
+            body,
+            crate::replay::CALL_TIMEOUT,
+        )
+        .await
+    }
+
     pub(super) async fn flush_preset(
         &self,
         node: &NodeAddress,

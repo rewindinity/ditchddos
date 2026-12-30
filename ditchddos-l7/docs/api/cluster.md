@@ -60,3 +60,4 @@ so fields are added, never removed, and new behaviour is negotiated.
 | Ask the provider, approve or withdraw (`action` as in the panel API, and `by`) | `POST /cluster/v1/defense` |
 | Bans this node offers, after `?epoch=` and `&after=` | `GET /cluster/v1/shared-bans` |
 | Bans from other nodes | `POST /cluster/v1/shared-bans` |
+| The node's traffic sample run through two versions of a domain (`current`, `proposed`) | `POST /cluster/v1/replay` |

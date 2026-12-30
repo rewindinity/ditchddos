@@ -35,6 +35,7 @@ use crate::ipset::{IpSetLookup, IpSetManager};
 use crate::proxy::{early_rejection_response, validate_upstream};
 use crate::server::handler::{ReqBody, RespBody, empty_response_body};
 use crate::server::metadata::RequestContext;
+pub(crate) use body::is_encoded;
 use http::header::HeaderValue;
 use http::{Method, Request, Response, StatusCode};
 use std::borrow::Cow;

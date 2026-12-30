@@ -171,6 +171,11 @@ pub enum Command {
         #[command(subcommand)]
         action: AdminCommand,
     },
+    /// Shares addresses with another node, so that one takes over when the other fails.
+    Ha {
+        #[command(subcommand)]
+        action: HaCommand,
+    },
     /// Joins or leaves a cluster of nodes.
     Cluster {
         #[command(subcommand)]
@@ -199,6 +204,21 @@ pub enum DomainCommand {
         #[arg(long, short)]
         yes: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub enum HaCommand {
+    /// Shows which shared addresses this node holds and which networks it announces.
+    Status,
+    /// Prints the configuration of keepalived for this node, from `ha.vrrp` in `config.json`.
+    Keepalived,
+    /// Exits with 0 while this node may take traffic. keepalived runs it every second.
+    Check,
+    /// Takes this node out of service, for maintenance: its addresses move to another node. It
+    /// stays out after a restart, until `ha resume`.
+    Drain,
+    /// Puts this node back in service.
+    Resume,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]

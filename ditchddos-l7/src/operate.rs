@@ -1,7 +1,7 @@
 //! The everyday commands: `status`, `doctor`, `menu`, `domain`, `ban`, `panel` and `reload`. They
 //! print for a person, so each problem names the command or page that fixes it.
 
-use crate::cli::{CliArgs, Command, DomainCommand, OperatingMode};
+use crate::cli::{CliArgs, Command, DomainCommand, HaCommand, OperatingMode};
 use crate::cluster::scopes::SyncState;
 use crate::config::{
     ConfigEngine, DitchConfig, DomainConfig, DomainMode, PanelTlsConfig, TelemetryMode,
@@ -122,6 +122,7 @@ pub fn run(args: &CliArgs) -> ExitCode {
             }
             Some(Command::Unban { address }) => unban(args, address).await,
             Some(Command::Bans { limit }) => bans(args, *limit).await,
+            Some(Command::Ha { action }) => ha(args, *action).await,
             _ => Err("not an everyday command".to_string()),
         }
     });
@@ -788,6 +789,79 @@ fn panel(args: &CliArgs) -> Result<ExitCode, String> {
     }
     println!("\nForgot the password?       sudo ditchddos admin reset-password");
     println!("Lost the authenticator?    sudo ditchddos admin disable-totp");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Short enough that keepalived hears it before it gives up on the check.
+const CHECK_TIMEOUT: Duration = Duration::from_millis(1500);
+
+async fn ha(args: &CliArgs, action: HaCommand) -> Result<ExitCode, String> {
+    let drain = match action {
+        HaCommand::Keepalived => {
+            let config = read_config(args)?;
+            let program = std::env::current_exe().map_err(|err| err.to_string())?;
+            let base =
+                std::path::absolute(layout(args).base_dir()).map_err(|err| err.to_string())?;
+            let text = crate::defense::ha::keepalived_config(&config.ha, &program, &base)
+                .ok_or("ha.vrrp is not set in config.json; docs/high-availability.md shows how")?;
+            if let Some(unsafe_part) = crate::defense::ha::not_only_roots(&program) {
+                eprintln!(
+                    "Warning: others than root can change {}. keepalived then ignores the check \
+                     without an error, and a node that fails keeps the address.",
+                    unsafe_part.display()
+                );
+            }
+            print!("{text}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        HaCommand::Check => {
+            let asked = ask_node(args, &ControlRequest::Ha { drain: None });
+            let reply = tokio::time::timeout(CHECK_TIMEOUT, asked)
+                .await
+                .map_err(|_| "the node does not answer".to_string())??;
+            return match reply {
+                ControlReply::Ha { serving: true, .. } => Ok(ExitCode::SUCCESS),
+                _ => Err("this node is drained".to_string()),
+            };
+        }
+        HaCommand::Status => None,
+        HaCommand::Drain => Some(true),
+        HaCommand::Resume => Some(false),
+    };
+    let ControlReply::Ha { serving, report } =
+        ask_node(args, &ControlRequest::Ha { drain }).await?
+    else {
+        return Err("the node answered a different request".to_string());
+    };
+    println!(
+        "{}",
+        if serving {
+            "This node takes traffic."
+        } else {
+            "This node is drained: it gives up its shared addresses and announces nothing. \
+             Put it back with: ditchddos ha resume"
+        }
+    );
+    let Some(report) = report else {
+        println!("No shared addresses or announced networks are set (ha in config.json).");
+        return Ok(ExitCode::SUCCESS);
+    };
+    for shared in &report.addresses {
+        let state = if shared.held {
+            "held here"
+        } else {
+            "elsewhere"
+        };
+        println!("  {}  {state}", shared.address);
+    }
+    for network in &report.networks {
+        let state = if report.announced {
+            "announced"
+        } else {
+            "not announced"
+        };
+        println!("  {network}  {state}");
+    }
     Ok(ExitCode::SUCCESS)
 }
 

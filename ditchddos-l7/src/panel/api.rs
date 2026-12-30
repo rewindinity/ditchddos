@@ -551,7 +551,7 @@ impl Panel {
             (
                 _,
                 ["signatures", ..]
-                | ["rules", "test"]
+                | ["rules", "test" | "tests" | "sample", ..]
                 | ["domains", _, "api", ..]
                 | ["cluster", "sync" | "preview", ..],
             )

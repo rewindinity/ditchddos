@@ -25,6 +25,7 @@ import {
 } from "../ui.js";
 import { keyExchangeName } from "../stats.js";
 import { t } from "../i18n.js";
+import { saveDomain } from "./domain/impact.js";
 
 const MODES = [["off", t("Off")], ["overall", t("Overall")], ["full", t("Full")]];
 const MODE_HINTS = {
@@ -100,7 +101,7 @@ function addJa4(row) {
         const list = view.domain.waf.anti_bot.ja4_tool_fingerprints;
         if (!known(list)) {
           list.push(row.ja4_hash);
-          await api.updateDomain(row.domain, view.domain, view.revision);
+          await saveDomain(row.domain, view);
         }
       }
       toast(t("Fingerprint added"));
@@ -194,7 +195,7 @@ async function changeDomain(name, { title, body, action, change, done }) {
   const view = (await api.domains()).find(({ domain }) => domain.domain === name);
   if (!view) throw new Error(t("{name} is no longer configured.", { name }));
   const note = change(view.domain);
-  await api.updateDomain(name, view.domain, view.revision);
+  await saveDomain(name, view);
   toast(note ? `${done} ${note}` : done);
 }
 

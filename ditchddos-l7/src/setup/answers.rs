@@ -325,6 +325,7 @@ impl SetupAnswers {
             config.adaptive.mode = crate::config::AdaptiveMode::Enforce;
             config.repeat_bans.enabled = true;
             config.pentest_guard.mode = crate::config::AdaptiveMode::Enforce;
+            config.traffic_sample.enabled = true;
         }
         config.setup_completed = true;
         config.role = Some(RoleConfig {
@@ -790,10 +791,12 @@ mod tests {
             config.pentest_guard.mode,
             crate::config::AdaptiveMode::Enforce
         );
+        assert!(config.traffic_sample.enabled);
         let again = answers
             .apply(&DitchConfig::default(), &layout)
             .expect("a setup run on a server that is already set up");
         assert!(again.config.adaptive.is_default() && again.config.repeat_bans.is_default());
+        assert!(!again.config.traffic_sample.enabled);
         assert_eq!(
             config.role,
             Some(RoleConfig {

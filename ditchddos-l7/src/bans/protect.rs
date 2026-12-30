@@ -159,6 +159,15 @@ pub fn guard_exempt_networks(config: &DitchConfig, resolvers: &[IpAddr]) -> Vec<
 pub fn firewall_exempt_networks(config: &DitchConfig) -> Vec<IpNetwork> {
     let mut networks = admin_networks(config);
     networks.extend(cluster_peer_networks(config));
+    // VRRP is an IP protocol of its own, which a firewall that opens chosen ports refuses.
+    networks.extend(
+        config
+            .ha
+            .vrrp
+            .iter()
+            .flat_map(|vrrp| &vrrp.peers)
+            .map(|peer| IpNetwork::from(*peer)),
+    );
     networks.extend(backend_addresses(config).map(IpNetwork::from));
     networks.extend(
         config
@@ -406,6 +415,11 @@ mod tests {
                 "2001:db8::40/128"
             ]
         );
+        config.ha = serde_json::from_value(serde_json::json!({ "vrrp": {
+            "addresses": ["198.18.0.10/24"], "interface": "eth0", "router_id": 51,
+            "priority": 100, "peers": ["10.0.0.7"], "source": "10.0.0.6",
+        } }))
+        .expect("ha");
         let passing: Vec<String> = firewall_exempt_networks(&config)
             .iter()
             .map(ToString::to_string)
@@ -414,6 +428,7 @@ mod tests {
             passing,
             [
                 "10.0.0.2/32",
+                "10.0.0.7/32",
                 "10.9.0.1/32",
                 "192.0.2.0/24",
                 "198.51.100.40/32",

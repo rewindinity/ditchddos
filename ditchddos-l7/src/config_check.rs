@@ -33,6 +33,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     config.scan_protection.validate("scan_protection")?;
     config.adaptive.validate("adaptive")?;
     config.defense.validate()?;
+    config.ha.validate(config.defense.upstream.bgp.as_ref())?;
     config.pentest_guard.validate("pentest_guard")?;
     config.repeat_bans.validate("repeat_bans")?;
     crate::feeds::validate_feeds(&config.feeds)?;
@@ -60,6 +61,9 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
             ));
         }
         crate::config::validate_api(&domain.waf.api, &domain.domain)?;
+        domain.waf.graphql.validate(&domain.domain)?;
+        domain.grpc.validate(&domain.domain)?;
+        crate::config::validate_rule_tests(&domain.rule_tests, &domain.domain)?;
         crate::config::validate_crs(&domain.waf.crs, &domain.domain)?;
         crate::config::validate_access(&domain.access, &domain.protocols, &domain.domain)?;
         crate::config::validate_login(&domain.waf.login, &domain.domain)?;

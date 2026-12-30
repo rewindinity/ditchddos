@@ -60,3 +60,8 @@ restart. A set that could not be fetched again for 24 hours is no longer trusted
 `endpoints`, answering `{"endpoints": count}`. The path of the first server URL prefixes every
 path; required query parameters, local `$ref`s and the `application/json` request body schema are
 read. Other parts of the document are ignored.
+
+## GraphQL and gRPC
+
+`.domain.waf.graphql` and `.domain.grpc` are changed with the same route. Fields, defaults and what they
+cannot see are in [waf.md](../../waf.md#graphql).

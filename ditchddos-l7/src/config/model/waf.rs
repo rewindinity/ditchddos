@@ -154,6 +154,9 @@ pub struct DomainWafConfig {
     /// API paths, their contract, authentication and limits per caller.
     #[serde(skip_serializing_if = "crate::config::ApiConfig::is_default")]
     pub api: crate::config::ApiConfig,
+    /// What one GraphQL request may ask for.
+    #[serde(skip_serializing_if = "crate::config::GraphqlConfig::is_default")]
+    pub graphql: crate::config::GraphqlConfig,
     /// The OWASP CRS subset with anomaly scoring.
     #[serde(skip_serializing_if = "crate::config::CrsConfig::is_default")]
     pub crs: crate::config::CrsConfig,
@@ -293,6 +296,7 @@ impl Default for DomainWafConfig {
             paused: false,
             auto_signatures: AutoSignatureConfig::default(),
             api: crate::config::ApiConfig::default(),
+            graphql: crate::config::GraphqlConfig::default(),
             crs: crate::config::CrsConfig::default(),
             decoys: DecoyConfig::default(),
             login: crate::config::LoginConfig::default(),

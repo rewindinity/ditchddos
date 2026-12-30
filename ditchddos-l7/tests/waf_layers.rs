@@ -9,7 +9,7 @@ use ditchddos_l7::config::{
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::{L7Server, ServerError};
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, crypto_provider, load_certified_key_from_pem_bytes};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink, WafConfigError, WafEngine, WafRequest};
 use ditchddos_l7::{CliArgs, RuntimeContext, XdpControl};
 use http::header::{HOST, USER_AGENT};
@@ -102,6 +102,8 @@ fn domain_named(name: &str, backend: &Backend) -> DomainConfig {
         headers: HeadersConfig::default(),
         redirects: Vec::new(),
         waiting_room: Default::default(),
+        grpc: Default::default(),
+        rule_tests: Vec::new(),
     }
 }
 
@@ -702,6 +704,8 @@ fn an_asn_rule_must_name_an_as_or_a_group() {
         headers: HeadersConfig::default(),
         redirects: Vec::new(),
         waiting_room: Default::default(),
+        grpc: Default::default(),
+        rule_tests: Vec::new(),
     };
     let err = WafEngine::validate(&config_with(vec![backend_free])).expect_err("refused");
     assert!(

@@ -288,6 +288,11 @@ may hold, so large lists such as bitwire's arrive whole.
 `defense.shared_bans` bans a client on every node once one node caught it attacking: see
 [attack response](attack-response.md#bans-shared-in-the-cluster).
 
+## When a node fails
+
+Nodes of a cluster share settings, not traffic. To have one take over the address of another, or to
+announce a network from several, see [high availability](high-availability.md).
+
 ## Alerts
 
 Besides `node_down` (a node unreachable or out of sync), the `cluster_sync` event reports a push that

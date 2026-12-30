@@ -2037,6 +2037,33 @@ paths:
           "$ref": "#/components/responses/Error"
         "5XX":
           "$ref": "#/components/responses/Error"
+  "/api/domains/{name}/preview":
+    post:
+      tags:
+        - "Domains"
+      operationId: "preview_domain"
+      summary: "What a change would do, without saving it."
+      x-token-permission:
+        area: "domains"
+        access: "read"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/domain/domains.md#post-apidomainsnamepreview"
+      description: "What a change would do, without saving it. The body is that of `PUT`. The reply holds:\n\nToken permission: `domains: read` (examples with `stats: read`). Domain-limited tokens: domain."
+      parameters:
+        - name: "name"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+      requestBody:
+        "$ref": "#/components/requestBodies/Json"
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
   "/api/domains/{name}/purge":
     post:
       tags:
@@ -2771,6 +2798,45 @@ paths:
           "$ref": "#/components/responses/Error"
         "5XX":
           "$ref": "#/components/responses/Error"
+  "/api/rules/sample":
+    get:
+      tags:
+        - "Rule test"
+      operationId: "traffic_sample"
+      summary: "The traffic sample."
+      x-token-permission:
+        area: "domains"
+        access: "read"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/rule-test.md#rule-test"
+      description: "Token permission: `domains: read`."
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+    put:
+      tags:
+        - "Rule test"
+      operationId: "put_traffic_sample"
+      summary: "Keep a sample or not."
+      x-token-permission:
+        area: "settings"
+        access: "write"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/rule-test.md#rule-test"
+      description: "Token permission: `settings: write`."
+      requestBody:
+        "$ref": "#/components/requestBodies/Json"
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
   "/api/rules/test":
     post:
       tags:
@@ -2782,7 +2848,53 @@ paths:
         access: "read"
       externalDocs:
         url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/rule-test.md#rule-test"
-      description: "Token permission: `domains: read`."
+      description: "Token permission: `domains: read`. Domain-limited tokens: domain."
+      requestBody:
+        "$ref": "#/components/requestBodies/Json"
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+  "/api/rules/tests":
+    get:
+      tags:
+        - "Rule test"
+      operationId: "all_rule_tests"
+      summary: "Saved tests and how they end now."
+      x-token-permission:
+        area: "domains"
+        access: "read"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/rule-test.md#rule-test"
+      description: "Token permission: `domains: read`. Domain-limited tokens: filtered."
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+  "/api/rules/tests/{name}":
+    put:
+      tags:
+        - "Rule test"
+      operationId: "put_rule_tests"
+      summary: "Replace the tests of a domain."
+      x-token-permission:
+        area: "domains"
+        access: "write"
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/general/rule-test.md#rule-test"
+      description: "Token permission: `domains: write`. Domain-limited tokens: domain."
+      parameters:
+        - name: "name"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
       requestBody:
         "$ref": "#/components/requestBodies/Json"
       responses:
@@ -4446,6 +4558,25 @@ paths:
         - "Cluster worker API"
       operationId: "reload"
       summary: "Reload the configuration from disk."
+      externalDocs:
+        url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/cluster.md#routes"
+      requestBody:
+        "$ref": "#/components/requestBodies/Json"
+      responses:
+        "200":
+          "$ref": "#/components/responses/Ok"
+        "4XX":
+          "$ref": "#/components/responses/Error"
+        "5XX":
+          "$ref": "#/components/responses/Error"
+      security:
+        - clusterKey: []
+  "/cluster/v1/replay":
+    post:
+      tags:
+        - "Cluster worker API"
+      operationId: "replay"
+      summary: "The node's traffic sample run through two versions of a domain (`current`, `proposed`)."
       externalDocs:
         url: "https://github.com/rewindinity/ditchddos/blob/main/ditchddos-l7/docs/api/cluster.md#routes"
       requestBody:

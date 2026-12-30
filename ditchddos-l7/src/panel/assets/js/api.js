@@ -83,8 +83,14 @@ export const api = {
   domain: (name) => request("GET", `domains/${segment(name)}`),
   createDomain: (domain, certificate) =>
     request("POST", "domains", { json: certificate ? { domain, certificate } : { domain } }),
-  updateDomain: (name, domain, revision) =>
-    request("PUT", `domains/${segment(name)}`, { json: { domain, revision } }),
+  updateDomain: (name, domain, revision, ignoreRuleTests = false) =>
+    request("PUT", `domains/${segment(name)}`, { json: { domain, revision, ignore_rule_tests: ignoreRuleTests } }),
+  previewDomain: (name, domain, revision) =>
+    request("POST", `domains/${segment(name)}/preview`, { json: { domain, revision } }),
+  ruleTests: () => request("GET", "rules/tests"),
+  saveRuleTests: (name, tests) => request("PUT", `rules/tests/${segment(name)}`, { json: tests }),
+  trafficSample: () => request("GET", "rules/sample"),
+  saveTrafficSample: (settings) => request("PUT", "rules/sample", { json: settings }),
   deleteDomain: (name) => request("DELETE", `domains/${segment(name)}`),
   purgeCache: (name, target) =>
     request("POST", `domains/${segment(name)}/purge`, target ? { json: target } : {}),

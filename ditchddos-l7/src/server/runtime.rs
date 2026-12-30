@@ -112,6 +112,7 @@ pub(crate) struct DomainRuntime {
     redirects: OnceLock<crate::edge::Redirects>,
     adaptive: OnceLock<crate::adaptive::DomainGuard>,
     signatures: OnceLock<Arc<crate::waf::signatures::DomainState>>,
+    pub(crate) sample: OnceLock<Arc<crate::replay::DomainSample>>,
     pub(crate) detector: crate::notify::DetectorSlot,
     pub(crate) telemetry: crate::telemetry::TallySlot,
     pub(crate) upstreams: crate::proxy::UpstreamSlot,

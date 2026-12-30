@@ -3,7 +3,9 @@
 //! counted, logged or banned.
 
 use crate::access::LOGIN_PATH;
-use crate::config::{AccessMode, ChallengeType, DitchConfig, DomainConfig, DomainMode};
+use crate::config::{
+    AccessMode, ChallengeType, DitchConfig, DomainConfig, DomainMode, ExpectedAnswer, RuleTestCase,
+};
 use crate::ipset::IpSetManager;
 use crate::server::handler::{
     ReqBody, extract_request_host, full_response_body, validate_transport_and_protocol_policy,
@@ -192,6 +194,144 @@ pub(crate) struct Report {
     pub(crate) changes: Vec<Change>,
 }
 
+impl Step {
+    pub(crate) const fn answer(&self) -> ExpectedAnswer {
+        match self.action {
+            Action::Pass | Action::Allow | Action::Queue | Action::Redirect => ExpectedAnswer::Pass,
+            Action::Challenge | Action::SignIn => ExpectedAnswer::Challenge,
+            Action::Drop | Action::Ban => ExpectedAnswer::Block,
+        }
+    }
+}
+
+/// A request that was really sent, as [`crate::replay`] keeps it.
+#[derive(Debug, Clone)]
+pub(crate) struct Recorded {
+    pub(crate) peer: SocketAddr,
+    pub(crate) encrypted: bool,
+    pub(crate) ja4: Option<String>,
+    pub(crate) host: String,
+    pub(crate) method: Method,
+    pub(crate) uri: String,
+    pub(crate) version: Version,
+    pub(crate) headers: Vec<(HeaderName, Box<[u8]>)>,
+    /// It carried a clearance, which itself is not kept.
+    pub(crate) cleared: bool,
+}
+
+impl Recorded {
+    pub(crate) fn size(&self) -> usize {
+        size_of::<Self>()
+            + self.host.len()
+            + self.uri.len()
+            + self.ja4.as_ref().map_or(0, String::len)
+            + self
+                .headers
+                .iter()
+                .map(|(_, value)| size_of::<(HeaderName, Box<[u8]>)>() + value.len())
+                .sum::<usize>()
+    }
+}
+
+/// Answers recorded requests by the rules of one domain.
+pub(crate) struct Replayer {
+    config: Arc<DitchConfig>,
+    runtime: crate::server::runtime::RuntimeHandle,
+    index: usize,
+    engine: WafEngine,
+    clients: crate::server::forwarded::ClientResolver,
+}
+
+impl Replayer {
+    pub(crate) fn new(config: DitchConfig, index: usize, ip_sets: IpSetManager) -> Self {
+        let config = Arc::new(config);
+        Self {
+            runtime: crate::server::runtime::RuntimeHandle::detached(
+                crate::server::runtime::ConfigRuntime::new(&config),
+            ),
+            config,
+            index,
+            clients: crate::server::forwarded::ClientResolver::new(Some(ip_sets.clone())),
+            engine: WafEngine::standard(ip_sets),
+        }
+    }
+
+    fn context(&self, request: &Recorded, headers: &http::HeaderMap) -> Option<RequestContext> {
+        let local = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), 443);
+        let mut connection = ConnectionMetadata::plaintext(request.peer, local);
+        if request.encrypted {
+            let sni = Some(request.host.clone());
+            let ja4 = request.ja4.clone().map(Ja4Fingerprint::from);
+            connection.security = if request.version == Version::HTTP_3 {
+                TransportSecurity::Quic {
+                    sni,
+                    alpn: None,
+                    ja4,
+                }
+            } else {
+                TransportSecurity::Tls {
+                    version: TlsProtocolVersion::Tls13,
+                    sni,
+                    alpn: None,
+                    ja4,
+                }
+            };
+        }
+        let connection = Arc::new(connection);
+        let client = self
+            .clients
+            .resolve(&connection, headers, &self.config)
+            .ok()?;
+        Some(
+            RequestContext::with_runtime(
+                connection,
+                self.runtime.clone(),
+                request.host.clone(),
+                Some(self.index),
+            )
+            .with_client(client)
+            .into_dry_run(),
+        )
+    }
+
+    fn headers(request: &Recorded) -> http::HeaderMap {
+        request
+            .headers
+            .iter()
+            .filter_map(|(name, value)| Some((name.clone(), HeaderValue::from_bytes(value).ok()?)))
+            .collect()
+    }
+
+    /// The client's address, as these settings read it from the forwarding headers.
+    pub(crate) fn client(&self, request: &Recorded) -> Option<IpAddr> {
+        Some(self.context(request, &Self::headers(request))?.client_ip())
+    }
+
+    /// `None` when the request can no longer be told, such as one of a proxy with a broken header.
+    pub(crate) async fn answer(&self, request: &Recorded) -> Option<Step> {
+        let headers = Self::headers(request);
+        let mut bench = Bench {
+            engine: self.engine.clone(),
+            banned: Arc::default(),
+            ctx: self.context(request, &headers)?,
+            method: request.method.clone(),
+            uri: request.uri.parse().ok()?,
+            version: request.version,
+            headers,
+            body: None,
+        };
+        let mut step = bench.answer().await;
+        if request.cleared
+            && let Some(tier) = step.challenge
+            && let Some(pair) = bench.clearance(tier)
+        {
+            bench.headers.append(http::header::COOKIE, pair);
+            step = bench.answer().await;
+        }
+        Some(step)
+    }
+}
+
 impl Report {
     /// Puts what the node decides about the address before the request is read in front. The first
     /// of them that drops it is the outcome.
@@ -227,7 +367,8 @@ struct Bench {
     uri: Uri,
     version: Version,
     headers: http::HeaderMap,
-    body: bytes::Bytes,
+    /// `None` when nobody knows it, so nothing that reads it is asked.
+    body: Option<bytes::Bytes>,
 }
 
 fn connection(query: &Query, uri: &Uri, encrypted: bool, ja4: Option<&str>) -> ConnectionMetadata {
@@ -259,12 +400,21 @@ fn connection(query: &Query, uri: &Uri, encrypted: bool, ja4: Option<&str>) -> C
 /// The answer to one request, as [`crate::server::handler`] would find it after the bans.
 impl Bench {
     fn request(&self) -> Request<ReqBody> {
-        let mut req = Request::new(full_response_body(self.body.clone()));
+        let mut req = Request::new(full_response_body(self.body.clone().unwrap_or_default()));
         *req.method_mut() = self.method.clone();
         *req.uri_mut() = self.uri.clone();
         *req.version_mut() = self.version;
         *req.headers_mut() = self.headers.clone();
         req
+    }
+
+    /// The cookie a client gets for solving a challenge.
+    fn clearance(&self, tier: ChallengeType) -> Option<HeaderValue> {
+        let cookie = self
+            .engine
+            .issue_clearance(&self.request(), &self.ctx, tier)?;
+        let pair = cookie.as_bytes().split(|&byte| byte == b';').next()?;
+        HeaderValue::from_bytes(pair).ok()
     }
 
     async fn answer(&self) -> Step {
@@ -314,6 +464,15 @@ impl Bench {
         {
             return Step::new("access", Action::SignIn);
         }
+        if !domain.grpc.methods.is_empty()
+            && crate::proxy::grpc::is_call(&req, domain)
+            && !domain.grpc.names(req.uri().path())
+        {
+            let mut step = Step::new("grpc", Action::Drop);
+            step.rule = Some(crate::proxy::grpc::METHOD_RULE_ID.to_owned());
+            step.status = Some(StatusCode::NOT_FOUND.as_u16());
+            return step;
+        }
         if let Some(runtime) = ctx.domain_runtime()
             && !domain.redirects.is_empty()
             && let Some(response) = runtime.redirects(domain).answer(&req, ctx.host())
@@ -326,7 +485,9 @@ impl Bench {
                 .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
             return step;
         }
-        if let Some(step) = self.read_body(req, earlier.as_ref(), active).await {
+        if self.body.is_some()
+            && let Some(step) = self.read_body(req, earlier.as_ref(), active).await
+        {
             return step;
         }
         backend(domain, &self.uri)
@@ -351,6 +512,10 @@ impl Bench {
         let req = match crate::apiguard::inspect_body(req, ctx, earlier).await {
             Ok(req) => req,
             Err(refused) => return of("body", &refused.1),
+        };
+        let req = match crate::graphql::inspect(req, ctx, earlier).await {
+            Ok(req) => req,
+            Err(refused) => return of("graphql", &refused.1),
         };
         match engine.check_login(req, ctx, earlier).await {
             // Never settled, it stays counted, as a wrong password does.
@@ -501,19 +666,14 @@ pub(crate) async fn run(
             HttpVersion::Http3 => Version::HTTP_3,
         },
         headers,
-        body: query.body.clone().into(),
+        body: Some(query.body.clone().into()),
     };
 
     if query.solved
         && let Some(tier) = bench.answer().await.challenge
-        && let Some(cookie) = bench
-            .engine
-            .issue_clearance(&bench.request(), &bench.ctx, tier)
+        && let Some(pair) = bench.clearance(tier)
     {
-        let pair = cookie.as_bytes().split(|&byte| byte == b';').next();
-        if let Some(pair) = pair.and_then(|pair| HeaderValue::from_bytes(pair).ok()) {
-            bench.headers.append(http::header::COOKIE, pair);
-        }
+        bench.headers.append(http::header::COOKIE, pair);
         bench.banned = Arc::default();
         bench.engine = engine(&bench.banned);
         bench.ctx = context();
@@ -568,6 +728,66 @@ pub(crate) async fn run(
         steps,
         outcome,
     })
+}
+
+/// How a saved test ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct CaseResult {
+    pub(crate) name: String,
+    pub(crate) expect: ExpectedAnswer,
+    /// `None` when the request cannot be made, for `error`.
+    pub(crate) got: Option<ExpectedAnswer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rule: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<String>,
+    pub(crate) holds: bool,
+}
+
+/// Runs saved tests against domain `index` of `config`, each as the first request of its client.
+pub(crate) async fn run_cases(
+    config: &Arc<DitchConfig>,
+    index: usize,
+    cases: &[RuleTestCase],
+    ip_sets: IpSetManager,
+) -> Vec<CaseResult> {
+    let domain = &config.domains[index];
+    let host = domain.domain.strip_prefix("*.").map_or_else(
+        || domain.domain.clone(),
+        |parent| format!("rule-test.{parent}"),
+    );
+    let mut results = Vec::with_capacity(cases.len());
+    for case in cases {
+        let query = Query {
+            client_ip: case.client_ip,
+            url: format!("https://{host}{}", case.path),
+            method: case.method.clone(),
+            headers: case.headers.clone(),
+            body: case.body.clone(),
+            http_version: if domain.protocols.http2 {
+                HttpVersion::Http2
+            } else {
+                HttpVersion::Http1
+            },
+            ja4: None,
+            requests: 1,
+            under_attack: false,
+            solved: false,
+        };
+        let (got, rule, error) = match run(&query, config, ip_sets.clone()).await {
+            Ok(report) => (Some(report.outcome.answer()), report.outcome.rule, None),
+            Err(why) => (None, None, Some(why)),
+        };
+        results.push(CaseResult {
+            name: case.name.clone(),
+            expect: case.expect,
+            holds: got == Some(case.expect),
+            got,
+            rule,
+            error,
+        });
+    }
+    results
 }
 
 /// What every layer says by itself, so that a rule hidden behind an earlier one shows too, with the
@@ -802,6 +1022,28 @@ mod tests {
         assert_eq!(report.domain, None);
         assert_eq!(report.outcome.status, Some(404));
         assert_eq!(report.steps.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn saved_tests_say_which_of_them_hold() {
+        let config = config(json!({ "waf": { "ip_blacklist": ["1.2.3.0/24"] } }));
+        let case = |name: &str, ip: &str, expect: &str| {
+            serde_json::from_value::<RuleTestCase>(json!({
+                "name": name, "expect": expect, "client_ip": ip, "path": "/admin?x=1",
+                "headers": [["user-agent", FIREFOX], ["accept", "text/html"],
+                    ["accept-language", "en"], ["accept-encoding", "gzip"]],
+            }))
+            .expect("case")
+        };
+        let cases = [
+            case("office", "8.8.4.4", "pass"),
+            case("blocked range", "1.2.3.9", "block"),
+            case("wrong hope", "1.2.3.9", "pass"),
+        ];
+        let results = run_cases(&config, 0, &cases, no_sets().await).await;
+        let held: Vec<bool> = results.iter().map(|result| result.holds).collect();
+        assert_eq!(held, [true, true, false], "{results:?}");
+        assert!(results[2].rule.is_some());
     }
 
     #[test]

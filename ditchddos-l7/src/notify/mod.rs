@@ -180,6 +180,8 @@ pub struct NodeReport {
     /// `None` from a node before v0.0.6.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defense: Option<Box<DefenseReport>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha: Option<Box<crate::defense::ha::HaReport>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,6 +323,11 @@ impl NodeWatch {
                 .defense
                 .as_ref()
                 .map(|defense| Box::new(defense.report())),
+            ha: self
+                .defense
+                .as_ref()
+                .and_then(Defense::ha_report)
+                .map(Box::new),
         }
     }
 }

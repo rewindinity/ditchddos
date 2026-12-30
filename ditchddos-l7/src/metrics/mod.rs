@@ -247,7 +247,7 @@ impl BackendErrorKind {
             ProxyError::ConnectIo(_) => Self::Connect,
             ProxyError::WriteTimeout => Self::WriteTimeout,
             ProxyError::ReadTimeout => Self::ReadTimeout,
-            ProxyError::UpstreamHttp(_) => Self::Protocol,
+            ProxyError::UpstreamHttp(_) | ProxyError::NoHttp2 => Self::Protocol,
             ProxyError::NoDescriptor => Self::Saturated,
             ProxyError::InvalidBackendUrl { .. }
             | ProxyError::UnsupportedBackendScheme { .. }

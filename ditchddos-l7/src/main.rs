@@ -91,7 +91,8 @@ fn main() -> Result<ExitCode> {
             | Command::Domain { .. }
             | Command::Ban { .. }
             | Command::Unban { .. }
-            | Command::Bans { .. },
+            | Command::Bans { .. }
+            | Command::Ha { .. },
         ) => Ok(ditchddos_l7::operate::run(&args)),
         #[cfg(not(unix))]
         Some(_) => {
@@ -960,6 +961,10 @@ async fn run(mut args: CliArgs) -> Result<()> {
             control.shutdown().await;
         }
         // Last of the filters: its routes should outlive the listeners, not the process.
+        if runtime.defense.leave() {
+            // Until routers have moved the traffic, the listeners stay.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
         server.shutdown().await;
         defense.shutdown().await;
         runtime.save_ban_snapshot().await;
@@ -1038,6 +1043,7 @@ async fn start_control(
             shared: Some(runtime.defense.shared_bans().clone()),
         }),
         reload: Some(reload),
+        defense: runtime.mode.runs_waf().then(|| runtime.defense.clone()),
     };
     match ditchddos_l7::control::ControlServer::start_with(runtime.layout.control_socket(), targets)
         .await

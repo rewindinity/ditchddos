@@ -4785,3 +4785,18 @@ details.advanced.fold > summary {
     min-height: 38px;
   }
 }
+
+.traffic-shift {
+  display: grid;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.traffic-shift .row-actions {
+  justify-content: flex-start;
+}
+
+.field-grid + .row-actions,
+.table-wrap + .row-actions {
+  margin-top: 14px;
+}

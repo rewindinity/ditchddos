@@ -15,7 +15,9 @@ import {
   toggle,
 } from "../../ui.js";
 import { loadDomain, missing } from "./common.js";
+import { graphqlSection, grpcSection } from "./protocols.js";
 import { t, tn } from "../../i18n.js";
+import { previewButton, saveDomain } from "./impact.js";
 
 const MODES = () => [
   ["off", t("Off")],
@@ -54,10 +56,10 @@ export async function render(root, { domain: name }) {
   const current = name;
   const body = el("div");
   const form = editor(async () => {
-    view = await api.updateDomain(current, view.domain, view.revision);
+    view = await saveDomain(current, view);
     toast(t("Changes saved"));
     draw();
-  });
+  }, previewButton(current, () => view));
 
   async function reload() {
     view = (await loadDomain(current)) ?? view;
@@ -230,6 +232,8 @@ export async function render(root, { domain: name }) {
       contractSection(config),
       authSection(config),
       limitSection(config),
+      graphqlSection(view.domain.waf, MODES(), form.touch, draw),
+      grpcSection(view.domain, form.touch, draw),
     );
   }
 

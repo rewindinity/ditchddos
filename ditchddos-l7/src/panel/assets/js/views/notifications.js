@@ -40,6 +40,7 @@ const EVENTS = [
   ["link_saturated", t("The network link is filling up")],
   ["upstream_mitigation", t("Filtering at the provider")],
   ["escalation", t("An attack keeps getting through")],
+  ["ha_changed", t("A shared address moved between nodes")],
 ];
 const SHARE_MODES = [["off", t("Off")], ["panel", t("In the panel")], ["notify", t("In the panel and to channels")]];
 const SHARE_HOURS = [["1", t("The last hour")], ["6", t("The last 6 hours")], ["24", t("The last 24 hours")]];

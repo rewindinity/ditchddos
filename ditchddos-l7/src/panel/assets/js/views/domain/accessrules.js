@@ -3,6 +3,7 @@ import { COUNTRY_CODES, countryLabel, countryName } from "../../countries.js";
 import { el } from "../../dom.js";
 import { actionOf, button, field, formDialog, input, panel, segmented, select, table, toast, verdictControl } from "../../ui.js";
 import { language, t } from "../../i18n.js";
+import { saveDomain } from "./impact.js";
 
 // One place to let someone in or keep them out. It writes the same settings as the lists and
 // matrices of the Access rules tab: the address lists, the country rules and the AS rules.
@@ -132,7 +133,7 @@ export function accessDialog(name, onDone) {
       }
       apply(view.domain.waf, rule);
       await prepare(rule, sets);
-      await api.updateDomain(name, view.domain, view.revision);
+      await saveDomain(name, view);
       toast(t("Rule added"));
       onDone?.();
     },

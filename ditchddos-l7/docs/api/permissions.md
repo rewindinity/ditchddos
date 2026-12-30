@@ -91,6 +91,12 @@ own domains ([authentication.md](authentication.md#domains)).
 | GET | `/api/domains` | read | filtered |
 | GET | `/api/domains/{name}` | read | domain |
 | GET | `/api/domains/{name}/error-pages/{status}` | read | domain |
+| POST | `/api/domains/{name}/preview` | read; examples with `stats: read` | domain |
+| POST | `/api/rules/test` | read | domain |
+| GET | `/api/rules/tests` | read | filtered |
+| PUT | `/api/rules/tests/{domain}` | write | domain |
+| GET | `/api/rules/sample` | read | |
+| PUT | `/api/rules/sample` | `settings: write` | |
 | GET | `/api/upstreams` | read | |
 | POST | `/api/edge/check` | read | |
 | POST | `/api/domains` | write | own names only |

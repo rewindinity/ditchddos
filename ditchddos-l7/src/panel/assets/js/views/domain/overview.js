@@ -14,6 +14,7 @@ import { domainHref, domainsChanged, loadDomain, missing } from "./common.js";
 import { applyLevel, currentLevel, levelName, LEVEL_CHOICES } from "./level.js";
 import { LONG_RANGES, change, encryptionBars, encryptionLines, metric, nodeTable, pqMetric, sourceHint, trend, wholeBuckets } from "../../stats.js";
 import { t } from "../../i18n.js";
+import { saveDomain } from "./impact.js";
 
 const REFRESH_MS = 10_000;
 const RANGES = LONG_RANGES;
@@ -115,7 +116,7 @@ function quickActions(name, onChanged) {
     const fresh = await loadDomain(name);
     if (!fresh) throw new Error(t("{name} is no longer configured.", { name }));
     edit(fresh.domain);
-    const view = await api.updateDomain(name, fresh.domain, fresh.revision);
+    const view = await saveDomain(name, fresh);
     toast(done);
     domainsChanged();
     onChanged(view);

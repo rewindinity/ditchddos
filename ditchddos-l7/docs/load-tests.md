@@ -94,7 +94,7 @@ addresses and AS numbers are reserved: `192.0.2.0/24`, `198.51.100.0/24`, `203.0
 `198.18.0.0/15`, `2001:db8::/32`, AS 64496–64511, 64512–65534 and from 4200000000.
 
 ```sh
-BIRD_DIR=/usr/sbin GOBGP_DIR=~/gobgp tests/deploy/bgp-lab.sh
+BIRD_DIR=/usr/sbin GOBGP_DIR=~/gobgp KEEPALIVED_DIR=/usr/sbin tests/deploy/bgp-lab.sh
 ONLY=flowspec,failures tests/deploy/bgp-lab.sh
 ```
 
@@ -106,9 +106,13 @@ ONLY=flowspec,failures tests/deploy/bgp-lab.sh
 | `http` | A provider's HTTP API that fails first |
 | `gobgp` | 32-bit AS numbers, blackhole and FlowSpec over IPv4 and IPv6 with GoBGP |
 | `shared_bans` | A ban travels between nodes, protected addresses and the limit hold |
+| `anycast` | Networks are announced, and withdrawn by a drain, a clean stop and a crash |
+| `vrrp` | Two nodes with closed XDP firewalls share an address through keepalived: a crash, a drain, a cut cable |
 | `mixed` | Visitors during a SYN, UDP and HTTP flood at once |
 
 BIRD has no FlowSpec datapath on Linux, so the lab turns the rules it received into nftables rules.
+Without `GOBGP_DIR` or `KEEPALIVED_DIR` those scenarios are skipped. On 2026-12-30 a shared address answered
+again 2.9 s after a crash, 3.0 s after a drain and 3.6 s after a cut cable.
 A provider's hardware, its limits on rules and its reaction time remain to be tested with the provider.
 
 ## Stress acceptance, 2026-11-24

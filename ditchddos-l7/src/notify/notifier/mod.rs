@@ -11,6 +11,7 @@ use crate::under_attack::{OpenIncident, Scope, Source, UnderAttack};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::net::IpAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -164,6 +165,8 @@ struct Book {
     /// By node as `counters`: when it was reported, by which `node_id`, and what.
     defense: BTreeMap<String, (u64, String, crate::defense::DefenseReport)>,
     defense_seen: HashMap<String, alerts::defense::DefenseSeen>,
+    ha: BTreeMap<String, (u64, String, crate::defense::ha::HaReport)>,
+    ha_holders: BTreeMap<IpAddr, alerts::ha::Holders>,
 }
 
 /// One switch of a domain as the whole cluster saw it.
@@ -396,6 +399,16 @@ impl Notifier {
             .book
             .lock()
             .map(|book| book.defense.clone())
+            .unwrap_or_default()
+    }
+
+    /// What each node last said about the addresses and networks it shares, by its URL.
+    #[must_use]
+    pub fn ha_reports(&self) -> BTreeMap<String, (u64, String, crate::defense::ha::HaReport)> {
+        self.inner
+            .book
+            .lock()
+            .map(|book| book.ha.clone())
             .unwrap_or_default()
     }
 
@@ -684,6 +697,7 @@ impl Notifier {
         outgoing.extend(book.certificate_alerts(reports, now));
         outgoing.extend(book.feed_alerts(reports));
         outgoing.extend(book.defense_alerts(reports, now));
+        outgoing.extend(book.ha_alerts(reports, now));
         let announced_before = book.under_attack.clone();
         outgoing.extend(book.under_attack_alerts(reports, now));
         let announced = (book.under_attack != announced_before)

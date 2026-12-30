@@ -6,6 +6,10 @@ at a time (429 while another runs). Nothing is logged, counted or banned.
 | Action | Route | Permission |
 |---|---|---|
 | Test a request | `POST /api/rules/test` | `domains: read` |
+| Saved tests and how they end now | `GET /api/rules/tests` | `domains: read` |
+| Replace the tests of a domain | `PUT /api/rules/tests/{domain}` | `domains: write` |
+| The traffic sample | `GET /api/rules/sample` | `domains: read` |
+| Keep a sample or not | `PUT /api/rules/sample` | `settings: write` |
 
 A token or panel user limited to some domains can test only those, and does not see the `packet` and
 `ban` steps, which belong to the node. Others see them with `bans: read`.
@@ -44,3 +48,26 @@ A token or panel user limited to some domains can test only those, and does not 
 
 A `packet` step with `challenge` means that the SYN proxy answers with a cookie, which every real
 client returns.
+
+## Saved tests
+
+`GET /api/rules/tests` lists each domain that has tests, as `{ "domain", "tests", "results" }`; a result
+is `{ "name", "expect", "got", "rule", "error", "holds" }`. A domain-limited token sees only its own.
+
+`PUT /api/rules/tests/{domain}` takes the whole list, at most 100, and answers like `GET`:
+
+```json
+[{ "name": "The office", "expect": "pass", "client_ip": "192.0.2.9", "path": "/admin",
+   "method": "GET", "headers": [["user-agent", "Mozilla/5.0 …"]], "body": "" }]
+```
+
+`expect` is `pass`, `challenge` or `block`. A test that does not hold can be saved. Once it holds, a
+change of the domain that breaks it needs `ignore_rule_tests`
+([domains.md](../domain/domains.md#put-apidomainsname)).
+
+## The traffic sample
+
+`{ "settings": { "enabled": true }, "held": { … } }`; `held` says how much this node keeps, and is `null` on a
+panel that filters nothing itself. `PUT` takes `{ "enabled": true }`. What is kept, and for how long, is in
+[waf.md](../../waf.md#checking-a-change-on-recent-traffic). It is used by
+[`POST /api/domains/{name}/preview`](../domain/domains.md#post-apidomainsnamepreview).

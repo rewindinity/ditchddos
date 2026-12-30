@@ -9,7 +9,7 @@ use super::tokens::TokenGrant;
 use crate::challenge::unix_now;
 use crate::cluster::join::{self, JOIN_VALID_SECS, JoinToken};
 use crate::cluster::scopes::SyncState;
-use crate::config::{PeerOptions, SyncScope, normalize_domain};
+use crate::config::{DitchConfig, PeerOptions, SyncScope, normalize_domain};
 use crate::server::admin::{ApiResponse, Refusal, reply};
 use crate::setup::cluster_ca;
 use http::{Method, Request, StatusCode};
@@ -137,6 +137,27 @@ fn dedup<T: Ord + Clone>(list: &[T]) -> Vec<T> {
 }
 
 impl Panel {
+    /// The part of this node and of every other one in high availability.
+    fn ha_view(&self, config: &DitchConfig) -> Vec<serde_json::Value> {
+        let local = self
+            .context
+            .local
+            .as_ref()
+            .and_then(|local| local.watch.defense.as_ref()?.ha_report())
+            .map(|report| json!({ "node": config.node_id, "url": null, "report": report }));
+        let others = self.notifier.ha_reports().into_iter();
+        local
+            .into_iter()
+            .chain(
+                others
+                    .filter(|(url, _)| config.cluster.worker_nodes.contains(url))
+                    .map(|(url, (_, node, report))| {
+                        json!({ "node": node, "url": url, "report": report })
+                    }),
+            )
+            .collect()
+    }
+
     pub(super) async fn cluster_overview(&self) -> Result<serde_json::Value, Refusal> {
         let config = self.context.engine.snapshot();
         let base = self.context.layout.base_dir().to_path_buf();
@@ -239,6 +260,7 @@ impl Panel {
                 .is_some_and(|tls| cluster_ca::is_managed(tls, &base)),
             "allowed_networks": cluster.allowed_networks,
             "nodes": nodes,
+            "ha": self.ha_view(&config),
             "domains": config
                 .domains
                 .iter()

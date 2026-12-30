@@ -18,6 +18,7 @@ import {
 } from "../../ui.js";
 import { domainHref, loadDomain, missing } from "./common.js";
 import { t } from "../../i18n.js";
+import { previewButton, saveDomain } from "./impact.js";
 
 const TYPES = CHALLENGE_TYPES;
 
@@ -36,11 +37,11 @@ export async function render(root, { domain: name }) {
   const current = name;
   const body = el("div");
   const form = editor(async () => {
-    view = await api.updateDomain(current, view.domain, view.revision);
+    view = await saveDomain(current, view);
     toast(t("Changes saved"));
     // The controls hold the previous object, so a later edit would never reach this one.
     draw();
-  });
+  }, previewButton(current, () => view));
 
   function draw() {
     const { challenge } = view.domain;

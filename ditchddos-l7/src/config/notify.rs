@@ -85,10 +85,12 @@ pub enum NotificationEvent {
     UpstreamMitigation,
     /// An attack still gets through on the last steps of `defense.escalation`.
     Escalation,
+    /// A shared address of `ha.vrrp` moved, or is on no node or on several.
+    HaChanged,
 }
 
 impl NotificationEvent {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::AttackL7,
         Self::AttackL3,
         Self::CertRenewalFailed,
@@ -105,6 +107,7 @@ impl NotificationEvent {
         Self::LinkSaturated,
         Self::UpstreamMitigation,
         Self::Escalation,
+        Self::HaChanged,
     ];
 
     /// Events of a domain honour a webhook's `domains` filter; the rest concern a whole node.

@@ -232,6 +232,19 @@ impl ClusterManager {
         .await
     }
 
+    /// Runs what each node kept of its traffic through the proposed rules.
+    pub(crate) async fn replay(
+        &self,
+        request: &crate::replay::ReplayRequest,
+    ) -> Vec<NodeReply<crate::replay::ReplayReport>> {
+        let body = bytes::Bytes::from(serde_json::to_vec(request).unwrap_or_default());
+        self.on_every_node(move |client, node| {
+            let body = body.clone();
+            async move { client.replay(&node, body).await }
+        })
+        .await
+    }
+
     pub async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>> {
         self.on_every_node(|client, node| async move { client.certificates(&node).await })
             .await
