@@ -506,7 +506,11 @@ pub(crate) enum CollapseOutcome {
         encoded: Option<(CacheVariant, Arc<CachedResponse>)>,
     },
     Stale(Arc<CachedResponse>),
+    /// The answer is not one to share, so everyone asks the origin.
     Release,
+    /// The leader's client left before the origin answered. One of the followers takes over, or a
+    /// client that hangs up would send all of them to the origin at once.
+    Abandoned,
 }
 
 pub(crate) enum CollapseRole {
@@ -549,7 +553,7 @@ impl Drop for CollapseLeaderGuard {
     fn drop(&mut self) {
         if !self.completed {
             self.inflight.remove(&self.key);
-            let _ = self.tx.send(CollapseOutcome::Release);
+            let _ = self.tx.send(CollapseOutcome::Abandoned);
         }
     }
 }

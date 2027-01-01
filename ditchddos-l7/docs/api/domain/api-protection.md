@@ -33,7 +33,7 @@ slash inside a `{name}` segment is accepted. A whitelisted client and a paused W
 In `enforce` mode an unknown path answers 404, a known path with another method 405, a missing
 query parameter or a body that is not JSON or breaks the schema 400, a missing or wrong key or token
 401, as does a key or `Authorization` header sent twice, and a caller over its limit 429. A body larger than `max_body_bytes`, or one that takes longer
-than 10 seconds, is refused in both modes, because it has been read and cannot be passed on.
+than 10 seconds, is refused with 400.
 Each refusal, enforced or not, is an `request` export event with `rule` `api-…`.
 
 ## Authentication

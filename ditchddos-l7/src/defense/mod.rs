@@ -12,7 +12,8 @@ pub mod shared_bans;
 
 use crate::cluster::files::atomic_write_private;
 use crate::config::{
-    BgpConfig, ConfigEngine, DefenseMode, DitchConfig, SharedBansConfig, Step, UpstreamMode,
+    BgpConfig, ConfigEngine, DefenseMode, DitchConfig, LinkConfig, SharedBansConfig, Step,
+    UpstreamMode,
 };
 use crate::notify::{AttackDetector, IncidentKind, Trigger, unix_now};
 use crate::proxy::pool::UpstreamPool;
@@ -280,13 +281,9 @@ impl Defense {
         // Where the capacity is not known, an attack on the node has to do.
         let unmeasured = links.iter().all(|link| link.percent.is_none())
             && pressures.get(&None).is_some_and(|node| node.attacked);
-        let loaded_bps = links
-            .iter()
-            .filter(|link| unmeasured || link.state >= LinkState::Alarm)
-            .map(|link| link.rx_bps)
-            .max();
+        let (full, loaded_bps) = load_now(&links, &defense.link, unmeasured);
         let wanted = if defense.escalation.mode == DefenseMode::Off {
-            saturated
+            full
         } else {
             state.escalation.step_of(None) == Step::Upstream
         };
@@ -296,12 +293,11 @@ impl Defense {
                 .as_ref()
                 .is_some_and(|speaker| speaker.carries(route.family()))
         };
-        let before = state.mitigations.entries().len();
-        state.mitigations.tick(
+        let added = state.mitigations.tick(
             &defense.upstream,
             Situation {
                 wanted,
-                saturated,
+                saturated: full,
                 floods: &traffic.floods,
                 top: &traffic.top,
                 loaded_bps,
@@ -309,7 +305,7 @@ impl Defense {
             },
             now,
         );
-        for new in state.mitigations.entries().iter().skip(before) {
+        for new in state.mitigations.entries().iter().rev().take(added) {
             warn!(
                 id = %new.id, target = %new.target, method = ?new.method, rule = ?new.rule,
                 state = ?new.state, mbps = new.mbps, "The node wants its provider to filter"
@@ -526,6 +522,23 @@ impl Sources {
     }
 }
 
+/// Whether a link is full this second, and what the fullest one that is filling up receives. The
+/// states alone hold on for `clear_after_secs`: the provider may have stopped the attack by then,
+/// and the busiest address left is a site at work.
+fn load_now(links: &[LinkStatus], config: &LinkConfig, unmeasured: bool) -> (bool, Option<u64>) {
+    let full = links
+        .iter()
+        .any(|link| link.state == LinkState::Saturated && link.is_at(config.saturated_percent));
+    let loaded_bps = links
+        .iter()
+        .filter(|link| {
+            unmeasured || (link.state >= LinkState::Alarm && link.is_at(config.alarm_percent))
+        })
+        .map(|link| link.rx_bps)
+        .max();
+    (full, loaded_bps)
+}
+
 fn pressures(
     config: &DitchConfig,
     detector: &AttackDetector,
@@ -609,4 +622,28 @@ impl DefenseService {
 /// The settings shared bans follow, read at each use.
 fn shared_settings(engine: &ConfigEngine) -> SharedBansConfig {
     engine.load().defense.shared_bans.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_the_provider_emptied_is_neither_full_nor_loaded() {
+        let config = LinkConfig::default();
+        let link = |percent, rx_bps| LinkStatus {
+            state: LinkState::Saturated,
+            percent,
+            rx_bps,
+            ..LinkStatus::default()
+        };
+        let now = |link: LinkStatus| load_now(&[link], &config, false);
+        assert_eq!(now(link(Some(99), 990)), (true, Some(990)));
+        assert_eq!(now(link(Some(75), 750)), (false, Some(750)));
+        assert_eq!(now(link(Some(5), 50)), (false, None));
+        assert_eq!(
+            load_now(&[link(None, 50)], &config, true),
+            (false, Some(50))
+        );
+    }
 }

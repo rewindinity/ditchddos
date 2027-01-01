@@ -1,6 +1,8 @@
 //! gRPC calls. Unlike other requests they stream in both directions at once and may be silent for
 //! minutes, so nothing of them is read ahead, and one clock runs for both directions.
 
+use super::pool::GrpcStream;
+use super::websocket::{TUNNEL_RECHECK, TunnelCheck};
 use super::{
     BackendErrorKind, DEFAULT_SLOT_WAIT, ProxyError, ReverseProxy, apply_forwarding_headers,
     backend_failed, bad_gateway_response, busy_response, client_host_value, duration_from_ms,
@@ -14,6 +16,7 @@ use crate::waf::{WafDecision, WafVerdict};
 use bytes::{Buf, Bytes};
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
+use futures_util::task::AtomicWaker;
 use http::header::{CONTENT_TYPE, HOST, HeaderName, HeaderValue, TE};
 use http::uri::{Authority, Scheme};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
@@ -23,9 +26,9 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
 
 pub(crate) const METHOD_RULE_ID: &str = "grpc:method";
 pub(crate) const CALLS_RULE_ID: &str = "grpc:calls";
@@ -65,11 +68,18 @@ impl Code {
     }
 }
 
+/// Servers differ in which of several types they read and whether its case matters, so any will do.
 fn names_grpc(headers: &HeaderMap) -> bool {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.as_bytes().strip_prefix(b"application/grpc"))
-        .is_some_and(|rest| matches!(rest.first(), None | Some(b'+' | b';' | b' ')))
+    const GRPC: &[u8] = b"application/grpc";
+    headers.get_all(CONTENT_TYPE).iter().any(|value| {
+        value
+            .as_bytes()
+            .split_at_checked(GRPC.len())
+            .is_some_and(|(kind, rest)| {
+                kind.eq_ignore_ascii_case(GRPC)
+                    && matches!(rest.first(), None | Some(b'+' | b';' | b' ' | b'\t'))
+            })
+    })
 }
 
 /// Whether the request is a gRPC call to a domain that takes them. gRPC-Web is not: it is made to
@@ -87,6 +97,16 @@ pub(crate) fn is_known_call<B>(req: &Request<B>, domain: &DomainConfig) -> bool 
     is_call(req, domain) && domain.grpc.names(req.uri().path())
 }
 
+/// A request for a method that is not listed. One that only looks like a call, over HTTP/1.1 for
+/// example, counts as well: the ordinary proxy would hand it to a backend that takes it for one.
+pub(crate) fn is_unlisted<B>(req: &Request<B>, domain: &DomainConfig) -> bool {
+    domain.grpc.enabled
+        && !domain.grpc.methods.is_empty()
+        && matches!(domain.mode, DomainMode::Proxy(_))
+        && names_grpc(req.headers())
+        && !domain.grpc.names(req.uri().path())
+}
+
 /// Turns a refusal into one a gRPC client understands: HTTP 200 with the reason in `grpc-status`.
 pub(crate) fn as_grpc_error(response: &Response<RespBody>) -> Response<RespBody> {
     let (code, message) = Code::of(response.status());
@@ -98,7 +118,9 @@ pub(crate) fn as_grpc_error(response: &Response<RespBody>) -> Response<RespBody>
     answer
 }
 
-fn refuse(rule: &'static str, status: StatusCode) -> Box<(Response<RespBody>, WafDecision)> {
+type Refused = Box<(Response<RespBody>, WafDecision)>;
+
+fn refuse(rule: &'static str, status: StatusCode) -> Refused {
     let response = super::plain_status_response(status, "Refused\n");
     Box::new((
         response,
@@ -123,7 +145,7 @@ impl Drop for OpenCall {
     }
 }
 
-/// Checks a call against the domain's gRPC settings.
+/// Checks a request against the domain's gRPC settings. `None` if it is not a call.
 ///
 /// # Errors
 /// A method that is not listed, or more open calls than one client gets.
@@ -131,23 +153,25 @@ pub(crate) fn admit(
     req: &Request<ReqBody>,
     ctx: &RequestContext,
     domain: &DomainConfig,
-) -> Result<OpenCall, Box<(Response<RespBody>, WafDecision)>> {
-    let grpc = &domain.grpc;
-    if !grpc.methods.is_empty() && !grpc.names(req.uri().path()) {
+) -> Result<Option<OpenCall>, Refused> {
+    if is_unlisted(req, domain) {
         return Err(refuse(METHOD_RULE_ID, StatusCode::NOT_FOUND));
+    }
+    if !is_call(req, domain) {
+        return Ok(None);
     }
     let key = (
         crate::adaptive::hash(domain.domain.as_bytes()),
         crate::net::client_bucket(ctx.client_ip()),
     );
     let mut held = CALLS.entry(key).or_insert(0);
-    if *held >= grpc.max_calls_per_client {
+    if *held >= domain.grpc.max_calls_per_client {
         drop(held);
         return Err(refuse(CALLS_RULE_ID, StatusCode::TOO_MANY_REQUESTS));
     }
     *held += 1;
     drop(held);
-    Ok(OpenCall(key))
+    Ok(Some(OpenCall(key)))
 }
 
 /// Shared by the two directions of a call.
@@ -156,6 +180,10 @@ struct Clock {
     idle: Duration,
     last_ms: AtomicU64,
     too_large: AtomicBool,
+    /// The upload broke off on the client's side, which says nothing about the backend.
+    client_failed: AtomicBool,
+    over: AtomicBool,
+    upload: AtomicWaker,
 }
 
 impl Clock {
@@ -165,6 +193,9 @@ impl Clock {
             idle,
             last_ms: AtomicU64::new(0),
             too_large: AtomicBool::new(false),
+            client_failed: AtomicBool::new(false),
+            over: AtomicBool::new(false),
+            upload: AtomicWaker::new(),
         })
     }
 
@@ -176,12 +207,55 @@ impl Clock {
     fn ends(&self) -> Instant {
         self.started + Duration::from_millis(self.last_ms.load(Ordering::Relaxed)) + self.idle
     }
+}
 
-    async fn expired(&self) {
-        while self.ends() > Instant::now() {
-            tokio::time::sleep_until(self.ends()).await;
+/// Why a call is cut short.
+#[derive(Debug, Clone, Copy)]
+enum Cut {
+    Idle,
+    Revoked,
+}
+
+type Watch = Pin<Box<dyn Future<Output = Cut> + Send + Sync>>;
+
+/// Runs until the call was silent for too long or its client may no longer have it.
+async fn watch(clock: Arc<Clock>, still_allowed: Option<TunnelCheck>) -> Cut {
+    let mut check_at = Instant::now() + TUNNEL_RECHECK;
+    loop {
+        let now = Instant::now();
+        let ends = clock.ends();
+        if ends <= now {
+            return Cut::Idle;
         }
+        let mut next = ends;
+        if let Some(still_allowed) = &still_allowed {
+            if check_at <= now {
+                if !(still_allowed.0)() {
+                    return Cut::Revoked;
+                }
+                check_at = now + TUNNEL_RECHECK;
+            }
+            next = ends.min(check_at);
+        }
+        tokio::time::sleep_until(next).await;
     }
+}
+
+/// Ends the upload when dropped. Without it a client that leaves its side open would keep the
+/// backend's stream after the call is over.
+struct EndsUpload(Arc<Clock>);
+
+impl Drop for EndsUpload {
+    fn drop(&mut self) {
+        self.0.over.store(true, Ordering::Release);
+        self.0.upload.wake();
+    }
+}
+
+/// What a call occupies for as long as either of its directions is open.
+struct Held {
+    stream: GrpcStream,
+    _open: OpenCall,
 }
 
 /// Follows the length-prefixed messages of a call across however the bytes arrive.
@@ -235,6 +309,7 @@ struct Upload {
     inner: ReqBody,
     messages: Messages,
     clock: Arc<Clock>,
+    _held: Arc<Held>,
 }
 
 impl Body for Upload {
@@ -245,15 +320,24 @@ impl Body for Upload {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
+        self.clock.upload.register(cx.waker());
+        if self.clock.over.load(Ordering::Acquire) {
+            // An error resets the stream; a plain end would pass for a complete request.
+            return Poll::Ready(Some(Err(BodyError::ClientReadTimeout)));
+        }
         let polled = Pin::new(&mut self.inner).poll_frame(cx);
-        if let Poll::Ready(Some(Ok(frame))) = &polled {
-            self.clock.touch();
-            if let Some(data) = frame.data_ref()
-                && !self.messages.follow(data)
-            {
-                self.clock.too_large.store(true, Ordering::Release);
-                return Poll::Ready(Some(Err(BodyError::PayloadTooLarge)));
+        match &polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                self.clock.touch();
+                if let Some(data) = frame.data_ref()
+                    && !self.messages.follow(data)
+                {
+                    self.clock.too_large.store(true, Ordering::Release);
+                    return Poll::Ready(Some(Err(BodyError::PayloadTooLarge)));
+                }
             }
+            Poll::Ready(Some(Err(_))) => self.clock.client_failed.store(true, Ordering::Release),
+            _ => {}
         }
         polled
     }
@@ -271,7 +355,7 @@ impl Body for Upload {
 struct Download<G> {
     inner: hyper::body::Incoming,
     clock: Arc<Clock>,
-    sleep: Pin<Box<Sleep>>,
+    watch: Watch,
     ended: bool,
     /// Gives back the stream, the backend slot and the client's share.
     guard: Option<G>,
@@ -282,6 +366,13 @@ impl<G: Send + Unpin> Download<G> {
         self.ended = true;
         self.guard = None;
         Frame::trailers(code.write(message))
+    }
+
+    fn cut_for(&mut self, cut: Cut) -> Frame<Bytes> {
+        match cut {
+            Cut::Idle => self.cut(Code::DeadlineExceeded, "nothing was sent for too long"),
+            Cut::Revoked => self.cut(Code::Unavailable, "the call may not go on"),
+        }
     }
 }
 
@@ -300,7 +391,11 @@ impl<G: Send + Unpin> Body for Download<G> {
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 this.clock.touch();
-                Poll::Ready(Some(Ok(frame)))
+                // A backend that never pauses must not keep a client that may no longer be here.
+                match this.watch.as_mut().poll(cx) {
+                    Poll::Ready(cut) => Poll::Ready(Some(Ok(this.cut_for(cut)))),
+                    Poll::Pending => Poll::Ready(Some(Ok(frame))),
+                }
             }
             Poll::Ready(None) => {
                 this.ended = true;
@@ -316,17 +411,10 @@ impl<G: Send + Unpin> Body for Download<G> {
                 };
                 Poll::Ready(Some(Ok(cut)))
             }
-            Poll::Pending => loop {
-                if this.sleep.as_mut().poll(cx).is_pending() {
-                    return Poll::Pending;
-                }
-                let ends = this.clock.ends();
-                if ends <= Instant::now() {
-                    let cut = this.cut(Code::DeadlineExceeded, "nothing was sent for too long");
-                    return Poll::Ready(Some(Ok(cut)));
-                }
-                this.sleep.as_mut().reset(ends);
-            },
+            Poll::Pending => {
+                let cut = ready!(this.watch.as_mut().poll(cx));
+                Poll::Ready(Some(Ok(this.cut_for(cut))))
+            }
         }
     }
 
@@ -365,7 +453,7 @@ impl ReverseProxy {
     /// Passes a call [`admit`] let through on to the backend.
     pub(crate) async fn forward_call(
         &self,
-        req: Request<ReqBody>,
+        mut req: Request<ReqBody>,
         ctx: &RequestContext,
         open: OpenCall,
     ) -> Response<RespBody> {
@@ -401,6 +489,7 @@ impl ReverseProxy {
         } = domain.grpc;
         let clock = Clock::new(Duration::from_secs(idle_timeout_secs));
         let client_host = client_host_value(&req, ctx.host());
+        let still_allowed = req.extensions_mut().remove::<TunnelCheck>();
         let (mut parts, body) = req.into_parts();
         let client_uri = parts.uri.clone();
         strip_request_hop_by_hop_headers(&mut parts.headers, false, domain);
@@ -416,7 +505,7 @@ impl ReverseProxy {
 
         let connect_timeout = duration_from_ms(domain.limits.connect_timeout_ms);
         let mut failed_over = false;
-        let (mut stream, slot) = loop {
+        let (stream, slot) = loop {
             let backend = group.member(member);
             let slot = match share
                 .acquire(member, connect_timeout.unwrap_or(DEFAULT_SLOT_WAIT))
@@ -454,21 +543,33 @@ impl ReverseProxy {
             Err(err) => return backend_failed(stats, &err),
         };
         shape(&mut parts, stream.is_encrypted());
+        let held = Arc::new(Held {
+            stream,
+            _open: open,
+        });
+        let ends_upload = EndsUpload(Arc::clone(&clock));
         let upload = Upload {
             inner: body,
             messages: Messages::new(max_message_bytes),
             clock: Arc::clone(&clock),
+            _held: Arc::clone(&held),
         };
 
         let started = std::time::Instant::now();
+        let mut watch: Watch = Box::pin(watch(Arc::clone(&clock), still_allowed));
         let sent = tokio::select! {
-            sent = stream.send(Request::from_parts(parts, upload.boxed())) => {
+            sent = held.stream.send(Request::from_parts(parts, upload.boxed())) => {
                 sent.map_err(ProxyError::UpstreamHttp)
             }
-            () = clock.expired() => {
+            cut = &mut watch => {
+                if matches!(cut, Cut::Revoked) {
+                    return busy_response();
+                }
                 // A backend that vanished without a word would hold every later call as well.
-                stream.discard();
-                Err(ProxyError::ReadTimeout)
+                held.stream.discard();
+                // Silence is no proof of that: a stream may have nothing to say, and a client may
+                // hold back what the backend waits for.
+                return backend_failed(stats, &ProxyError::ReadTimeout);
             }
         };
         let response = match sent {
@@ -476,6 +577,15 @@ impl ReverseProxy {
             Err(_) if clock.too_large.load(Ordering::Acquire) => {
                 return crate::error_pages::mark_rejected(
                     super::plain_status_response(StatusCode::PAYLOAD_TOO_LARGE, "Too large\n"),
+                    crate::error_pages::RayId::generate(),
+                );
+            }
+            Err(_) if clock.client_failed.load(Ordering::Acquire) => {
+                return crate::error_pages::mark_rejected(
+                    super::plain_status_response(
+                        StatusCode::BAD_REQUEST,
+                        "Client request stream error\n",
+                    ),
                     crate::error_pages::RayId::generate(),
                 );
             }
@@ -500,10 +610,10 @@ impl ReverseProxy {
             clock.touch();
             Download {
                 inner,
-                sleep: Box::pin(tokio::time::sleep_until(clock.ends())),
+                watch,
                 clock,
                 ended: false,
-                guard: Some((stream, slot, open)),
+                guard: Some((ends_upload, held, slot)),
             }
             .boxed()
         };
@@ -546,7 +656,12 @@ mod tests {
             names_grpc(&headers)
         };
         assert!(named("application/grpc") && named("application/grpc+proto"));
+        assert!(named("Application/gRPC;charset=utf-8"));
         assert!(!named("application/grpc-web+proto") && !named("application/json"));
+        let mut headers = HeaderMap::new();
+        headers.append(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        headers.append(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+        assert!(names_grpc(&headers));
     }
 
     #[test]
@@ -561,6 +676,7 @@ mod tests {
             "/shop.v1.Users/Delete",
             "/shop.v1.Order/Get",
             "/shop.v1.Users/Get/x",
+            "/shop.v1.Orders/../shop.v1.Users/Delete",
             "/",
             "x",
         ] {

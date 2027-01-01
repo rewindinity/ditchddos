@@ -1353,6 +1353,49 @@ static void test_destinations_count_what_arrives_by_class(void)
 	reset_stages();
 }
 
+/* Any IPv6 network has more addresses than the table, so a flood over one must not outrun it. */
+static void test_a_flood_over_more_destinations_than_the_table_holds_is_counted(void)
+{
+	enum { PACKETS = 60000 };
+	__u8 datagram[20], more;
+	__u32 size = l4_udp(datagram, 5000, GAME_PORT, "flood", 5);
+	struct bucket_key key, next;
+	__u64 packets = 0, bytes = 0, spent = 0;
+	struct frame f;
+
+	reset_stages();
+	clear_map(destinations_map, sizeof(key));
+	push_stage(STAGE_FLAG_DESTINATIONS);
+	put_ban6(v6("2001:db8:fc::1"), 0, PRESET_DITCHDDOS);
+	for (__u32 i = 0; i < PACKETS; i++) {
+		LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = f.bytes, .repeat = 1);
+		__u32 host = htonl(i);
+
+		frame_ether(&f, ETH_P_IPV6);
+		frame_v6(&f, v6("2001:db8:fc::1"), 17, NULL, 0, datagram, size);
+		memcpy(&f.bytes[14 + 24 + 12], &host, sizeof(host));
+		opts.data_size_in = f.size;
+		if (bpf_prog_test_run_opts(program, &opts))
+			abort();
+		spent += opts.duration;
+	}
+	more = !bpf_map_get_next_key(destinations_map, NULL, &key);
+	while (more) {
+		struct dst_traffic seen = destination_total(&key);
+
+		packets += seen.packets;
+		bytes += seen.bytes;
+		more = !bpf_map_get_next_key(destinations_map, &key, &next);
+		key = next;
+	}
+	printf("destinations: %llu of %u packets counted, %llu ns each\n", (unsigned long long)packets,
+	       PACKETS, (unsigned long long)(spent / PACKETS));
+	CHECK(packets > PACKETS / 4 * 3 && packets < PACKETS / 4 * 5);
+	CHECK(bytes == packets * f.size);
+	clear_map(destinations_map, sizeof(key));
+	reset_stages();
+}
+
 static __u64 fuzz_state;
 
 static __u32 fuzz_below(__u32 limit)
@@ -1573,6 +1616,7 @@ static void test_stages(struct bpf_object *object)
 	test_an_ipv6_length_of_zero_is_the_frame();
 	test_a_pass_set_does_not_open_the_firewall();
 	test_destinations_count_what_arrives_by_class();
+	test_a_flood_over_more_destinations_than_the_table_holds_is_counted();
 	test_random_packets_break_no_promise();
 	/* Last: it takes the programs out of the array. */
 	test_a_missing_stage_leaves_the_verdict();

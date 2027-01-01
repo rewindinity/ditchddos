@@ -65,14 +65,12 @@ impl DestinationTotals {
         delta
     }
 
+    /// All but `amp_port`, of which there is one for each.
     fn add(&mut self, other: &Self) {
         self.packets += other.packets;
         self.bytes += other.bytes;
         for (sum, more) in self.class_bytes.iter_mut().zip(&other.class_bytes) {
             *sum += more;
-        }
-        if other.amp_port != 0 {
-            self.amp_port = other.amp_port;
         }
     }
 }
@@ -195,6 +193,7 @@ impl CarpetDetector {
             total: DestinationTotals,
             squares: f64,
             heaviest: u64,
+            most_reflected: u64,
         }
         let mut arrived = (0u64, 0u64);
         let mut top: Vec<(IpAddr, DestinationTotals)> = Vec::new();
@@ -215,8 +214,15 @@ impl CarpetDetector {
                     total: DestinationTotals::default(),
                     squares: 0.0,
                     heaviest: 0,
+                    most_reflected: 0,
                 });
                 sum.total.add(&delta);
+                // Not the port of one address's DNS replies, next to a flood on all of them.
+                let reflected = delta.class_bytes[TrafficClass::UdpReflected as usize];
+                if delta.amp_port != 0 && reflected > sum.most_reflected {
+                    sum.most_reflected = reflected;
+                    sum.total.amp_port = delta.amp_port;
+                }
                 sum.squares += (delta.bytes as f64).powi(2);
                 sum.heaviest = sum.heaviest.max(delta.bytes);
             }
@@ -418,6 +424,37 @@ mod tests {
                 assert_eq!(lab.second(&[]).floods.len(), 1);
             }
             assert!(lab.second(&[]).floods.is_empty(), "calm for long enough");
+        }
+    }
+
+    #[test]
+    fn a_stray_dns_reply_does_not_name_the_port_of_a_flood() {
+        let config = CarpetConfig {
+            enabled: true,
+            ..CarpetConfig::default()
+        };
+        let reflected = |bytes: u64, amp_port| DestinationTotals {
+            packets: bytes / 500,
+            bytes,
+            class_bytes: [0, 0, 0, bytes, 0, 0, 0],
+            amp_port,
+        };
+        // The addresses come in a different order each time.
+        for _ in 0..20 {
+            let seen: HashMap<IpAddr, DestinationTotals> = (1..=100)
+                .map(|n| {
+                    let totals = if n <= 20 {
+                        reflected(5_000_000, 123)
+                    } else {
+                        reflected(500, 53)
+                    };
+                    (IpAddr::from([198, 51, 100, n]), totals)
+                })
+                .collect();
+            let mut detector = CarpetDetector::default();
+            detector.tick(HashMap::new(), &config, &[], (1, 1), 1.0, 1);
+            let report = detector.tick(seen, &config, &[], (1, 1), 1.0, 2);
+            assert_eq!(report.floods[0].load.amp_port, Some(123));
         }
     }
 

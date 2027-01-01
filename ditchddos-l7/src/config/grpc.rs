@@ -47,7 +47,7 @@ impl GrpcConfig {
             return false;
         };
         self.methods.iter().any(|allowed| {
-            allowed == service
+            (allowed == service && !method.contains('/'))
                 || allowed
                     .split_once('/')
                     .is_some_and(|allowed| allowed == (service, method))

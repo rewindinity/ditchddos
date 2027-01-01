@@ -216,6 +216,26 @@ pub(crate) fn shared_fingerprint(shared: &DitchConfig) -> Result<String, serde_j
     Ok(sha256_hex(&serde_json::to_vec(&canonical)?))
 }
 
+/// The node takes `ca_pem` on `PUT tls`.
+pub const FEATURE_CA_ROTATION: &str = "ca_rotation";
+
+/// The node takes `POST leave`.
+pub const FEATURE_LEAVE: &str = "leave";
+
+/// What `POST leave` does with the domains the source sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaveRequest {
+    pub remove_domains: bool,
+}
+
+/// Whether the node fetches feed files itself, as `PUT feeds/mode` sets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeedsMode {
+    pub fetch: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,24 +378,4 @@ mod tests {
             config_fingerprint(&changed).expect("changed")
         );
     }
-}
-
-/// The node takes `ca_pem` on `PUT tls`.
-pub const FEATURE_CA_ROTATION: &str = "ca_rotation";
-
-/// The node takes `POST leave`.
-pub const FEATURE_LEAVE: &str = "leave";
-
-/// What `POST leave` does with the domains the source sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LeaveRequest {
-    pub remove_domains: bool,
-}
-
-/// Whether the node fetches feed files itself, as `PUT feeds/mode` sets it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FeedsMode {
-    pub fetch: bool,
 }

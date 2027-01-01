@@ -261,6 +261,30 @@ check "the rollback replaced a binary that was running" test -s "$R/state/held.p
 kill "$(cat "$R/state/held.pid")" 2>/dev/null
 rm -f "$R/state/crash" "$R/state/nrestarts"
 
+echo "--- the same, with the session lost while it is watched"
+rm -f "$R/state/crashed" "$R/state/held.pid"
+touch "$R/state/crash"
+script -qfec "bash $REPO/install.sh update --yes --package $PKGS/beta3/ditchddos-v0.9.0-beta.3-linux-x86_64.tar.gz" \
+	/dev/null >"$R/out" 2>&1 </dev/null &
+session=$!
+for _ in $(seq 1 600); do
+	[ -s "$R/state/held.pid" ] && break
+	sleep 0.1
+done
+kill -KILL "$session"
+for _ in $(seq 1 100); do
+	cmp -s /usr/local/bin/ditchddos "$R/binary.beta2" && cmp -s /etc/ditchddos/config.json "$R/config.before" && break
+	sleep 0.1
+done
+check "the new release was running when the session ended" test -s "$R/state/held.pid"
+check "the beta.2 binary is back all the same" cmp -s /usr/local/bin/ditchddos "$R/binary.beta2"
+check "and so is config.json" cmp -s /etc/ditchddos/config.json "$R/config.before"
+sleep 1
+kill "$(cat "$R/state/held.pid")" 2>/dev/null
+rm -f "$R/state/crash" "$R/state/nrestarts"
+cp "$R/binary.beta2" /usr/local/bin/ditchddos
+cp "$R/config.before" /etc/ditchddos/config.json
+
 echo "--- a configuration the new release refuses"
 echo '{"listeners": {"http_bind": "not an address"}}' >/etc/ditchddos/config.json
 inst update --yes --package "$PKGS/beta3/ditchddos-v0.9.0-beta.3-linux-x86_64.tar.gz" >"$R/out" 2>&1

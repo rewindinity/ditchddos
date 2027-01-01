@@ -76,6 +76,9 @@ impl DefenseSeen {
             }
         }
 
+        self.links
+            .retain(|name, _| report.links.iter().any(|link| link.interface == *name));
+
         // Oldest first, as they happened. The last step of a ladder means that a person is needed.
         for change in report.changes.iter().rev() {
             if change.at <= self.changes_until

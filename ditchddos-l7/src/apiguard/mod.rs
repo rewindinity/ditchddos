@@ -10,7 +10,7 @@ use crate::server::metadata::RequestContext;
 use crate::waf::{ResolvedPath, WafDecision, WafRequest, WafRule, WafVerdict};
 use dashmap::DashMap;
 use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -596,15 +596,16 @@ pub async fn inspect_body(
         }
     };
     let limit = usize::try_from(api.max_body_bytes).unwrap_or(usize::MAX);
-    let collected = tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, limit).collect()).await;
-    let bytes = match collected {
-        Ok(Ok(collected)) => collected.to_bytes(),
-        _ => {
-            // The body is gone, so even log mode cannot pass the request on whole.
+    let bytes = match crate::waf::read_whole(body, limit, BODY_TIMEOUT).await {
+        Ok(bytes) => bytes,
+        Err(body) => {
             let refusal = Refusal::BadRequest("the body is too large or too slow".to_string());
-            report(ctx, &refusal, true, &path);
-            let response = refusal_response(&refusal);
-            return Err(Box::new((response, decision(&refusal))));
+            report(ctx, &refusal, enforced, &path);
+            return if enforced {
+                Err(Box::new((refusal_response(&refusal), decision(&refusal))))
+            } else {
+                Ok(Request::from_parts(parts, body))
+            };
         }
     };
     if !is_json(&parts.headers) && !bytes.is_empty() {

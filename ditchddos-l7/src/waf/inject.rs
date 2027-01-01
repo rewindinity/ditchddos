@@ -55,11 +55,12 @@ const SQLI_PATTERNS: &[(&str, &str)] = &[
     ),
 ];
 
+const URI_RULE_ID: &str = "xss-uri";
 const XSS_PATTERNS: &[(&str, &str)] = &[
     ("xss-script", r"<\s*/?\s*script\b"),
     ("xss-handler", r#"<\s*[a-z!][^>]*[\s/"'`]on[a-z]{3,}\s*="#),
     (
-        "xss-uri",
+        URI_RULE_ID,
         r#"(^|["'`=(])\s*(javascript|vbscript|livescript)\s*:|data\s*:\s*text/(html|xml)|data\s*:[^,]*;\s*base64.*<"#,
     ),
     (
@@ -93,6 +94,13 @@ impl Matcher {
         }
     }
 
+    fn has(&self, text: &[u8], rule_id: &str) -> bool {
+        self.set
+            .matches(text)
+            .iter()
+            .any(|index| self.rule_ids[index] == rule_id)
+    }
+
     fn first(&self, text: &[u8]) -> Option<&'static str> {
         self.set
             .matches(text)
@@ -112,17 +120,41 @@ fn is_plain(raw: &[u8]) -> bool {
     })
 }
 
-/// `&#106;` and `&#x6a;`, with or without the `;`, which browsers decode inside attributes.
-fn decode_numeric_entities(input: &[u8]) -> Option<Vec<u8>> {
-    if !input.windows(2).any(|pair| pair == b"&#") {
+/// The named entities that stand for what the patterns look for.
+const NAMED_ENTITIES: [(&[u8], u8); 6] = [
+    (b"&colon;", b':'),
+    (b"&lpar;", b'('),
+    (b"&rpar;", b')'),
+    (b"&grave;", b'`'),
+    (b"&Tab;", b'\t'),
+    (b"&NewLine;", b'\n'),
+];
+
+/// `&#106;` and `&#x6a;`, with or without the `;`, and some named ones, which browsers decode inside
+/// attributes.
+fn decode_entities(input: &[u8]) -> Option<Vec<u8>> {
+    if !input
+        .windows(2)
+        .any(|pair| matches!(pair, [b'&', b'#' | b'c' | b'l' | b'r' | b'g' | b'T' | b'N']))
+    {
         return None;
     }
     let mut out = Vec::with_capacity(input.len());
     let mut index = 0;
     while index < input.len() {
+        let named = |(name, _): &&(&[u8], u8)| input[index..].starts_with(name);
+        if input[index] == b'&'
+            && let Some((name, byte)) = NAMED_ENTITIES.iter().find(named)
+        {
+            out.push(*byte);
+            index += name.len();
+            continue;
+        }
         if input[index] == b'&' && input.get(index + 1) == Some(&b'#') {
             let hex = matches!(input.get(index + 2), Some(b'x' | b'X'));
             let start = index + if hex { 3 } else { 2 };
+            let zeros = input[start..].iter().take_while(|&&byte| byte == b'0');
+            let start = start + zeros.count();
             let digits = input[start..]
                 .iter()
                 .take_while(|byte| {
@@ -271,12 +303,25 @@ impl Prepared<'_> {
         if let Some(rule) = forms(&self.normalized, self.uncommented.as_ref()) {
             return Some(rule);
         }
-        if kind == InjectionKind::Xss
-            && let Some(entities) = decode_numeric_entities(&self.decoded)
-        {
-            return forms(&normalize(&entities), uncommented(&entities).as_ref());
+        if kind != InjectionKind::Xss {
+            return None;
         }
-        None
+        let entities = decode_entities(&self.decoded);
+        if let Some(entities) = &entities
+            && let Some(rule) = forms(&normalize(entities), uncommented(entities).as_ref())
+        {
+            return Some(rule);
+        }
+        // Browsers drop these from anywhere in an address, so `java\tscript:` runs.
+        let dropped = |byte: &u8| matches!(byte, b'\t' | b'\r' | b'\n');
+        let text = entities.as_deref().unwrap_or(&self.decoded);
+        if !text.iter().any(dropped) {
+            return None;
+        }
+        let joined: Vec<u8> = text.iter().copied().filter(|byte| !dropped(byte)).collect();
+        matcher
+            .has(&normalize(&joined), URI_RULE_ID)
+            .then_some(URI_RULE_ID)
     }
 }
 
@@ -372,6 +417,12 @@ mod tests {
             ("/*<script>alert(1)</script>", "xss-script"),
             ("/* a */<img src=x/*onerror=alert(1)>", "xss-handler"),
             ("/*&#x6a;avascript:void(0)", "xss-uri"),
+            ("<a href=\"&#00000000106;avascript:top[1]\">", "xss-uri"),
+            ("<a href=\"&#x000000000006a;avascript:top[1]\">", "xss-uri"),
+            ("<a href=\"javascript&colon;top[1]\">", "xss-uri"),
+            ("<a href=\"java%0ascript:top[1]\">", "xss-uri"),
+            ("<a href=\"jav&#x09;ascript:top[1]\">", "xss-uri"),
+            ("<a href=\"jav&Tab;ascript&colon;top[1]\">", "xss-uri"),
         ] {
             assert_eq!(xss(value), Some(rule), "{value}");
         }
@@ -392,6 +443,9 @@ mod tests {
             "/* width: 10px */ .a > .b { color: red }",
             "text/*;q=0.5, */*",
             "R&D department",
+            "learn java\nscript: the good parts",
+            "one &#0; two &#x; three &colon four",
+            "first line\nsecond on\nload=3",
         ] {
             assert_eq!(xss(value), None, "{value}");
         }

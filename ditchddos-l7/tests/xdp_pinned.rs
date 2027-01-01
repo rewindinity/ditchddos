@@ -4,7 +4,7 @@
 use ditchddos_l7::bans::{BanScope, ManualBan, ManualBans};
 use ditchddos_l7::challenge::unix_now;
 use ditchddos_l7::config::{
-    DomainConfig, MonitorVerifyMode, SynProxyMode, XdpConfig, XdpLimitsConfig,
+    DomainConfig, MonitorVerifyMode, Step, SynProxyMode, XdpConfig, XdpLimitsConfig,
 };
 use ditchddos_l7::xdp::CIDR_SET_MANAGED;
 use ditchddos_l7::xdp::quic::QuicCidKeys;
@@ -787,6 +787,46 @@ async fn configured_limits_reach_the_map_and_win_over_a_later_cli_change() {
     node.maps
         .write_guard(&untouched_guard)
         .expect("restore guard");
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn limits_the_cli_set_return_once_the_attack_is_over() {
+    let mut node = Node::start().await;
+    let attack = ditchddos_l7::under_attack::UnderAttack::in_memory();
+    node.manager = node.manager.with_under_attack(attack.clone());
+    let posture = |node| ditchddos_l7::under_attack::Posture {
+        enforcing: true,
+        node,
+        ..Default::default()
+    };
+    let held = |maps: &XdpMaps| {
+        let guard = maps.guard().expect("guard").expect("guard map");
+        (maps.limits().expect("limits"), guard)
+    };
+    node.manager.sync_limits().expect("no attack yet");
+    let before = held(&node.maps);
+
+    attack.set_posture(posture(Step::Ban));
+    node.manager.sync_limits().expect("ban sooner");
+    node.manager.sync_limits().expect("only once");
+    assert_eq!(
+        held(&node.maps).1.ban_after,
+        before.1.ban_after.div_ceil(4),
+        "the ban step works without xdp.limits"
+    );
+
+    node.configure(|xdp| {
+        xdp.under_attack.limits =
+            Some(serde_json::from_value(serde_json::json!({"syn_pps": 7})).expect("limits"));
+    });
+    attack.set_posture(posture(Step::Limit));
+    node.manager.sync_limits().expect("tighten");
+    assert_eq!(held(&node.maps).0.syn_pps, 7);
+
+    attack.set_posture(posture(Step::Observe));
+    node.manager.sync_limits().expect("calm");
+    assert_eq!(held(&node.maps), before);
 }
 
 #[tokio::test]
@@ -1637,6 +1677,30 @@ fn a_crafted_connection_attempt_gets_the_answer_of_the_live_program() {
         );
         assert!(maps.unban(ip(client)));
     }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and the program pinned by ditchddos-xdp attach"]
+fn destinations_are_counted_only_while_asked_for() {
+    let dir = pin_dir();
+    let maps = XdpMaps::open(&dir).expect("maps");
+    assert!(maps.counts_destinations(), "the map is pinned");
+    let server = "198.51.100.77";
+    let packets = || {
+        ditchddos_l7::xdp::probe::connect(
+            &dir,
+            "192.0.2.78:40000".parse().expect("from"),
+            format!("{server}:443").parse().expect("to"),
+        )
+        .expect("test run");
+        let seen = maps.destinations().expect("read").expect("counted");
+        seen.get(&ip(server)).map_or(0, |totals| totals.packets)
+    };
+    assert_eq!(packets(), 0);
+    assert!(maps.count_destinations(true).expect("switch on"));
+    assert_eq!((packets(), packets()), (1, 2));
+    assert!(maps.count_destinations(false).expect("switch off"));
+    assert_eq!(packets(), 2);
 }
 
 #[tokio::test]

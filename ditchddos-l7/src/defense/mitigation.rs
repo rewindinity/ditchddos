@@ -14,6 +14,8 @@ const RELAPSE_SECS: u64 = 86_400;
 const CLASS_PERCENT: u64 = 20;
 /// One address is worth a request only when it takes this share of a full link.
 const TARGET_PERCENT: u64 = 25;
+/// An attacker chooses the source ports, and a rule for each would use up `max_active`.
+const MAX_PORT_RULES: usize = 4;
 const START_ATTEMPTS: u32 = 3;
 /// A stop that never succeeds is given up on, loudly.
 const STOP_GIVEN_UP_SECS: u64 = 86_400;
@@ -97,6 +99,23 @@ impl Mitigation {
 
     fn held_back(&self, now: u64) -> bool {
         self.withdrawn && self.ended_at.is_some_and(|at| at + self.ttl_secs > now)
+    }
+
+    /// Whether a harsher method for the same target has to wait for this one.
+    fn holds_others(&self, config: &UpstreamConfig, saturated: bool, now: u64) -> bool {
+        match self.state {
+            // Something harsher would hardly be what the operator meant.
+            _ if self.held_back(now) => true,
+            MitigationState::Suggested | MitigationState::Starting | MitigationState::Stopping => {
+                true
+            }
+            MitigationState::Active => {
+                !saturated
+                    || self.started_at.unwrap_or(now) + u64::from(config.next_method_after_secs)
+                        > now
+            }
+            _ => false,
+        }
     }
 
     fn same_as(&self, other: &Proposal) -> bool {
@@ -310,12 +329,14 @@ impl Mitigations {
         routes
     }
 
-    /// Call once a second. Ends what is over and starts or suggests what is needed.
-    pub fn tick(&mut self, config: &UpstreamConfig, situation: Situation<'_>, now: u64) {
+    /// Call once a second. Ends what is over and starts or suggests what is needed. Returns how
+    /// many entries it added at the end of [`Self::entries`].
+    pub fn tick(&mut self, config: &UpstreamConfig, situation: Situation<'_>, now: u64) -> usize {
         self.expire(config, now);
         if config.mode == UpstreamMode::Off || !situation.wanted {
-            return;
+            return 0;
         }
+        let mut added = 0;
         for proposal in self.proposals(config, situation, now) {
             if self.live().count() >= config.max_active as usize {
                 break;
@@ -331,8 +352,10 @@ impl Mitigations {
                 (ttl, now),
                 (None, String::new()),
             );
+            added += 1;
         }
         self.trim();
+        added
     }
 
     fn expire(&mut self, config: &UpstreamConfig, now: u64) {
@@ -389,7 +412,20 @@ impl Mitigations {
             .map(|flood| &flood.load)
             .chain(heavy)
         {
-            for steps in Self::ways(config, load, situation) {
+            for steps in self.ways(config, load, situation) {
+                // What a milder method stops is no longer in the load, so that method may not be
+                // among the ways any more. It still has its time.
+                let rank = |method| config.methods.iter().position(|known| *known == method);
+                let milder_at_work = steps.first().is_some_and(|step| {
+                    self.entries.iter().any(|entry| {
+                        rank(entry.method).is_some_and(|own| Some(own) < rank(step.method))
+                            && covers(&entry.target, &load.network)
+                            && entry.holds_others(config, situation.saturated, now)
+                    })
+                });
+                if milder_at_work {
+                    break;
+                }
                 // Turned down by an operator, or failed: not again while the attack lasts.
                 let tried: Vec<Option<&Mitigation>> = steps
                     .iter()
@@ -416,20 +452,10 @@ impl Mitigations {
                         .filter(|(_, tried)| tried.is_none())
                         .map(|(step, _)| step.clone()),
                 );
-                let waiting = tried.iter().flatten().any(|entry| match entry.state {
-                    // Something harsher would hardly be what the operator meant.
-                    _ if entry.held_back(now) => true,
-                    MitigationState::Suggested
-                    | MitigationState::Starting
-                    | MitigationState::Stopping => true,
-                    MitigationState::Active => {
-                        !situation.saturated
-                            || entry.started_at.unwrap_or(now)
-                                + u64::from(config.next_method_after_secs)
-                                > now
-                    }
-                    _ => false,
-                });
+                let waiting = tried
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.holds_others(config, situation.saturated, now));
                 if waiting {
                     break;
                 }
@@ -439,8 +465,35 @@ impl Mitigations {
         proposals
     }
 
+    /// Once a target has [`MAX_PORT_RULES`], the next port gets no rule of its own: all UDP to the
+    /// target is limited instead, as for a flood from any port. The rules that drop single ports
+    /// stay, and routers apply those first.
+    fn without_more_ports(&self, rules: Vec<FlowRule>, config: &UpstreamConfig) -> Vec<FlowRule> {
+        let mut kept: Vec<FlowRule> = Vec::with_capacity(rules.len());
+        for mut rule in rules {
+            if matches!(rule.matches, FlowMatch::UdpFrom { .. }) {
+                let ports: BTreeSet<FlowMatch> = self
+                    .live()
+                    .filter_map(|entry| entry.rule)
+                    .filter(|live| live.destination == rule.destination)
+                    .map(|live| live.matches)
+                    .filter(|matches| matches!(matches, FlowMatch::UdpFrom { .. }))
+                    .collect();
+                if ports.len() >= MAX_PORT_RULES && !ports.contains(&rule.matches) {
+                    rule.matches = FlowMatch::Udp;
+                    rule.rate_bytes = config.flowspec_rate_mbps * 125_000;
+                }
+            }
+            if !kept.iter().any(|other| other.matches == rule.matches) {
+                kept.push(rule);
+            }
+        }
+        kept
+    }
+
     /// The methods that fit this target, each as the requests it takes, in the operator's order.
     fn ways(
+        &self,
         config: &UpstreamConfig,
         load: &TargetLoad,
         situation: Situation<'_>,
@@ -459,7 +512,8 @@ impl Mitigations {
                     if config.bgp.is_none() {
                         continue;
                     }
-                    let steps: Vec<Proposal> = rules(load, config)
+                    let steps: Vec<Proposal> = self
+                        .without_more_ports(rules(load, config), config)
                         .into_iter()
                         .filter(|rule| (situation.carries)(&Route::Flow(*rule)))
                         .map(|rule| proposal(*method, None, Some(rule)))
@@ -865,6 +919,91 @@ mod tests {
         all.finished(&due[0], Ok(None), 1200);
         all.tick(&config, full(&top, ALL), 1201);
         assert_eq!(states(&all)[1..], [(Http, Failed), (Blackhole, Active)]);
+    }
+
+    #[test]
+    fn a_flood_from_ever_new_ports_ends_up_with_one_rule_for_all_udp() {
+        let mut config = config("enforce");
+        config.never = vec!["198.51.100.53".into()];
+        config.methods = vec![UpstreamMethod::Flowspec];
+        let flood = |network: &str, port| {
+            [Flood {
+                load: TargetLoad {
+                    amp_port: Some(port),
+                    ..load(network, TrafficClass::UdpReflected)
+                },
+                addresses: 200,
+                since: 0,
+                peak_bps: 0,
+                peak_pps: 0,
+            }]
+        };
+        let mut all = Mitigations::default();
+        let mut second = |network: &str, port, now| {
+            let floods = flood(network, port);
+            let situation = Situation {
+                floods: &floods,
+                ..full(&[], ALL)
+            };
+            all.tick(&config, situation, now);
+            all.clone()
+        };
+        for (n, port) in [53, 123, 1900, 11211].into_iter().enumerate() {
+            let now = second("198.51.100.0/24", port, n as u64);
+            let rule = now.entries()[n].rule.expect("rule");
+            assert_eq!(
+                (rule.matches, rule.rate_bytes),
+                (FlowMatch::UdpFrom { port }, 0)
+            );
+        }
+        for port in 2000..2050 {
+            second("198.51.100.0/24", port, u64::from(port) - 1990);
+        }
+        let after = second("198.51.100.0/24", 53, 60);
+        assert_eq!(after.entries().len(), 5);
+        let rule = after.entries()[4].rule.expect("rule");
+        assert_eq!((rule.matches, rule.rate_bytes), (FlowMatch::Udp, 1_250_000));
+        assert!(after.routes(&config).contains(&Route::Pass(FlowRule {
+            destination: "198.51.100.53/32".parse().expect("network"),
+            matches: FlowMatch::Udp,
+            rate_bytes: 0,
+        })));
+
+        let after = second("2001:db8:10::/48", 53, 61);
+        assert_eq!(after.entries().len(), 6, "another target has its own four");
+        assert_eq!(
+            after.entries()[5].rule.expect("rule").matches,
+            FlowMatch::UdpFrom { port: 53 }
+        );
+    }
+
+    #[test]
+    fn a_rule_that_worked_is_not_followed_by_a_harsher_one() {
+        let mut config = config("enforce");
+        config.methods = vec![UpstreamMethod::Flowspec, UpstreamMethod::Blackhole];
+        let attacked = [load("198.51.100.7/32", TrafficClass::Udp)];
+        let mut all = Mitigations::default();
+        assert_eq!(all.tick(&config, full(&attacked, ALL), 1000), 1);
+
+        // Only the site's own visitors are left, on a link that is still busy.
+        let site = [TargetLoad {
+            classes: vec![ClassLoad {
+                class: TrafficClass::Tcp,
+                bps: 700_000_000,
+            }],
+            bps: 700_000_000,
+            ..load("198.51.100.7/32", TrafficClass::Tcp)
+        }];
+        for now in [1001, 1061, 1500] {
+            let relieved = Situation {
+                saturated: false,
+                ..full(&site, ALL)
+            };
+            assert_eq!(all.tick(&config, relieved, now), 0, "at {now}");
+        }
+        assert_eq!(all.tick(&config, full(&site, ALL), 1059), 0, "its minute");
+        assert_eq!(all.tick(&config, full(&site, ALL), 1061), 1);
+        assert_eq!(all.entries()[1].method, UpstreamMethod::Blackhole);
     }
 
     #[test]

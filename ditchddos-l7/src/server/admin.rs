@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 use tracing::debug;
 
@@ -297,9 +297,24 @@ pub(crate) async fn serve_http<I, H, F>(
     H: Fn(Request<Incoming>, SocketAddr) -> F + Clone + Send + Sync + 'static,
     F: Future<Output = ApiResponse> + Send + 'static,
 {
+    // In a task of its own, as hyper drops the future of a client that hangs up. A wrong password
+    // would then go uncounted, a slot be free while its work still runs, and a change stop between
+    // being stored and being applied and logged.
+    let running = Arc::new(Semaphore::new(H2_MAX_STREAMS as usize));
+    let limit = Arc::clone(&running);
     let service = service_fn(move |req| {
-        let response = handler(req, peer);
-        async move { Ok::<_, Infallible>(response.await) }
+        let (handler, limit) = (handler.clone(), Arc::clone(&limit));
+        async move {
+            let permit = limit.acquire_owned().await;
+            let task = tokio::spawn(async move {
+                let _permit = permit;
+                handler(req, peer).await
+            });
+            Ok::<_, Infallible>(
+                task.await
+                    .unwrap_or_else(|err| reply(Err::<(), _>(Refusal::internal(err)))),
+            )
+        }
     });
     macro_rules! drive {
         ($connection:expr) => {{
@@ -334,6 +349,9 @@ pub(crate) async fn serve_http<I, H, F>(
                 .serve_connection(TokioIo::new(io), service)
         );
     }
+    // The caller frees the connection's place on return. Reset streams and closed connections could
+    // otherwise pile up work that nothing counts.
+    let _ = running.acquire_many(H2_MAX_STREAMS).await;
 }
 
 #[cfg(test)]
@@ -354,6 +372,44 @@ mod tests {
 
     fn ip(raw: &str) -> IpAddr {
         raw.parse().expect("ip")
+    }
+
+    #[tokio::test]
+    async fn a_connection_keeps_its_place_until_its_work_has_ended() {
+        use tokio::io::AsyncWriteExt;
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (started, mut begun) = tokio::sync::mpsc::unbounded_channel();
+        let handler = {
+            let release = Arc::clone(&release);
+            move |_: Request<Incoming>, _| {
+                let (release, started) = (Arc::clone(&release), started.clone());
+                async move {
+                    let _ = started.send(());
+                    release.notified().await;
+                    reply(Ok::<_, Refusal>(serde_json::json!({})))
+                }
+            }
+        };
+        let (mut client, server) = tokio::io::duplex(1024);
+        let (_stop, shutdown) = watch::channel(false);
+        let limits = slots(1, 0, 0).limits;
+        let peer = SocketAddr::from(([192, 0, 2, 1], 1));
+        let mut serving = tokio::spawn(serve_http(server, peer, limits, false, shutdown, handler));
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: panel\r\n\r\n")
+            .await
+            .expect("send");
+        begun.recv().await.expect("the handler runs");
+        drop(client);
+
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut serving).await;
+        assert!(early.is_err(), "the work still runs");
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("ends with its work")
+            .expect("no panic");
     }
 
     #[test]

@@ -522,11 +522,11 @@ async fn run_guarded_ws_tunnel(
     }
 }
 
-/// How often an open tunnel asks whether its client may still have it.
-const TUNNEL_RECHECK: Duration = Duration::from_secs(5);
+/// How often an open tunnel or gRPC call asks whether its client may still have it.
+pub(crate) const TUNNEL_RECHECK: Duration = Duration::from_secs(5);
 
 /// Whether a tunnel admitted earlier may stay open: the request path checks a client once, and a
-/// tunnel lives for hours. Put on the upgrade request by the handler.
+/// tunnel lives for hours. Put on the request by the handler.
 #[derive(Clone)]
 pub(crate) struct TunnelCheck(pub(crate) Arc<dyn Fn() -> bool + Send + Sync>);
 

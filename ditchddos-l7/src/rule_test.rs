@@ -464,10 +464,7 @@ impl Bench {
         {
             return Step::new("access", Action::SignIn);
         }
-        if !domain.grpc.methods.is_empty()
-            && crate::proxy::grpc::is_call(&req, domain)
-            && !domain.grpc.names(req.uri().path())
-        {
+        if crate::proxy::grpc::is_unlisted(&req, domain) {
             let mut step = Step::new("grpc", Action::Drop);
             step.rule = Some(crate::proxy::grpc::METHOD_RULE_ID.to_owned());
             step.status = Some(StatusCode::NOT_FOUND.as_u16());

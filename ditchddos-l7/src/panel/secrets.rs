@@ -559,6 +559,24 @@ mod tests {
             }))
             .expect("domain"),
         ];
+        config.defense.upstream = serde_json::from_value(serde_json::json!({
+            "bgp": {
+                "local_as": 64512, "router_id": "192.0.2.1",
+                "peers": [{ "address": "192.0.2.2", "remote_as": 64513, "password": "bgp-password" }],
+            },
+            "http": [{
+                "name": "provider",
+                "start": {
+                    "url": "https://api.provider.example/start",
+                    "headers": { "authorization": "Bearer start-key" },
+                },
+                "stop": {
+                    "url": "https://api.provider.example/stop",
+                    "headers": { "authorization": "Bearer stop-key" },
+                },
+            }],
+        }))
+        .expect("upstream");
         config
     }
 
@@ -583,6 +601,9 @@ mod tests {
             "tk_ntfy-secret",
             "ntfy-password",
             "smtp-password",
+            "bgp-password",
+            "start-key",
+            "stop-key",
         ] {
             assert!(!text.contains(secret), "{secret} leaked");
         }

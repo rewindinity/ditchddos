@@ -80,10 +80,11 @@ least `min_mbps` or `min_pps`, `baseline_multiplier` times its usual traffic, on
 those of `notifications.attack_detection`. It opens an L3 attack that names the networks, which
 alerts and reports as any other.
 
-This needs `ditchddos-l3` of the same release, tracks the 8192 busiest addresses, and costs every
-packet one more map lookup: with 64-byte packets to one address, about 3 % fewer packets passed and
-6 % fewer dropped a second ([how it was measured](load-tests.md#destination-counting)). With `defense.upstream.own_networks` set, only those are looked at, which a
-router should do: it also sees what its own network sends out.
+This needs `ditchddos-l3` of the same release, tracks up to 8192 addresses (a flood over more, such
+as one IPv6 network, is counted from a sample), and costs every packet one more map lookup: with
+64-byte packets to one address, about 3 % fewer packets passed and 6 % fewer dropped a second
+([how it was measured](load-tests.md#destination-counting)). With `defense.upstream.own_networks`
+set, only those are looked at, which a router should do: it also sees what its own network sends out.
 
 ## Escalation
 
@@ -149,8 +150,9 @@ router or a router of your own, such as BIRD, GoBGP, ExaBGP or FRR, which passes
 
 - **FlowSpec** (RFC 8955, 8956) drops or limits the attack's kind of traffic and leaves the rest.
   Reflected UDP and fragments are dropped; other UDP, SYN and ICMP are limited to
-  `flowspec_rate_mbps` (10). Plain TCP gets no rule, as that would cut every open connection. Few
-  providers accept FlowSpec from customers: ask yours.
+  `flowspec_rate_mbps` (10). Reflected UDP gets one rule per source port, at most four for one
+  target: with a fifth port, one rule limits all UDP to the target instead. Plain TCP gets no rule,
+  as that would cut every open connection. Few providers accept FlowSpec from customers: ask yours.
 - **Blackhole** (RTBH, RFC 7999) drops everything to one address, so that address goes offline and the
   rest of the network stays up. It carries `blackhole_communities` (`65535:666`; providers often have
   their own, also as large communities `a:b:c`). `next_hop_v4` and `next_hop_v6` override the next hop.
@@ -258,10 +260,13 @@ been banned.
   more often.
 - A node takes at most `max_per_minute` (300), for at most `max_ban_secs` (a day), and never an
   address it protects: its own, its administrators', trusted proxies, backends, cluster nodes, resolvers.
+- Each node that shared bans in the last ten minutes has an equal share of that number, and up to half
+  of it stays free for nodes below their share, so one that went wrong does not shut the others out.
 - An address you unban is not banned again by copies still on their way for ten minutes.
 - One wrong ban now reaches every node. Run `observe` for some days first, and put your own offices and
   partners in the IP whitelist.
-- The panel carries the bans, so they stop while it is down. Nodes before v0.0.6 are left out.
+- The panel carries the bans, so they stop while it is down. Nodes before v0.0.6 are left out, and so
+  are nodes that get only some of the settings, without the bans: they receive none and pass none on.
 
 ## Alerts and metrics
 

@@ -12,6 +12,12 @@ const MAX_DIRECTIVES: u32 = 200;
 const LIST_ARGUMENTS: [&str; 9] = [
     "first", "last", "limit", "take", "size", "pagesize", "perpage", "per_page", "count",
 ];
+/// Arguments that hold one of [`LIST_ARGUMENTS`], as in `pagination: { limit: 10 }`.
+const PAGE_ARGUMENTS: [&str; 3] = ["page", "paging", "pagination"];
+
+fn is_one_of(name: &str, known: &[&str]) -> bool {
+    known.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Measure {
@@ -43,6 +49,8 @@ enum Token<'a> {
 enum Size<'a> {
     Fixed(u64),
     Variable(&'a str),
+    /// The sizes named in an object.
+    Page(Vec<Size<'a>>),
 }
 
 #[derive(Debug)]
@@ -55,11 +63,6 @@ enum Selection<'a> {
     },
     Spread(&'a str),
     Inline(Vec<Selection<'a>>),
-}
-
-struct Operation<'a> {
-    defaults: HashMap<&'a str, u64>,
-    selections: Vec<Selection<'a>>,
 }
 
 struct Reader<'a> {
@@ -199,12 +202,20 @@ impl<'a> Reader<'a> {
                 Ok(None)
             }
             Token::Punct(b'{') => {
+                let mut sizes = Vec::new();
                 while !self.take(b'}')? {
-                    self.name()?;
+                    let name = self.name()?;
                     self.expect(b':')?;
-                    self.value(depth + 1)?;
+                    match self.value(depth + 1)? {
+                        Some(given @ (Size::Fixed(_) | Size::Variable(_)))
+                            if is_one_of(name, &LIST_ARGUMENTS) =>
+                        {
+                            sizes.push(given);
+                        }
+                        _ => {}
+                    }
                 }
-                Ok(None)
+                Ok(Some(Size::Page(sizes)))
             }
             _ => Err(QueryError::Syntax("a missing value")),
         }
@@ -216,12 +227,18 @@ impl<'a> Reader<'a> {
             while !self.take(b')')? {
                 let name = self.name()?;
                 self.expect(b':')?;
-                let given = self.value(0)?;
-                if LIST_ARGUMENTS
-                    .iter()
-                    .any(|known| name.eq_ignore_ascii_case(known))
-                {
-                    sizes.extend(given);
+                match self.value(0)? {
+                    Some(Size::Page(inside)) => {
+                        if is_one_of(name, &PAGE_ARGUMENTS) {
+                            sizes.extend(inside);
+                        }
+                    }
+                    Some(given)
+                        if is_one_of(name, &LIST_ARGUMENTS) || is_one_of(name, &PAGE_ARGUMENTS) =>
+                    {
+                        sizes.push(given);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -305,23 +322,30 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn variables(&mut self) -> Result<HashMap<&'a str, u64>, QueryError> {
-        let mut defaults = HashMap::new();
+    /// Adds the default sizes to `defaults`, the largest where operations differ.
+    fn variables(&mut self, defaults: &mut HashMap<&'a str, u64>) -> Result<(), QueryError> {
         if self.take(b'(')? {
             while !self.take(b')')? {
                 self.expect(b'$')?;
                 let name = self.name()?;
                 self.expect(b':')?;
                 self.type_reference()?;
-                if self.take(b'=')?
-                    && let Some(Size::Fixed(default)) = self.value(0)?
-                {
-                    defaults.insert(name, default);
+                if self.take(b'=')? {
+                    let default = match self.value(0)? {
+                        Some(Size::Fixed(size)) => size,
+                        Some(Size::Page(inside)) => largest(inside.iter().map(|size| match size {
+                            Size::Fixed(size) => *size,
+                            _ => 1,
+                        })),
+                        _ => 1,
+                    };
+                    let known = defaults.entry(name).or_default();
+                    *known = default.max(*known);
                 }
                 self.directives()?;
             }
         }
-        Ok(defaults)
+        Ok(())
     }
 }
 
@@ -337,6 +361,25 @@ fn size(raw: &str) -> Option<u64> {
         .map(|number| number.abs() as u64)
 }
 
+fn largest(sizes: impl Iterator<Item = u64>) -> u64 {
+    sizes.max().unwrap_or(1).max(1)
+}
+
+/// What a variable was given, as a number or as an object with one in it.
+fn given_size(value: &Value) -> u64 {
+    match value {
+        Value::Number(number) => size(&number.to_string()).unwrap_or(1),
+        Value::String(raw) => size(raw).unwrap_or(1),
+        Value::Object(members) => largest(
+            members
+                .iter()
+                .filter(|(name, value)| is_one_of(name, &LIST_ARGUMENTS) && !value.is_object())
+                .map(|(_, value)| given_size(value)),
+        ),
+        _ => 1,
+    }
+}
+
 enum Fragment {
     /// Being measured, so meeting it again is a cycle.
     Open,
@@ -346,25 +389,29 @@ enum Fragment {
 struct Scale<'a> {
     fragments: HashMap<&'a str, Vec<Selection<'a>>>,
     measured: HashMap<&'a str, Fragment>,
-    defaults: &'a HashMap<&'a str, u64>,
-    variables: &'a Map<String, Value>,
+    defaults: HashMap<&'a str, u64>,
+    variables: &'a [&'a Map<String, Value>],
 }
 
 impl<'a> Scale<'a> {
     fn entries(&self, sizes: &[Size<'_>]) -> u64 {
-        sizes
-            .iter()
-            .map(|given| match given {
-                Size::Fixed(size) => *size,
-                Size::Variable(name) => match self.variables.get(*name) {
-                    Some(Value::Number(number)) => size(&number.to_string()).unwrap_or(1),
-                    Some(Value::String(raw)) => size(raw).unwrap_or(1),
-                    _ => self.defaults.get(name).copied().unwrap_or(1),
-                },
-            })
-            .max()
-            .unwrap_or(1)
-            .max(1)
+        largest(sizes.iter().map(|given| match given {
+            Size::Fixed(size) => *size,
+            Size::Variable(name) => self.variable(name),
+            Size::Page(_) => 1,
+        }))
+    }
+
+    /// The largest of what any of the sets says, since servers differ in which one they read.
+    fn variable(&self, name: &str) -> u64 {
+        let default = || self.defaults.get(name).copied().unwrap_or(1);
+        if self.variables.is_empty() {
+            return default();
+        }
+        largest(self.variables.iter().map(|set| match set.get(name) {
+            None | Some(Value::Null) => default(),
+            Some(given) => given_size(given),
+        }))
     }
 
     fn all(&mut self, selections: &[Selection<'a>], nesting: usize) -> Result<Measure, QueryError> {
@@ -409,7 +456,13 @@ impl<'a> Scale<'a> {
     /// would take exponential time.
     fn fragment(&mut self, name: &'a str, nesting: usize) -> Result<Measure, QueryError> {
         match self.measured.get(name) {
-            Some(Fragment::Done(measure)) => return Ok(*measure),
+            Some(Fragment::Done(measure)) => {
+                return if nesting + measure.depth as usize > MAX_NESTING {
+                    Err(QueryError::TooDeep)
+                } else {
+                    Ok(*measure)
+                };
+            }
             Some(Fragment::Open) => {
                 return Err(QueryError::Syntax("a fragment that contains itself"));
             }
@@ -426,20 +479,19 @@ impl<'a> Scale<'a> {
     }
 }
 
-/// The largest operation of the document, as `operationName` may pick any of them.
+/// The largest operation of the document, as `operationName` may pick any of them. `variables` are
+/// the sets the request carries, of which the backend may read any.
 ///
 /// # Errors
 /// The document is no GraphQL request, or nests too deep.
-pub fn measure(text: &str, variables: &Map<String, Value>) -> Result<Measure, QueryError> {
+pub fn measure(text: &str, variables: &[&Map<String, Value>]) -> Result<Measure, QueryError> {
     let mut reader = Reader::new(text)?;
     let mut operations = Vec::new();
+    let mut defaults = HashMap::new();
     let mut fragments = HashMap::new();
     while reader.token != Token::End {
         if reader.token == Token::Punct(b'{') {
-            operations.push(Operation {
-                defaults: HashMap::new(),
-                selections: reader.selections(1)?,
-            });
+            operations.push(reader.selections(1)?);
             continue;
         }
         match reader.name()? {
@@ -447,12 +499,9 @@ pub fn measure(text: &str, variables: &Map<String, Value>) -> Result<Measure, Qu
                 if matches!(reader.token, Token::Name(_)) {
                     reader.next()?;
                 }
-                let defaults = reader.variables()?;
+                reader.variables(&mut defaults)?;
                 reader.directives()?;
-                operations.push(Operation {
-                    defaults,
-                    selections: reader.selections(1)?,
-                });
+                operations.push(reader.selections(1)?);
             }
             "fragment" => {
                 let name = reader.name()?;
@@ -472,16 +521,16 @@ pub fn measure(text: &str, variables: &Map<String, Value>) -> Result<Measure, Qu
     if operations.is_empty() {
         return Err(QueryError::Syntax("no operation"));
     }
+    // One for all operations, so that many of them do not each measure every fragment again.
+    let mut scale = Scale {
+        fragments,
+        measured: HashMap::new(),
+        defaults,
+        variables,
+    };
     let mut largest = Measure::default();
     for operation in &operations {
-        let mut scale = Scale {
-            fragments: std::mem::take(&mut fragments),
-            measured: HashMap::new(),
-            defaults: &operation.defaults,
-            variables,
-        };
-        let one = scale.all(&operation.selections, 0)?;
-        fragments = scale.fragments;
+        let one = scale.all(operation, 0)?;
         largest = Measure {
             depth: largest.depth.max(one.depth),
             cost: largest.cost.max(one.cost),
@@ -498,7 +547,7 @@ mod tests {
     use serde_json::json;
 
     fn with(text: &str, variables: &Value) -> Result<Measure, QueryError> {
-        measure(text, variables.as_object().expect("an object"))
+        measure(text, &[variables.as_object().expect("an object")])
     }
 
     fn of(text: &str) -> Measure {
@@ -527,6 +576,41 @@ mod tests {
             of("{ a(first: 9999999999) { b(first: 9999999999) { c } } }").cost,
             u64::MAX
         );
+    }
+
+    #[test]
+    fn list_sizes_inside_a_page_argument_count() {
+        let cost = |text: &str, variables: Value| with(text, &variables).expect("ok").cost;
+        assert_eq!(
+            of("{ a(pagination: { limit: 500, start: 0 }) { b } }").cost,
+            1000
+        );
+        assert_eq!(of("{ a(filter: { size: 42 }) { b } }").cost, 2);
+        let inner = "query($n: Int) { a(pagination: { limit: $n }) { b } }";
+        assert_eq!(cost(inner, json!({ "n": 500 })), 1000);
+        let whole = "query($p: Page = { limit: 50 }) { a(paging: $p) { b } }";
+        assert_eq!(cost(whole, json!({})), 100);
+        assert_eq!(cost(whole, json!({ "p": { "limit": 500 } })), 1000);
+    }
+
+    #[test]
+    fn many_operations_do_not_measure_the_fragments_again() {
+        let mut text = "query a{...F}".repeat(20_000);
+        text.push_str(&format!("fragment F on T{{{}}}", "a ".repeat(100_000)));
+        let started = std::time::Instant::now();
+        assert_eq!(of(&text).cost, 100_000);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_fragment_measured_before_does_not_hide_the_depth() {
+        let nested = |inside: &str| format!("{}{inside}{}", "{ a ".repeat(60), " }".repeat(60));
+        let text = format!(
+            "{{ ...F b {} }} fragment F on T {}",
+            nested("{ ...F }"),
+            nested("")
+        );
+        assert_eq!(with(&text, &json!({})), Err(QueryError::TooDeep));
     }
 
     #[test]

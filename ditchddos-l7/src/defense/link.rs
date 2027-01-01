@@ -88,8 +88,19 @@ struct Track {
     last: Option<Counters>,
     over_alarm: u32,
     over_saturated: u32,
+    relieved: u32,
     calm: u32,
     status: LinkStatus,
+}
+
+impl LinkStatus {
+    /// Whether the last second was at `percent` of the capacity or close to it. `state` holds on
+    /// for a while after the load is gone.
+    #[must_use]
+    pub(super) fn is_at(&self, percent: u8) -> bool {
+        self.percent
+            .is_some_and(|now| f64::from(now) >= f64::from(percent) * CLEAR_SHARE)
+    }
 }
 
 pub struct LinkMonitor {
@@ -251,6 +262,10 @@ impl Track {
             &mut self.over_saturated,
         );
         count(
+            percent < f64::from(config.saturated_percent) * CLEAR_SHARE,
+            &mut self.relieved,
+        );
+        count(
             percent < f64::from(config.alarm_percent) * CLEAR_SHARE,
             &mut self.calm,
         );
@@ -261,13 +276,14 @@ impl Track {
         } else if self.over_alarm >= config.alarm_after_secs {
             // A link that is merely busy again leaves `saturated` only once it had room for as
             // long as it took to raise it.
-            if status.state == LinkState::Saturated
-                && percent >= f64::from(config.saturated_percent) * CLEAR_SHARE
-            {
+            if status.state == LinkState::Saturated && self.relieved < config.alarm_after_secs {
                 LinkState::Saturated
             } else {
                 LinkState::Alarm
             }
+        } else if status.state == LinkState::Saturated && self.relieved >= config.clear_after_secs {
+            // Between the levels that raise and clear the alarm, but far from full.
+            LinkState::Alarm
         } else {
             status.state
         };
@@ -349,6 +365,30 @@ mod tests {
         let status = second(100, 7);
         assert_eq!((status.state, status.since), (LinkState::Ok, 7));
         assert_eq!(status.peak_rx_bps, 990_000_000);
+    }
+
+    #[test]
+    fn a_link_with_a_steady_load_below_the_alarm_does_not_stay_saturated() {
+        let mut fake = Fake::new("1000\n");
+        let mut monitor = fake.monitor();
+        let config = LinkConfig {
+            alarm_after_secs: 2,
+            clear_after_secs: 3,
+            ..LinkConfig::default()
+        };
+        let mut second = |mbps: u64, now: u64| {
+            fake.add(mbps * 125_000, 0);
+            monitor.tick(&config, 1.0, now, None)[0].clone()
+        };
+        second(0, 0);
+        second(990, 1);
+        assert_eq!(second(990, 2).state, LinkState::Saturated);
+        let status = second(660, 3);
+        assert_eq!(status.state, LinkState::Saturated);
+        assert!(!status.is_at(config.saturated_percent));
+        assert!(status.is_at(config.alarm_percent));
+        second(660, 4);
+        assert_eq!(second(660, 5).state, LinkState::Alarm);
     }
 
     #[test]

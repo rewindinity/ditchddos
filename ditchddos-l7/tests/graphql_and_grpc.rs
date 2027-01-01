@@ -29,6 +29,11 @@ const SITE: &str = "api.example.test";
 const BROWSER: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
 
 async fn edge(origin: SocketAddr, extra: Value) -> (TempDir, L7Server) {
+    let (tmp, server, _) = edge_with_engine(origin, extra).await;
+    (tmp, server)
+}
+
+async fn edge_with_engine(origin: SocketAddr, extra: Value) -> (TempDir, L7Server, ConfigEngine) {
     let mut domain = json!({
         "domain": SITE,
         "mode": { "type": "proxy", "backend_url": format!("http://{origin}") },
@@ -55,7 +60,7 @@ async fn edge(origin: SocketAddr, extra: Value) -> (TempDir, L7Server) {
     ConfigEngine::write_file(layout.config_file(), &config).expect("write");
     let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("engine");
     let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
-    let server = L7Server::builder(engine)
+    let server = L7Server::builder(engine.clone())
         .ip_sets(ip_sets.clone())
         .waf_engine(WafEngine::standard(ip_sets))
         .http_bind("127.0.0.1:0".parse().expect("addr"))
@@ -63,10 +68,25 @@ async fn edge(origin: SocketAddr, extra: Value) -> (TempDir, L7Server) {
         .bind_and_spawn()
         .await
         .expect("bind");
-    (tmp, server)
+    (tmp, server, engine)
 }
 
 async fn graphql(server: &L7Server, path: &str, kind: &str, body: String) -> (StatusCode, String) {
+    let method = if body.is_empty() {
+        Method::GET
+    } else {
+        Method::POST
+    };
+    graphql_by(method, server, path, kind, body).await
+}
+
+async fn graphql_by(
+    method: Method,
+    server: &L7Server,
+    path: &str,
+    kind: &str,
+    body: String,
+) -> (StatusCode, String) {
     let stream = TcpStream::connect(server.http_addr())
         .await
         .expect("connect");
@@ -74,11 +94,6 @@ async fn graphql(server: &L7Server, path: &str, kind: &str, body: String) -> (St
         .await
         .expect("handshake");
     tokio::spawn(connection);
-    let method = if body.is_empty() {
-        Method::GET
-    } else {
-        Method::POST
-    };
     let req = Request::builder()
         .method(method)
         .uri(path)
@@ -102,6 +117,7 @@ async fn graphql_limits_hold_before_the_backend_and_only_on_their_paths() {
     let limits = |mode: &str| {
         json!({ "waf": { "graphql": {
             "mode": mode, "paths": ["/graphql"], "max_depth": 3, "max_cost": 1000,
+            "max_body_bytes": 4096,
         } } })
     };
     let (_tmp, server) = edge(origin, limits("enforce")).await;
@@ -144,6 +160,9 @@ async fn graphql_limits_hold_before_the_backend_and_only_on_their_paths() {
     }
     let (status, _) = graphql(&server, "/graphql", "text/plain", deep.clone()).await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    // Graphene and others read it there too.
+    let (status, _) = graphql_by(Method::GET, &server, "/graphql", json_type, deep.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         seen.load(Ordering::SeqCst),
         1,
@@ -155,6 +174,9 @@ async fn graphql_limits_hold_before_the_backend_and_only_on_their_paths() {
     let (_tmp, server) = edge(origin, limits("log")).await;
     let (status, _) = graphql(&server, "/graphql", json_type, deep).await;
     assert_eq!(status, StatusCode::OK, "log mode only notes it");
+    let long = json_of(&format!("{{ {} }}", "a ".repeat(4096)));
+    let (status, _) = graphql(&server, "/graphql", json_type, long).await;
+    assert_eq!(status, StatusCode::OK, "log mode passes a long body on");
 }
 
 type Answer = BoxBody<Bytes, Infallible>;
@@ -166,7 +188,10 @@ fn status_trailers() -> HeaderMap {
     )])
 }
 
-/// A gRPC server that echoes, and one method that never says a word.
+/// Calls of `/Held` whose client side the backend still sees open.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// A gRPC server that echoes, with one method that never says a word and one that never stops.
 async fn answer(req: Request<Incoming>) -> Result<Response<Answer>, Infallible> {
     assert_eq!(req.headers()["te"], "trailers");
     assert_eq!(req.uri().scheme_str(), Some("http"));
@@ -174,9 +199,21 @@ async fn answer(req: Request<Incoming>) -> Result<Response<Answer>, Infallible> 
     if req.uri().path().ends_with("/Silent") {
         std::future::pending::<()>().await;
     }
+    let held = req.uri().path().ends_with("/Held");
+    let flood = req.uri().path().ends_with("/Flood");
     let (mut sender, body) = Channel::<Bytes, Infallible>::new(4);
     tokio::spawn(async move {
         let mut incoming = req.into_body();
+        if held {
+            HELD.fetch_add(1, Ordering::SeqCst);
+            while let Some(Ok(_)) = incoming.frame().await {}
+            HELD.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        if flood {
+            while sender.send_data(vec![0; 16 * 1024].into()).await.is_ok() {}
+            return;
+        }
         while let Some(Ok(frame)) = incoming.frame().await {
             if let Ok(data) = frame.into_data()
                 && sender.send_data(data).await.is_err()
@@ -353,4 +390,83 @@ async fn a_backend_that_is_away_is_unavailable_and_a_block_is_a_denial() {
     let (_tmp, server) = edge(origin, blocked).await;
     let (_upload, response) = call(&mut client(&server).await, "/shop.v1.Orders/Get").await;
     assert_eq!(status(response).await, "7");
+}
+
+#[tokio::test]
+async fn a_call_that_is_over_leaves_nothing_open_at_the_backend() {
+    let (origin, _) = grpc_backend().await;
+    let grpc = json!({ "grpc": { "enabled": true, "idle_timeout_secs": 1 } });
+    let (_tmp, server) = edge(origin, grpc).await;
+    let mut client = client_from("127.0.0.78", &server).await;
+    let mut uploads = Vec::new();
+    for _ in 0..3 {
+        let (upload, response) = call(&mut client, "/shop.v1.Orders/Held").await;
+        uploads.push(upload);
+        assert_eq!(status(response).await, "4", "nothing was sent for a second");
+    }
+    eventually("the backend sees the calls end", async || {
+        HELD.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    drop(uploads);
+}
+
+#[tokio::test]
+async fn the_method_list_holds_for_calls_in_disguise() {
+    let (origin, seen) = backend().await;
+    let grpc = json!({ "grpc": { "enabled": true, "methods": ["shop.v1.Orders"] } });
+    let (_tmp, server) = edge(origin, grpc).await;
+    let call = message("x");
+    let body = String::from_utf8_lossy(&call).into_owned();
+    // HTTP/1.1 is no gRPC to this node, but a backend reached over HTTP/2 would take it for one.
+    for kind in ["application/grpc", "Application/GRPC+proto"] {
+        let (status, _) = graphql(&server, "/shop.v1.Admin/Drop", kind, body.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{kind}");
+    }
+    assert_eq!(seen.load(Ordering::SeqCst), 0, "nothing got through");
+    let (status, _) = graphql(&server, "/page", "text/plain", body).await;
+    assert_eq!(status, StatusCode::OK, "other requests are not calls");
+}
+
+#[tokio::test]
+async fn a_client_cannot_make_a_backend_look_broken() {
+    let (origin, _) = grpc_backend().await;
+    let config = json!({
+        "grpc": { "enabled": true, "idle_timeout_secs": 1 },
+        "mode": { "type": "proxy", "backend_url": format!("http://{origin}"), "max_fails": 1 },
+    });
+    let (_tmp, server) = edge(origin, config).await;
+    let mut client = client_from("127.0.0.79", &server).await;
+    let (_upload, silent) = call(&mut client, "/shop.v1.Orders/Silent").await;
+    assert_eq!(status(silent).await, "4");
+    let state = server.upstream_health().snapshot();
+    assert!(state[0].backends[0].up, "{state:?}");
+}
+
+#[tokio::test]
+async fn an_open_call_ends_when_its_domain_is_paused() {
+    let (origin, _) = grpc_backend().await;
+    let grpc = json!({ "grpc": { "enabled": true } });
+    let (_tmp, server, engine) = edge_with_engine(origin, grpc).await;
+    let mut client = client_from("127.0.0.80", &server).await;
+    let (_upload, response) = call(&mut client, "/shop.v1.Orders/Watch").await;
+    let (_other, busy) = call(&mut client, "/shop.v1.Orders/Flood").await;
+    let mut config = DitchConfig::clone(&engine.snapshot());
+    config.domains[0].waf.paused = true;
+    engine.save_local(config).expect("save");
+    let ended = tokio::time::timeout(Duration::from_secs(20), status(response)).await;
+    assert_eq!(ended.expect("within one check"), "14");
+
+    // Read slower than the backend sends, so that there is always something to pass on.
+    let mut body = busy.into_body();
+    let ended = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let frame = body.frame().await.expect("a frame").expect("sound");
+            if let Ok(trailers) = frame.into_trailers() {
+                return trailers["grpc-status"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    assert_eq!(ended.await.expect("within one check"), "14");
 }

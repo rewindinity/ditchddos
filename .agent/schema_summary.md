@@ -573,8 +573,8 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct XdpNodeStatus (L105): {node_id: String, status: XdpStatus, limits_managed: bool, node_limits: Option<XdpLimitsOverride>}
 - struct ApiKeyChange (L127): {api_key: String}
 - struct XdpDrops (L133): {dropped: Option<Vec<PresetCount>>}
-- struct LeaveRequest (L370): {remove_domains: bool}
-- struct FeedsMode (L377): {fetch: bool}
+- struct LeaveRequest (L226): {remove_domains: bool}
+- struct FeedsMode (L233): {fetch: bool}
 
 ## On-disk layout (ditchddos-l7/src/layout.rs, `DirectoryLayout`)
 

@@ -299,53 +299,60 @@ pub(crate) async fn execute_optimized_request(
 
     let mut collapse_leader = None;
     if opt.cache.collapse_misses && !req_has_auth && matches!(method, Method::GET | Method::HEAD) {
-        match cache.begin_collapse(id_key.clone()) {
-            CollapseRole::Leader(leader) => {
-                collapse_leader = Some(leader);
-            }
-            CollapseRole::Follower(mut rx) => {
-                rule.record_collapsed();
-                let wait = Duration::from_millis(opt.cache.collapse_wait_ms);
-                let outcome = tokio::time::timeout(wait, async move {
-                    loop {
-                        let current = rx.borrow_and_update().clone();
-                        if !matches!(current, CollapseOutcome::Pending) {
-                            return Some(current);
-                        }
-                        if rx.changed().await.is_err() {
-                            return None;
-                        }
-                    }
-                })
-                .await
-                .ok()
-                .flatten();
-
-                let shared = match outcome {
-                    Some(CollapseOutcome::Ready { identity, encoded }) => {
-                        let chosen = match encoded {
-                            Some((variant, entry))
-                                if wanted.is_some() && accepted.allows(variant) =>
-                            {
-                                entry
-                            }
-                            _ => identity,
-                        };
-                        Some((chosen, "HIT"))
-                    }
-                    Some(CollapseOutcome::Stale(stale)) => Some((stale, "STALE")),
-                    Some(CollapseOutcome::Release | CollapseOutcome::Pending) | None => None,
-                };
-                if let Some((entry, status)) = shared
-                    && let Some(entry) = readable_copy(entry, accepted, is_range)
-                {
-                    let now = Instant::now();
-                    let resp = build_cached_response(&entry, &method, req.headers(), status, now);
-                    let served_bytes = response_body_len(&resp, &method, &entry);
-                    rule.record(true, status == "STALE", served_bytes);
-                    return resp;
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(opt.cache.collapse_wait_ms);
+        let mut counted = false;
+        loop {
+            let mut rx = match cache.begin_collapse(id_key.clone()) {
+                CollapseRole::Leader(leader) => {
+                    collapse_leader = Some(leader);
+                    break;
                 }
+                CollapseRole::Follower(rx) => rx,
+            };
+            if !counted {
+                rule.record_collapsed();
+                counted = true;
             }
+            let outcome = tokio::time::timeout_at(deadline, async move {
+                loop {
+                    let current = rx.borrow_and_update().clone();
+                    if !matches!(current, CollapseOutcome::Pending) {
+                        return Some(current);
+                    }
+                    if rx.changed().await.is_err() {
+                        return None;
+                    }
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let shared = match outcome {
+                Some(CollapseOutcome::Abandoned) => continue,
+                Some(CollapseOutcome::Ready { identity, encoded }) => {
+                    let chosen = match encoded {
+                        Some((variant, entry)) if wanted.is_some() && accepted.allows(variant) => {
+                            entry
+                        }
+                        _ => identity,
+                    };
+                    Some((chosen, "HIT"))
+                }
+                Some(CollapseOutcome::Stale(stale)) => Some((stale, "STALE")),
+                Some(CollapseOutcome::Release | CollapseOutcome::Pending) | None => None,
+            };
+            if let Some((entry, status)) = shared
+                && let Some(entry) = readable_copy(entry, accepted, is_range)
+            {
+                let now = Instant::now();
+                let resp = build_cached_response(&entry, &method, req.headers(), status, now);
+                let served_bytes = response_body_len(&resp, &method, &entry);
+                rule.record(true, status == "STALE", served_bytes);
+                return resp;
+            }
+            break;
         }
     }
 
@@ -413,6 +420,9 @@ pub(crate) async fn execute_optimized_request(
             }
         } else {
             cache.discard_variants(&id_key, None);
+            if let Some(leader) = collapse_leader.take() {
+                leader.release();
+            }
         }
         let out =
             build_cached_response(&refreshed, &method, &client_req_headers, "REVALIDATED", now);

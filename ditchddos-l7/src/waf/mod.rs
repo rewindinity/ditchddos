@@ -35,7 +35,7 @@ use crate::ipset::{IpSetLookup, IpSetManager};
 use crate::proxy::{early_rejection_response, validate_upstream};
 use crate::server::handler::{ReqBody, RespBody, empty_response_body};
 use crate::server::metadata::RequestContext;
-pub(crate) use body::is_encoded;
+pub(crate) use body::{is_encoded, read_whole};
 use http::header::HeaderValue;
 use http::{Method, Request, Response, StatusCode};
 use std::borrow::Cow;
@@ -548,7 +548,13 @@ impl WafEngine {
         if self.spares_induced(chosen_by_another_page(req.headers()), ctx.client_ip()) {
             return Ok(req);
         }
-        tracing::warn!(client = %ctx.client_ip(), host = ctx.host(), mode = ?settings.mode, "A client used a secret from a bait file");
+        let host = ctx.domain().map_or("", |domain| domain.domain.as_str());
+        if self
+            .pentests
+            .is_news(host, ctx.client_ip(), settings.window_secs, unix_now())
+        {
+            tracing::warn!(client = %ctx.client_ip(), host, mode = ?settings.mode, "A client used a secret from a bait file");
+        }
         let Some(decision) = pentest::verdict(ctx, &settings, BAIT_SECRET_RULE_ID) else {
             return Ok(req);
         };

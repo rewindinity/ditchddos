@@ -26,6 +26,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 mod common;
@@ -468,6 +469,40 @@ async fn a_wrong_password_is_refused_and_repeating_it_is_throttled() {
     let body = json!({ "username": "admin", "password": harness.password });
     let blocked = harness
         .post_json(Method::POST, "/api/login", &body, &Call::default())
+        .await;
+    assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn hanging_up_before_the_answer_does_not_keep_a_guess_uncounted() {
+    let harness = start_with(|layout, config| {
+        seed_panel_password(layout, config);
+        // As slow as a real one, unlike the seeded hash.
+        let (salt, hash) = ("07".repeat(16), "00".repeat(32));
+        config.panel.password_hash = Some(format!("pbkdf2-sha256$600000${salt}${hash}"));
+    })
+    .await;
+    let body = json!({ "username": "admin", "password": "wrong" }).to_string();
+    let request = format!(
+        "POST /api/login HTTP/1.1\r\nhost: panel\r\nx-ditch-panel: 1\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+
+    for _ in 0..5 {
+        let mut stream = TcpStream::connect(harness.addr).await.expect("connect");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("send the guess");
+        // Long enough for the hash to begin, too short for it to end.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(stream);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    let next = json!({ "username": "admin", "password": "another" });
+    let blocked = harness
+        .post_json(Method::POST, "/api/login", &next, &Call::default())
         .await;
     assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
 }

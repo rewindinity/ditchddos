@@ -2,7 +2,9 @@
 //! build, so each QUIC connection is bridged to an in-process HTTP/2 connection that serves the
 //! same handler the TCP listener runs.
 
-use super::admin::{AdminLimits, Admission, ApiResponse, MAX_HEADER_LIST_BYTES, Slots, serve_http};
+use super::admin::{
+    AdminLimits, Admission, ApiResponse, MAX_HEADER_LIST_BYTES, Slot, Slots, serve_http,
+};
 use super::h3_limit::{LimitedConnection, LimitedRecv};
 use bytes::{Buf, Bytes};
 use h3::server::RequestStream;
@@ -76,8 +78,8 @@ pub(crate) async fn run_admin_h3_listener<H, F>(
         };
         let (shutdown, handler) = (shutdown.clone(), handler.clone());
         tokio::spawn(async move {
-            let _slot = slot;
-            serve_connection(incoming, peer, limits, shutdown, handler).await;
+            let slot = Arc::new(slot);
+            serve_connection(incoming, peer, limits, shutdown, handler, &slot).await;
         });
     }
 }
@@ -88,6 +90,7 @@ async fn serve_connection<H, F>(
     limits: AdminLimits,
     mut shutdown: watch::Receiver<bool>,
     handler: H,
+    slot: &Arc<Slot>,
 ) where
     H: Fn(Request<Incoming>, SocketAddr) -> F + Clone + Send + Sync + 'static,
     F: Future<Output = ApiResponse> + Send + 'static,
@@ -123,14 +126,13 @@ async fn serve_connection<H, F>(
     };
 
     let (client, server) = tokio::io::duplex(BRIDGE_BUFFER);
-    tokio::spawn(serve_http(
-        server,
-        peer,
-        limits,
-        true,
-        shutdown.clone(),
-        handler,
-    ));
+    let serving = serve_http(server, peer, limits, true, shutdown.clone(), handler);
+    let slot = Arc::clone(slot);
+    tokio::spawn(async move {
+        // Requests still at work outlive the connection.
+        let _slot = slot;
+        serving.await;
+    });
     let sender = match hyper::client::conn::http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
         .max_header_list_size(MAX_HEADER_LIST_BYTES)

@@ -88,6 +88,22 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } xdp_destinations SEC(".maps");
 
+/* New entries of xdp_destinations that one CPU counts exactly in a second, and the share after. */
+#define DST_NEW_PER_SEC 128
+#define DST_SAMPLE 64
+
+struct dst_newcomers {
+	__u64 since_ns;
+	__u64 count;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct dst_newcomers);
+} xdp_dst_newcomers SEC(".maps");
+
 /* What the first program found out about a packet, for the ones after it. */
 struct stage_scratch {
 	__u32 profile;

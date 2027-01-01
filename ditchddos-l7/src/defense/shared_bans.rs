@@ -49,6 +49,9 @@ pub struct Outgoing {
 pub struct Accepted {
     pub accepted: usize,
     pub refused: usize,
+    /// Those of a node that had less than its share, which other nodes had used before it: worth
+    /// sending again, as the next minute keeps the share free.
+    pub postponed: Vec<IpAddr>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +67,78 @@ pub struct SharedBansStatus {
     pub recent: Vec<SharedBan>,
 }
 
+/// How long a node that shared a ban has its share of `max_per_minute` kept free.
+const SENDER_SECS: u64 = 600;
+const MAX_SENDERS: usize = 256;
+
+#[derive(Default)]
+struct Sender {
+    seen: u64,
+    this_minute: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Room {
+    Free,
+    /// The node had its share, and nothing is left over.
+    Used,
+    /// Others took the node's share before it was known to share bans.
+    Later,
+}
+
+/// Divides `max_per_minute` among the nodes that share bans, so that one that went wrong does not
+/// shut the others out. Up to half stays free for nodes below their share; the rest goes to whoever
+/// needs it, since an attack often hits one node alone.
+#[derive(Default)]
+struct Budget {
+    minute: u64,
+    senders: HashMap<String, Sender>,
+}
+
+impl Budget {
+    fn take(&mut self, node: &str, limit: u32, now: u64) -> Room {
+        if self.minute != now / 60 {
+            self.minute = now / 60;
+            self.senders
+                .retain(|_, sender| sender.seen.saturating_add(SENDER_SECS) > now);
+            for sender in self.senders.values_mut() {
+                sender.this_minute = 0;
+            }
+        }
+        // The panel names the nodes; more of them than this share one place.
+        let known = self.senders.len() < MAX_SENDERS || self.senders.contains_key(node);
+        let node = if known { node } else { "" };
+        if !self.senders.contains_key(node) {
+            self.senders.insert(node.to_owned(), Sender::default());
+        }
+        let share = (limit / u32::try_from(self.senders.len()).unwrap_or(u32::MAX)).max(1);
+        let (mut used, mut kept_free) = (0u32, 0u32);
+        for (name, sender) in &self.senders {
+            used = used.saturating_add(sender.this_minute);
+            if name != node {
+                kept_free = kept_free.saturating_add(share.saturating_sub(sender.this_minute));
+            }
+        }
+        let sender = self.senders.get_mut(node).expect("inserted above");
+        sender.seen = now;
+        let room = if sender.this_minute < share {
+            if used < limit {
+                Room::Free
+            } else {
+                Room::Later
+            }
+        } else if used.saturating_add(kept_free.min(limit / 2)) < limit {
+            Room::Free
+        } else {
+            Room::Used
+        };
+        if room == Room::Free {
+            sender.this_minute += 1;
+        }
+        room
+    }
+}
+
 struct Protected {
     at: Instant,
     config: usize,
@@ -76,8 +151,7 @@ struct State {
     sequence: u64,
     offered_until: HashMap<IpAddr, u64>,
     unbanned: HashMap<IpAddr, u64>,
-    minute: u64,
-    this_minute: u32,
+    budget: Budget,
     warned_minute: u64,
     status: SharedBansStatus,
     recent: VecDeque<SharedBan>,
@@ -277,14 +351,16 @@ impl SharedBans {
                 outcome.refused += 1;
                 continue;
             }
-            let minute = now / 60;
-            if state.minute != minute {
-                state.minute = minute;
-                state.this_minute = 0;
+            let node: String = ban.node.chars().take(MAX_RULE_CHARS).collect();
+            let room = state.budget.take(&node, settings.max_per_minute, now);
+            if room == Room::Later {
+                outcome.postponed.push(ban.ip);
+                continue;
             }
-            if state.this_minute >= settings.max_per_minute {
+            if room == Room::Used {
                 state.status.refused_over_limit += 1;
                 outcome.refused += 1;
+                let minute = now / 60;
                 if state.warned_minute != minute {
                     state.warned_minute = minute;
                     warn!(
@@ -294,15 +370,16 @@ impl SharedBans {
                 }
                 continue;
             }
-            state.this_minute += 1;
             state.status.accepted += 1;
             outcome.accepted += 1;
             if state.recent.len() >= 20 {
                 state.recent.pop_front();
             }
+            // The sender may be a node that somebody else took over.
+            let rule: String = ban.rule.chars().take(MAX_RULE_CHARS).collect();
             state.recent.push_back(SharedBan {
-                rule: ban.rule.chars().take(MAX_RULE_CHARS).collect(),
-                node: ban.node.chars().take(MAX_RULE_CHARS).collect(),
+                rule: rule.clone(),
+                node,
                 ..ban.clone()
             });
             drop(state);
@@ -314,7 +391,7 @@ impl SharedBans {
                         preset: BanPreset::DitchDdos,
                         duration: Duration::from_secs(secs),
                     },
-                    &format!("shared:{}", ban.rule),
+                    &format!("shared:{rule}"),
                 );
             }
         }
@@ -451,6 +528,50 @@ mod tests {
         };
         assert_eq!(shared.accept(&[expired], &backend, now + 120).accepted, 0);
         assert_eq!(shared.status().refused_over_limit, 7 + 2);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_went_wrong_leaves_the_others_their_share() {
+        let now = 6000;
+        let (shared, backend) = node("receiver", |config| {
+            config.defense.shared_bans.max_per_minute = 100;
+        })
+        .await;
+        let bans = |node: &str, space: u8, count: u8| -> Vec<SharedBan> {
+            (0..count)
+                .map(|n| SharedBan {
+                    ip: IpAddr::from([192, 0, space, n]),
+                    expires_at: now + 36_000,
+                    rule: "scan".into(),
+                    node: node.into(),
+                })
+                .collect()
+        };
+        let took = |node: &str, space, count, at| {
+            let outcome = shared.accept(&bans(node, space, count), &backend, at);
+            (outcome.accepted, outcome.refused, outcome.postponed.len())
+        };
+        assert_eq!(took("loud", 1, 200, now), (100, 100, 0), "all of it, alone");
+        assert_eq!(
+            took("quiet", 2, 10, now + 5),
+            (0, 0, 10),
+            "to be sent again"
+        );
+        assert_eq!(took("loud", 3, 200, now + 60), (50, 150, 0));
+        assert_eq!(took("quiet", 2, 10, now + 65), (10, 0, 0));
+        assert_eq!(took("quiet", 4, 100, now + 70), (40, 60, 0), "its half");
+        assert_eq!(
+            took("loud", 5, 200, now + 60 + SENDER_SECS + 60),
+            (100, 100, 0),
+            "alone again"
+        );
+
+        let later = now + 6000;
+        for n in 10..19 {
+            assert_eq!(took(&format!("quiet-{n}"), n, 1, later), (1, 0, 0));
+        }
+        assert_eq!(took("loud", 6, 200, later + 60), (50, 150, 0), "half");
+        assert_eq!(took("quiet-10", 10, 10, later + 65), (10, 0, 0));
     }
 
     #[tokio::test]

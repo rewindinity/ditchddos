@@ -584,7 +584,7 @@ impl GrpcStream {
     }
 
     pub(crate) async fn send(
-        &mut self,
+        &self,
         req: http::Request<ReqBody>,
     ) -> hyper::Result<http::Response<Incoming>> {
         self.conn.sender.clone().send_request(req).await
@@ -1379,7 +1379,7 @@ pub(crate) fn wrap_upstream_response_body<G: Send + Sync + Unpin + 'static>(
     guard: G,
 ) -> RespBody {
     if incoming.is_end_stream() {
-        if allow_keepalive {
+        if allow_keepalive || conn.is_h2() {
             conn.finish(guard);
         }
         return crate::server::handler::empty_response_body();
@@ -1411,7 +1411,7 @@ impl<G: Send + 'static> TrackedUpstreamBody<G> {
     fn finish_cleanly(&mut self) {
         if let Ok(slot) = self.conn.get_mut()
             && let Some(conn) = slot.take()
-            && self.allow_keepalive
+            && (self.allow_keepalive || conn.is_h2())
         {
             if conn.upload.is_none() {
                 conn.return_to_pool();
@@ -1598,6 +1598,54 @@ mod share_tests {
             origin.h2_shares().clients.len() <= 1,
             "released clients leave the table"
         );
+    }
+
+    #[tokio::test]
+    async fn an_http2_exchange_counts_until_its_upload_ends_too() {
+        use futures_util::{StreamExt, stream};
+
+        let origin = Arc::new(OriginPool::new(UpstreamOrigin {
+            scheme: UpstreamScheme::Https,
+            host: "backend.example".to_string(),
+            port: 443,
+            tls: UpstreamTls::default(),
+        }));
+        let mut sender = h2_sender().await;
+        let empty = http_body_util::Empty::new().map_err(|never| match never {});
+        let answer = sender
+            .send_request(http::Request::new(empty.boxed()))
+            .await
+            .expect("answer");
+
+        let first = http_body::Frame::data(Bytes::from(vec![0; 1 << 20]));
+        let unfinished = stream::iter([Ok(first)]).chain(stream::pending());
+        let body = BodyExt::boxed(http_body_util::StreamBody::new(unfinished));
+        let prepared =
+            crate::proxy::body_limit::prepare_request_body(body, None, 1 << 30, None, None)
+                .await
+                .expect("prepared");
+        let (body, _, upload, _) = prepared.into_parts();
+
+        let client: IpAddr = "203.0.113.7".parse().expect("ip");
+        let conn = CheckedOutConn {
+            origin: Arc::clone(&origin),
+            max_idle: 0,
+            idle_timeout: Duration::from_secs(60),
+            link: Link::H2 {
+                sender,
+                _share: origin.take_h2_share(client),
+            },
+            budget: Arc::new(IoTimeoutBudget::new()),
+            upload,
+        };
+        let response = wrap_upstream_response_body(answer.into_body(), conn, false, None, ());
+        response.collect().await.expect("whole answer");
+        assert_eq!(origin.h2_shares().total, 1, "the upload still runs");
+        drop(body);
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(origin.h2_shares().total, 0);
     }
 
     #[test]

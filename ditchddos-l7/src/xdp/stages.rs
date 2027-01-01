@@ -3,7 +3,7 @@
 
 use super::destinations::DESTINATION_MAP;
 use super::l3_signatures::{SIGNATURE_SIZE, SIGNATURE_SLOTS, SignatureCell, SignatureStatus};
-use super::manager::ephemeral_port_floor;
+use super::manager::{ban_sooner, ephemeral_port_floor};
 use super::maps::{
     BUCKET_KEY_SIZE, DST_TRAFFIC_SIZE, Expected, GUARD_SIZE, PRESET_SLOTS, PRESET_TCP_STATE,
     XDP_LIMITS_SIZE, XdpError, open_checked, open_if_pinned,
@@ -151,6 +151,7 @@ pub(super) struct StageMaps {
     local_addrs: Map,
     /// `None` when the loaded `ditchddos-l3` predates destination counters.
     pub(super) destinations: Option<Map>,
+    pub(super) reflected: Mutex<super::destinations::Reflected>,
     /// The target each profile slot stands for, which the maps do not hold.
     names: Mutex<BTreeMap<u32, String>>,
 }
@@ -219,6 +220,7 @@ impl StageMaps {
                     min_entries: 1,
                 },
             )?,
+            reflected: Mutex::default(),
             names: Mutex::default(),
         }))
     }
@@ -538,8 +540,12 @@ fn profile_bytes(
     base: &XdpLimitsConfig,
     ban_prefix: u8,
     lists_complete: bool,
+    sooner: bool,
 ) -> [u8; PROFILE_SIZE] {
-    let limits = target.limits.apply(base);
+    let mut limits = target.limits.apply(base);
+    if sooner {
+        limits.auto_ban_after = ban_sooner(limits.auto_ban_after);
+    }
     let mut bytes = [0u8; PROFILE_SIZE];
     let mut cell = [0u8; XDP_LIMITS_SIZE];
     XdpLimitValues::from_config(&limits, ephemeral_port_floor(), ban_prefix).write_into(&mut cell);
@@ -902,7 +908,13 @@ impl StageController {
             changed += StageMaps::write_changed(
                 &maps.profiles,
                 &slot.to_ne_bytes(),
-                &profile_bytes(target, &base, config.ipv6.client_prefix, *complete),
+                &profile_bytes(
+                    target,
+                    &base,
+                    config.ipv6.client_prefix,
+                    *complete,
+                    self.under_attack.bans_sooner(),
+                ),
             )?;
         }
 
@@ -1256,7 +1268,7 @@ mod tests {
         profile.presets.insert("synflood".into(), false);
         profile.presets.insert("icmp".into(), true);
         let flags = |complete| {
-            let bytes = profile_bytes(&profile, &XdpLimitsConfig::default(), 64, complete);
+            let bytes = profile_bytes(&profile, &XdpLimitsConfig::default(), 64, complete, false);
             let at = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
             (at(192), at(196), at(200))
         };
@@ -1266,6 +1278,20 @@ mod tests {
             (PROFILE_LISTS | PROFILE_ALLOW_ONLY, presets.0, presets.1)
         );
         assert_eq!(flags(false), (PROFILE_LISTS, presets.0, presets.1));
+    }
+
+    #[test]
+    fn the_ban_step_reaches_protected_targets() {
+        let ban_after = |limit: Option<u64>, sooner| {
+            let mut profile = target("a", Vec::new());
+            profile.limits.auto_ban_after = limit;
+            let bytes = profile_bytes(&profile, &XdpLimitsConfig::default(), 64, true, sooner);
+            let guard = &bytes[XDP_LIMITS_SIZE..XDP_LIMITS_SIZE + GUARD_SIZE];
+            u64::from_ne_bytes(guard[16..24].try_into().unwrap())
+        };
+        assert_eq!((ban_after(None, false), ban_after(None, true)), (3000, 750));
+        assert_eq!(ban_after(Some(10), true), 3, "its own limit as well");
+        assert_eq!(ban_after(Some(0), true), 0, "no bans stay no bans");
     }
 
     #[test]

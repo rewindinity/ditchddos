@@ -18,6 +18,19 @@ struct ScopeParts {
     files: &'static [FileKind],
 }
 
+/// Settings that came after v0.0.5 to scopes it already had. Absent at their default, they are
+/// left out of a fingerprint as well: a node that has just been updated would otherwise take the
+/// difference to its saved marks for an edit of its own and hold every push back, and one still on
+/// v0.0.5 would never agree with its source. Every later addition to `global` belongs here too.
+const ADDED_LATER: &[&str] = &[
+    "adaptive",
+    "pentest_guard",
+    "repeat_bans",
+    "defense.carpet",
+    "defense.escalation",
+    "defense.shared_bans",
+];
+
 const fn parts(scope: SyncScope) -> ScopeParts {
     match scope {
         SyncScope::Domains => ScopeParts {
@@ -190,10 +203,11 @@ pub fn projection(config: &Value, scope: SyncScope) -> Value {
     let scope_parts = parts(scope);
     let mut out = Map::new();
     for path in scope_parts.global {
-        out.insert(
-            (*path).to_string(),
-            get(config, path).cloned().unwrap_or(Value::Null),
-        );
+        let value = get(config, path);
+        if value.is_none() && ADDED_LATER.contains(path) {
+            continue;
+        }
+        out.insert((*path).to_string(), value.cloned().unwrap_or(Value::Null));
     }
     let mut by_domain = Map::new();
     for domain in domains(config) {
@@ -1320,6 +1334,32 @@ mod tests {
         let blog = merged.find_domain("blog.example").expect("blog");
         assert!(
             matches!(&blog.mode, DomainMode::Proxy(proxy) if proxy.backend_url == "http://10.8.0.3:8080")
+        );
+    }
+
+    #[test]
+    fn fingerprints_of_unused_new_settings_are_those_of_v0_0_5() {
+        let (mut pl, _) = pl_and_de();
+        let globals = |config: &DitchConfig, scope| -> Vec<String> {
+            let projected = projection(&serde_json::to_value(config).unwrap(), scope);
+            let mut keys: Vec<String> = projected.as_object().unwrap().keys().cloned().collect();
+            keys.retain(|key| key != "domains");
+            keys
+        };
+        for (scope, had) in [
+            (
+                SyncScope::Waf,
+                &["agents", "ipv6", "ja4_tool_fingerprints", "scan_protection"][..],
+            ),
+            (SyncScope::UnderAttack, &["under_attack"]),
+            (SyncScope::Bans, &["threats"]),
+        ] {
+            assert_eq!(globals(&pl, scope), had);
+        }
+        pl.defense.shared_bans.mode = crate::config::DefenseMode::Enforce;
+        assert_eq!(
+            globals(&pl, SyncScope::Bans),
+            ["defense.shared_bans", "threats"]
         );
     }
 

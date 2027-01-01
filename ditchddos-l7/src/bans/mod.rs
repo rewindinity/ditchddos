@@ -295,6 +295,22 @@ struct Compiled {
     table: IpNetworkTable<Option<u64>>,
 }
 
+impl Compiled {
+    fn new(bans: &[ManualBan], generation: u64, node_id: &str) -> Self {
+        let mut table = IpNetworkTable::new();
+        for ban in bans {
+            if ban.scope.includes(node_id) {
+                table.insert(ban.target.network(), ban.expires_at);
+            }
+        }
+        Self {
+            generation,
+            node_id: node_id.to_owned(),
+            table,
+        }
+    }
+}
+
 struct Inner {
     path: PathBuf,
     current: ArcSwap<Vec<ManualBan>>,
@@ -410,8 +426,24 @@ impl ManualBans {
         Ok(outcome)
     }
 
+    /// The caller holds `edits`. A long list takes a while to compile, so it is compiled here and
+    /// not by the next request, which every other one would then wait for.
     fn publish(&self, bans: Vec<ManualBan>) {
+        let node_id = self
+            .inner
+            .compiled
+            .load()
+            .as_ref()
+            .map(|compiled| compiled.node_id.clone());
+        let compiled =
+            node_id.map(|node_id| Arc::new(Compiled::new(&bans, self.generation() + 1, &node_id)));
+        let _compiling = self
+            .inner
+            .compiling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.inner.current.store(Arc::new(bans));
+        self.inner.compiled.store(compiled);
         self.inner.generation.send_modify(|generation| {
             *generation += 1;
             self.inner
@@ -435,9 +467,9 @@ impl ManualBans {
         if self.inner.current.load().is_empty() {
             return false;
         }
-        let generation = self.generation();
-        let fresh =
-            |compiled: &Compiled| compiled.generation == generation && compiled.node_id == node_id;
+        let fresh = |compiled: &Compiled| {
+            compiled.generation == self.generation() && compiled.node_id == node_id
+        };
         let hit = |compiled: &Compiled| {
             compiled
                 .table
@@ -459,24 +491,10 @@ impl ManualBans {
         {
             return hit(compiled);
         }
-        let compiled = self.compile(generation, node_id);
+        let compiled = Compiled::new(&self.snapshot(), self.generation(), node_id);
         let blocked = hit(&compiled);
         self.inner.compiled.store(Some(Arc::new(compiled)));
         blocked
-    }
-
-    fn compile(&self, generation: u64, node_id: &str) -> Compiled {
-        let mut table = IpNetworkTable::new();
-        for ban in self.snapshot().iter() {
-            if ban.scope.includes(node_id) {
-                table.insert(ban.target.network(), ban.expires_at);
-            }
-        }
-        Compiled {
-            generation,
-            node_id: node_id.to_owned(),
-            table,
-        }
     }
 }
 
@@ -719,6 +737,8 @@ mod tests {
         }
 
         edit(&|bans| bans.push(ban("192.0.2.9", None, BanScope::All)));
+        let ready = store.inner.compiled.load().as_ref().map(|c| c.generation);
+        assert_eq!(ready, Some(store.generation()), "no request compiles it");
         assert!(store.blocks(ip("192.0.2.9"), "edge-2", NOW));
         assert!(store.blocks(ip("192.0.2.9"), "edge-1", NOW));
         assert!(store.blocks(ip("192.0.2.1"), "edge-1", NOW));

@@ -306,14 +306,24 @@ impl BaitKey {
         (*Self::LEN.start()..=3 * (Self::LEN.end() + 8)).contains(&value.len())
     }
 
-    pub(super) fn issued(&self, value: &str) -> bool {
-        let value = Self::PREFIXES
+    fn without_prefix(value: &str) -> &str {
+        Self::PREFIXES
             .iter()
             .find_map(|prefix| value.strip_prefix(prefix))
-            .unwrap_or(value);
-        if !value.is_ascii() || !Self::LEN.contains(&value.len()) {
+            .unwrap_or(value)
+    }
+
+    /// Whether [`Self::issued`] would have to compute anything.
+    pub(super) fn fits(value: &str) -> bool {
+        let value = Self::without_prefix(value);
+        value.is_ascii() && Self::LEN.contains(&value.len())
+    }
+
+    pub(super) fn issued(&self, value: &str) -> bool {
+        if !Self::fits(value) {
             return false;
         }
+        let value = Self::without_prefix(value);
         let (head, tail) = value.split_at(value.len() - Self::TAG);
         let tag = hmac::sign(&self.0, head.as_bytes());
         Self::ALPHABETS.iter().any(|alphabet| {
@@ -324,12 +334,12 @@ impl BaitKey {
         })
     }
 
-    /// Only the made-up directories that bait files point to.
-    pub(super) fn issued_path(&self, segment: &str) -> bool {
-        Self::PATH_PREFIXES
+    /// What may be a secret in the name of a made-up directory that bait files point to.
+    pub(super) fn secret_in_path(segment: &str) -> Option<&str> {
+        let rest = Self::PATH_PREFIXES
             .iter()
-            .find_map(|prefix| segment.strip_prefix(prefix))
-            .is_some_and(|rest| self.issued(rest.strip_suffix(".php").unwrap_or(rest)))
+            .find_map(|prefix| segment.strip_prefix(prefix))?;
+        Some(rest.strip_suffix(".php").unwrap_or(rest))
     }
 }
 
@@ -1154,7 +1164,10 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("ADMIN_URL=https://example.com/"))
             .expect("admin");
-        assert!(key.issued_path(admin), "{admin}");
+        assert!(
+            BaitKey::secret_in_path(admin).is_some_and(|secret| key.issued(secret)),
+            "{admin}"
+        );
     }
 
     #[tokio::test]

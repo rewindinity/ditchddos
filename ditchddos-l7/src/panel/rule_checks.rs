@@ -12,6 +12,11 @@ use crate::server::admin::Refusal;
 use serde::Serialize;
 use serde_json::json;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
+
+/// A hundred tests keep a core busy, and whoever may read a domain may ask for them. Two, as a
+/// change runs them before and after.
+static RUNNING: Semaphore = Semaphore::const_new(2);
 
 #[derive(Debug, Serialize)]
 pub(super) struct CheckedCase {
@@ -36,6 +41,7 @@ impl Panel {
         cases: Vec<RuleTestCase>,
     ) -> Result<Vec<CaseResult>, Refusal> {
         let ip_sets = self.context.ip_sets.clone();
+        let _running = RUNNING.acquire().await.map_err(Refusal::internal)?;
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             runtime.block_on(run_cases(&config, index, &cases, ip_sets))

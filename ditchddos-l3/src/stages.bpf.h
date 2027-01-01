@@ -935,6 +935,31 @@ int xdp_filter_target(struct xdp_md *ctx)
 }
 
 /*
+ * How many packets the first one of a destination stands for, 0 to leave it out. A flood over more
+ * addresses than the table holds, as any IPv6 network has, would push every entry out before L7
+ * reads it and pay an insert per packet. Past a CPU's share of new entries a second, one packet in
+ * DST_SAMPLE is therefore counted for all of them, which keeps the sum of a network right.
+ */
+static __always_inline __u32 destination_weight(void)
+{
+	__u32 zero = 0;
+	__u64 now = bpf_ktime_get_coarse_ns();
+	struct dst_newcomers *new = bpf_map_lookup_elem(&xdp_dst_newcomers, &zero);
+
+	if (!new)
+		return 1;
+	if (now - new->since_ns >= NSEC_PER_SEC) {
+		new->since_ns = now;
+		new->count = 0;
+	}
+	if (new->count < DST_NEW_PER_SEC) {
+		new->count++;
+		return 1;
+	}
+	return bpf_get_prandom_u32() % DST_SAMPLE ? 0 : DST_SAMPLE;
+}
+
+/*
  * Before the filters, since a flood spread over a network shows in what arrives for each address,
  * whether or not it is dropped here. Global for the reason given at settle_drop.
  */
@@ -1013,11 +1038,18 @@ __noinline int count_destination(struct xdp_md *ctx)
 	seen = bpf_map_lookup_elem(&xdp_destinations, &key);
 	if (!seen) {
 		struct dst_traffic first = {};
+		__u64 weight = destination_weight();
 
-		bpf_map_update_elem(&xdp_destinations, &key, &first, BPF_NOEXIST);
-		seen = bpf_map_lookup_elem(&xdp_destinations, &key);
-		if (!seen)
+		if (!weight)
 			return 0;
+		first.packets = weight;
+		first.bytes = length * weight;
+		if (class < DST_CLASSES)
+			first.class_bytes[class] = length * weight;
+		first.amp_port = amp_port;
+		/* Where another CPU was first, this writes only the share of this one, still empty. */
+		bpf_map_update_elem(&xdp_destinations, &key, &first, BPF_ANY);
+		return 1;
 	}
 	seen->packets++;
 	seen->bytes += length;

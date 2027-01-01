@@ -68,9 +68,23 @@ pub struct XdpManager {
     ip_sets: IpSetManager,
     manual: ManualBans,
     under_attack: UnderAttack,
+    /// What `ditchddos-xdp` had set before an attack tightened it, while no configuration owns it.
+    before_attack: Mutex<Option<CliLimits>>,
     synced: Mutex<Option<Wanted>>,
     /// The list generation whose removals were last applied to the ban map.
     stored_generation: Mutex<Option<u64>>,
+}
+
+#[derive(Debug, Clone)]
+struct CliLimits {
+    limits: XdpLimitValues,
+    guard: Option<XdpGuardValues>,
+    amp_ports: Vec<u16>,
+}
+
+/// What the `ban` step of `defense.escalation` makes of a ban limit; 0 stays off.
+pub(super) const fn ban_sooner(after: u64) -> u64 {
+    after.div_ceil(4)
 }
 
 /// Manual subnets, the networks that pass the firewall and those only no list or ban drops, then the
@@ -98,6 +112,7 @@ impl XdpManager {
             ip_sets,
             manual,
             under_attack: UnderAttack::in_memory(),
+            before_attack: Mutex::new(None),
             synced: Mutex::new(None),
             stored_generation: Mutex::new(None),
         }
@@ -253,19 +268,50 @@ impl XdpManager {
     /// configuration decides that field.
     pub fn sync_limits(&self) -> Result<(), XdpError> {
         let config = self.engine.load();
-        let mut limits = config.xdp.effective_limits();
-        if self.under_attack.tightens_limits()
-            && let Some(tighter) = &config.xdp.under_attack.limits
-        {
-            limits = Some(tighter.apply(&limits.unwrap_or_default()));
-        }
-        if self.under_attack.bans_sooner()
-            && let Some(limits) = &mut limits
-        {
-            limits.auto_ban_after = limits.auto_ban_after.div_ceil(4);
-        }
+        let configured = config.xdp.effective_limits();
+        let tighter = config
+            .xdp
+            .under_attack
+            .limits
+            .as_ref()
+            .filter(|_| self.under_attack.tightens_limits());
+        let sooner = self.under_attack.bans_sooner();
         let ban_prefix = config.ipv6.client_prefix;
-        let Some(limits) = limits else {
+
+        let mut held = self.before_attack.lock().expect("limits lock");
+        if configured.is_some() {
+            *held = None;
+        } else if tighter.is_some() || sooner {
+            if held.is_none() {
+                *held = Some(CliLimits {
+                    limits: XdpLimitValues {
+                        v6_ban_prefix: u64::from(ban_prefix),
+                        ..self.maps.limits()?
+                    },
+                    guard: self.maps.guard()?,
+                    amp_ports: self.maps.amp_ports()?,
+                });
+            }
+        } else if let Some(before) = held.as_ref() {
+            self.write_cli_limits(before)?;
+            *held = None;
+            info!("Put back the XDP limits from before the attack");
+        }
+
+        if let (None, Some(before)) = (tighter, held.as_ref()) {
+            let mut sooner = before.clone();
+            if let Some(guard) = &mut sooner.guard {
+                guard.ban_after = ban_sooner(guard.ban_after);
+            }
+            self.write_cli_limits(&sooner)?;
+        }
+        drop(held);
+
+        let limits = match (configured, tighter) {
+            (configured, Some(tighter)) => Some(tighter.apply(&configured.unwrap_or_default())),
+            (configured, None) => configured,
+        };
+        let Some(mut limits) = limits else {
             // The CLI owns the other fields then, but only L7 knows the prefix its bans cover.
             let mut current = self.maps.limits()?;
             if current.v6_ban_prefix != u64::from(ban_prefix) {
@@ -274,6 +320,9 @@ impl XdpManager {
             }
             return Ok(());
         };
+        if sooner {
+            limits.auto_ban_after = ban_sooner(limits.auto_ban_after);
+        }
         let values = XdpLimitValues::from_config(&limits, ephemeral_port_floor(), ban_prefix);
         let rewritten = self.maps.write_limits(&values)?;
         let guard = self
@@ -288,6 +337,15 @@ impl XdpManager {
                 "Wrote the XDP limits from the configuration"
             );
         }
+        Ok(())
+    }
+
+    fn write_cli_limits(&self, values: &CliLimits) -> Result<(), XdpError> {
+        self.maps.write_limits(&values.limits)?;
+        if let Some(guard) = &values.guard {
+            self.maps.write_guard(guard)?;
+        }
+        self.maps.write_amp_ports(&values.amp_ports)?;
         Ok(())
     }
 

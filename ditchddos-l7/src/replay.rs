@@ -10,9 +10,10 @@ use crate::server::handler::ReqBody;
 use crate::server::metadata::{RequestContext, TransportSecurity};
 use crate::waf::{WafDecision, WafVerdict};
 use dashmap::DashMap;
-use http::header::{AUTHORIZATION, COOKIE, HeaderName, USER_AGENT};
+use http::header::{AUTHORIZATION, COOKIE, REFERER, USER_AGENT};
 use http::{Request, StatusCode};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -168,7 +169,8 @@ fn make_room() {
 }
 
 fn forget_all() {
-    if HOLDS_ANY.swap(false, Ordering::AcqRel) {
+    // Looked at first, as with the sample off every request comes here.
+    if HOLDS_ANY.load(Ordering::Acquire) && HOLDS_ANY.swap(false, Ordering::AcqRel) {
         SAMPLES.retain(|_, sample| {
             let mut buckets = sample.buckets();
             while !buckets.is_empty() {
@@ -201,24 +203,62 @@ fn is_session_cookie(name: &str) -> bool {
             .any(|part| name.contains(part))
 }
 
-fn is_secret(name: &HeaderName) -> bool {
-    let name = name.as_str();
-    ["auth", "token", "secret", "key", "session", "csrf", "xsrf"]
-        .iter()
-        .any(|part| name.contains(part))
+/// Of a header or of a query parameter.
+fn is_secret(name: &str) -> bool {
+    const PARTS: &[&str] = &[
+        "auth",
+        "token",
+        "secret",
+        "key",
+        "session",
+        "csrf",
+        "xsrf",
+        "passw",
+        "pwd",
+        "jwt",
+        "signature",
+        "credential",
+    ];
+    const WHOLE: &[&str] = &["code", "sig", "sid", "otp", "pass"];
+    let name = name.to_ascii_lowercase();
+    (PARTS.iter().any(|part| name.contains(part)) || WHOLE.contains(&name.as_str()))
         && name != "sec-websocket-key"
+        && !name.contains("keyword")
 }
 
-/// The names of the cookies with their values gone.
+/// The names of the cookies with their values gone. One without a name is all value.
 fn without_values(cookies: &str) -> String {
     let names: Vec<String> = cookies
         .split(';')
-        .filter_map(|pair| pair.split('=').next())
-        .map(str::trim)
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, _)| name.trim())
         .filter(|name| !name.is_empty() && !name.starts_with("__ditch"))
         .map(|name| format!("{name}=x"))
         .collect();
     names.join("; ")
+}
+
+/// An address whose query holds no secrets, such as the token of a link to reset a password.
+fn without_secrets(url: &str) -> Cow<'_, str> {
+    let Some((path, query)) = url.split_once('?') else {
+        return Cow::Borrowed(url);
+    };
+    let secret = |pair: &str| {
+        pair.split_once('=').is_some_and(|(name, _)| {
+            is_secret(&percent_encoding::percent_decode_str(name).decode_utf8_lossy())
+        })
+    };
+    if !query.split('&').any(secret) {
+        return Cow::Borrowed(url);
+    }
+    let pairs: Vec<Cow<'_, str>> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((name, _)) if secret(pair) => Cow::Owned(format!("{name}=x")),
+            _ => Cow::Borrowed(pair),
+        })
+        .collect();
+    Cow::Owned(format!("{path}?{}", pairs.join("&")))
 }
 
 /// A request on its way, to be kept or only counted once its answer is known.
@@ -278,8 +318,12 @@ fn record(req: &Request<ReqBody>, ctx: &RequestContext, cleared: bool) -> Option
         .map(|(name, value)| {
             let value = if name == COOKIE {
                 without_values(&String::from_utf8_lossy(value.as_bytes())).into_bytes()
-            } else if is_secret(name) {
+            } else if is_secret(name.as_str()) {
                 REDACTED.to_vec()
+            } else if name == REFERER {
+                without_secrets(&String::from_utf8_lossy(value.as_bytes()))
+                    .into_owned()
+                    .into_bytes()
             } else {
                 value.as_bytes().to_vec()
             };
@@ -299,7 +343,7 @@ fn record(req: &Request<ReqBody>, ctx: &RequestContext, cleared: bool) -> Option
         ja4,
         host: ctx.host().to_owned(),
         method: req.method().clone(),
-        uri: req.uri().to_string(),
+        uri: without_secrets(&req.uri().to_string()).into_owned(),
         version: req.version(),
         headers,
         cleared,
@@ -793,16 +837,33 @@ mod tests {
     #[tokio::test]
     async fn no_secret_is_kept() {
         let config = config("replay-secret.example", json!({}));
-        let cookie = "sid=topsecret; __ditch_clearance=topsecret";
-        send(&config, "5.5.5.5", "/", Some(cookie), false);
+        let cookie = "sid=topsecret; __ditch_clearance=topsecret; topsecret";
+        let path = "/reset?lang=pl&reset_%74oken=topsecret&code=topsecret&pass=topsecret";
+        send(&config, "5.5.5.5", path, Some(cookie), false);
         let sample = Arc::clone(SAMPLES.get("replay-secret.example").expect("held").value());
         let kept = format!("{:?}", sample.buckets()[0].kept[0][0].request);
         let written = |text: &str| format!("{:?}", text.as_bytes());
         for secret in ["topsecret", "hunter2"] {
             let bytes = written(secret);
             assert!(!kept.contains(bytes.trim_matches(['[', ']'])), "{kept}");
+            assert!(!kept.contains(secret), "{kept}");
         }
+        assert!(
+            kept.contains("/reset?lang=pl&reset_%74oken=x&code=x&pass=x"),
+            "{kept}"
+        );
         assert!(kept.contains("cleared: true"));
+    }
+
+    #[test]
+    fn a_referer_keeps_no_secret_and_other_values_stay() {
+        assert_eq!(
+            without_secrets("https://a.example/x?q=1%27+OR+1&access_token=abc"),
+            "https://a.example/x?q=1%27+OR+1&access_token=x"
+        );
+        for plain in ["/", "/token/abc", "/?keyword=a&page=2", "/?token"] {
+            assert_eq!(without_secrets(plain), plain);
+        }
     }
 
     #[test]

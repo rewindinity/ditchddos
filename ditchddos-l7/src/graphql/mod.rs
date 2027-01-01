@@ -10,10 +10,9 @@ use crate::config::{ApiMode, GraphqlConfig};
 use crate::server::handler::{ReqBody, RespBody, full_response_body};
 use crate::server::metadata::RequestContext;
 use crate::waf::{WafDecision, WafVerdict};
-use bytes::Bytes;
 use http::header::CONTENT_TYPE;
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::time::Duration;
@@ -45,7 +44,8 @@ impl Refusal {
     }
 }
 
-/// The value of a query parameter or form field, each of the times it is given.
+/// The value of a query parameter or form field, each of the times it is given. PHP drops spaces
+/// ahead of a name and what follows a NUL in it, and ASP.NET ignores its case.
 fn form_values<'a>(raw: &'a str, wanted: &'a str) -> impl Iterator<Item = Cow<'a, str>> {
     let decode = |part: &str| {
         let spaced = part.replace('+', " ");
@@ -55,43 +55,76 @@ fn form_values<'a>(raw: &'a str, wanted: &'a str) -> impl Iterator<Item = Cow<'a
     };
     raw.split('&').filter_map(move |pair| {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        (name == wanted || decode(name) == wanted).then(|| Cow::Owned(decode(value)))
+        let named = |name: &str| {
+            let name = name.split('\0').next().unwrap_or_default();
+            name.trim_start().eq_ignore_ascii_case(wanted)
+        };
+        (named(name) || named(&decode(name))).then(|| Cow::Owned(decode(value)))
     })
 }
 
-/// Checks a request given as `query=…&variables=…`.
-fn check_form(config: &GraphqlConfig, raw: &str) -> Result<(), Refusal> {
-    let mut queries = form_values(raw, "query");
-    let Some(query) = queries.next() else {
-        return Ok(());
-    };
-    if queries.next().is_some() {
-        return Err(Refusal::new("syntax", "the query is given twice"));
+type Variables = Map<String, Value>;
+
+/// Variables written as JSON, as in an address or, for servers that take it, in a string.
+fn written_variables(raw: &str) -> Result<Option<Variables>, Refusal> {
+    if raw.trim().is_empty() {
+        return Ok(None);
     }
-    let mut all = form_values(raw, "variables").filter(|value| !value.trim().is_empty());
-    let variables = match all.next() {
-        None => Map::new(),
-        Some(given) => match serde_json::from_str(&given) {
-            Ok(UniqueNames(Value::Object(variables))) => variables,
-            Ok(UniqueNames(Value::Null)) => Map::new(),
-            _ => {
-                return Err(Refusal::new(
-                    "syntax",
-                    "the variables are not a JSON object",
-                ));
-            }
-        },
-    };
-    if all.next().is_some() {
-        return Err(Refusal::new("syntax", "the variables are given twice"));
+    match serde_json::from_str(raw) {
+        Ok(UniqueNames(Value::Object(variables))) => Ok(Some(variables)),
+        Ok(UniqueNames(Value::Null)) => Ok(None),
+        _ => Err(Refusal::new(
+            "syntax",
+            "the variables are not a JSON object",
+        )),
     }
-    check_query(config, &query, &variables)
+}
+
+/// What `query=…&variables=…` says.
+#[derive(Default)]
+struct Form {
+    query: Option<String>,
+    variables: Option<Variables>,
+}
+
+impl Form {
+    fn read(raw: &str) -> Result<Self, Refusal> {
+        let mut queries = form_values(raw, "query");
+        let query = queries.next().map(Cow::into_owned);
+        if queries.next().is_some() {
+            return Err(Refusal::new("syntax", "the query is given twice"));
+        }
+        let mut all = form_values(raw, "variables").filter(|value| !value.trim().is_empty());
+        let variables = match all.next() {
+            None => None,
+            Some(given) => written_variables(&given)?,
+        };
+        if all.next().is_some() {
+            return Err(Refusal::new("syntax", "the variables are given twice"));
+        }
+        Ok(Self { query, variables })
+    }
+}
+
+/// The member of an operation called `wanted`. Servers in Go and .NET match names in any case, and
+/// Go also takes `ſ` for an `s`.
+fn member<'a>(operation: &'a Variables, wanted: &str) -> Result<Option<&'a Value>, Refusal> {
+    let mut named = operation.iter().filter(|(name, _)| {
+        name.chars()
+            .flat_map(char::to_uppercase)
+            .eq(wanted.chars().flat_map(char::to_uppercase))
+    });
+    let found = named.next().map(|(_, value)| value);
+    if named.next().is_some() {
+        return Err(Refusal::new("syntax", format!("{wanted} is given twice")));
+    }
+    Ok(found)
 }
 
 fn check_query(
     config: &GraphqlConfig,
     query: &str,
-    variables: &Map<String, Value>,
+    variables: &[&Variables],
 ) -> Result<(), Refusal> {
     if query.len() > config.max_query_bytes as usize {
         return Err(Refusal::new(
@@ -128,7 +161,24 @@ fn check_query(
     Ok(())
 }
 
-fn check_json(config: &GraphqlConfig, body: &[u8]) -> Result<(), Refusal> {
+/// Checks a query against its own variables and those of the address, whichever the backend reads.
+fn check_with(
+    config: &GraphqlConfig,
+    address: &Form,
+    query: Option<&str>,
+    variables: Option<&Variables>,
+) -> Result<(), Refusal> {
+    let sets: Vec<&Variables> = variables.into_iter().chain(&address.variables).collect();
+    if let Some(query) = query {
+        check_query(config, query, &sets)?;
+    }
+    match &address.query {
+        Some(query) if variables.is_some() => check_query(config, query, &sets),
+        _ => Ok(()),
+    }
+}
+
+fn check_json(config: &GraphqlConfig, address: &Form, body: &[u8]) -> Result<(), Refusal> {
     let UniqueNames(value) = serde_json::from_slice(body)
         .map_err(|err| Refusal::new("syntax", format!("not JSON: {err}")))?;
     let operations = match value {
@@ -145,21 +195,26 @@ fn check_json(config: &GraphqlConfig, body: &[u8]) -> Result<(), Refusal> {
             ),
         ));
     }
-    let none = Map::new();
     for operation in &operations {
         let Value::Object(operation) = operation else {
             return Err(Refusal::new("syntax", "an operation is not a JSON object"));
         };
-        let variables = match operation.get("variables") {
-            Some(Value::Object(variables)) => variables,
-            _ => &none,
+        let written;
+        let variables = match member(operation, "variables")? {
+            Some(Value::Object(variables)) => Some(variables),
+            Some(Value::String(raw)) => {
+                written = written_variables(raw)?;
+                written.as_ref()
+            }
+            _ => None,
         };
-        match operation.get("query") {
+        let query = match member(operation, "query")? {
             // Named by its hash, so one the backend already holds.
-            None | Some(Value::Null) => {}
-            Some(Value::String(query)) => check_query(config, query, variables)?,
+            None | Some(Value::Null) => None,
+            Some(Value::String(query)) => Some(query.as_str()),
             Some(_) => return Err(Refusal::new("syntax", "the query is not text")),
-        }
+        };
+        check_with(config, address, query, variables)?;
     }
     Ok(())
 }
@@ -194,28 +249,49 @@ impl BodyKind {
     }
 }
 
-fn check_body(config: &GraphqlConfig, kind: BodyKind, bytes: &[u8]) -> Result<(), Refusal> {
+fn check_body(
+    config: &GraphqlConfig,
+    address: &Form,
+    kind: BodyKind,
+    bytes: &[u8],
+) -> Result<(), Refusal> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
     if matches!(kind, BodyKind::Json) {
-        return check_json(config, bytes);
+        return check_json(config, address, bytes);
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| Refusal::new("syntax", "the body is not UTF-8 text"))?;
     if matches!(kind, BodyKind::Raw) {
-        check_query(config, text, &Map::new())
+        check_with(config, address, Some(text), None)
     } else {
-        check_form(config, text)
+        let form = Form::read(text)?;
+        check_with(
+            config,
+            address,
+            form.query.as_deref(),
+            form.variables.as_ref(),
+        )
     }
+}
+
+fn check_address(config: &GraphqlConfig, raw: &str) -> Result<Form, Refusal> {
+    let form = Form::read(raw)?;
+    if let Some(query) = &form.query {
+        let sets: Vec<&Variables> = form.variables.iter().collect();
+        check_query(config, query, &sets)?;
+    }
+    Ok(form)
 }
 
 /// Runs what a request says through the limits, as the fuzzer and the tests do.
 pub fn check(config: &GraphqlConfig, query: Option<&str>, body: &[u8]) -> Result<(), Refusal> {
-    if let Some(query) = query {
-        check_form(config, query)?;
-    }
-    if body.is_empty() {
-        return Ok(());
-    }
-    check_body(config, BodyKind::Json, body)
+    let address = match query {
+        Some(query) => check_address(config, query)?,
+        None => Form::default(),
+    };
+    check_body(config, &address, BodyKind::Json, body)
 }
 
 /// Clients of GraphQL read errors from the body, whatever the status.
@@ -287,14 +363,21 @@ pub async fn inspect(
     let enforced = config.mode == ApiMode::Enforce;
     let path = req.uri().path().to_owned();
     // Servers read it from the address of a POST as well.
-    if let Some(query) = req.uri().query()
-        && let Err(refusal) = check_form(config, query)
-        && let Some(refused) = settle(ctx, &refusal, enforced, &path)
-    {
-        return Err(refused);
+    let mut address = Form::default();
+    if let Some(query) = req.uri().query() {
+        match check_address(config, query) {
+            Ok(form) => address = form,
+            Err(refusal) => {
+                if let Some(refused) = settle(ctx, &refusal, enforced, &path) {
+                    return Err(refused);
+                }
+            }
+        }
     }
+    // Some servers read the body of a GET as well, once it says what it is.
     if http_body::Body::is_end_stream(req.body())
-        || matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+        || (matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+            && !req.headers().contains_key(CONTENT_TYPE))
     {
         return Ok(req);
     }
@@ -321,21 +404,24 @@ pub async fn inspect(
         return Ok(req);
     }
     let (parts, body) = req.into_parts();
-    let collected = tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, limit).collect()).await;
-    let Ok(Ok(collected)) = collected else {
-        // The body is gone, so even log mode cannot pass the request on whole.
-        let refusal = Refusal::new("size", "the body is too large or too slow")
-            .with_status(StatusCode::PAYLOAD_TOO_LARGE);
-        return Err(Box::new((refusal_response(&refusal), decision(&refusal))));
+    let bytes = match crate::waf::read_whole(body, limit, BODY_TIMEOUT).await {
+        Ok(bytes) => bytes,
+        Err(body) => {
+            let refusal = Refusal::new("size", "the body is too large or too slow")
+                .with_status(StatusCode::PAYLOAD_TOO_LARGE);
+            return match settle(ctx, &refusal, enforced, &path) {
+                Some(refused) => Err(refused),
+                None => Ok(Request::from_parts(parts, body)),
+            };
+        }
     };
-    let bytes: Bytes = collected.to_bytes();
     let checked = if bytes.len() > INLINE_PARSE_BYTES {
         let (config, bytes) = (config.clone(), bytes.clone());
-        tokio::task::spawn_blocking(move || check_body(&config, kind, &bytes))
+        tokio::task::spawn_blocking(move || check_body(&config, &address, kind, &bytes))
             .await
             .unwrap_or_else(|_| Err(Refusal::new("syntax", "the query could not be read")))
     } else {
-        check_body(config, kind, &bytes)
+        check_body(config, &address, kind, &bytes)
     };
     if let Err(refusal) = checked
         && let Some(refused) = settle(ctx, &refusal, enforced, &path)
@@ -401,6 +487,56 @@ mod tests {
             check(&config, None, twice).err().map(|found| found.rule),
             Some("syntax")
         );
+    }
+
+    #[test]
+    fn variables_count_wherever_a_server_reads_them() {
+        let query = "query($n: Int) { a(first: $n) { b } }";
+        let many = json!({ "n": 90 });
+        for (address, body) in [
+            (
+                None,
+                json!({ "query": query, "variables": many.to_string() }),
+            ),
+            (
+                Some("variables={\"n\":90}"),
+                json!({ "query": query, "variables": { "n": 1 } }),
+            ),
+            (Some("variables={\"n\":90}"), json!({ "query": query })),
+            (
+                Some("query=query($n:Int){a(first:$n){b}}"),
+                json!({ "variables": many }),
+            ),
+        ] {
+            assert_eq!(rule(address, &body), Some("cost"), "{address:?} {body}");
+        }
+        let few = json!({ "query": query, "variables": { "n": 9 } });
+        assert_eq!(rule(Some("variables={\"n\":9}"), &few), None);
+        let broken = json!({ "query": query, "variables": "{" });
+        assert_eq!(rule(None, &broken), Some("syntax"));
+    }
+
+    #[test]
+    fn names_are_matched_as_loosely_as_servers_do() {
+        let schema = "{ __schema { types { name } } }";
+        assert_eq!(
+            rule(None, &json!({ "Query": schema })),
+            Some("introspection")
+        );
+        let twice = json!({ "query": "{ a }", "QUERY": schema });
+        assert_eq!(rule(None, &twice), Some("syntax"));
+        let folded = json!({
+            "query": "query($n: Int) { a(first: $n) { b } }",
+            "variable\u{17f}": { "n": 90 },
+        });
+        assert_eq!(rule(None, &folded), Some("cost"));
+        for name in ["Query", "+query", "%20query", "query%00x"] {
+            assert_eq!(
+                rule(Some(&format!("{name}={{__schema{{a}}}}")), &Value::Null),
+                Some("introspection"),
+                "{name}"
+            );
+        }
     }
 
     #[test]

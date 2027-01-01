@@ -19,7 +19,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
+
+mod common;
 
 async fn send_req(
     addr: SocketAddr,
@@ -634,8 +637,8 @@ fn server_cfg_snapshot(engine: &ConfigEngine) -> DitchConfig {
     (*engine.snapshot()).clone()
 }
 
-#[tokio::test]
-async fn one_thousand_concurrent_misses_collapse_into_one_origin_request() {
+/// A stylesheet behind a cache that collapses misses, from an origin that takes `delay` to answer.
+async fn collapsing_edge(delay: Duration) -> (TempDir, L7Server, Arc<AtomicUsize>) {
     raise_nofile_limit();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let upstream_addr = listener.local_addr().expect("addr");
@@ -650,7 +653,7 @@ async fn one_thousand_concurrent_misses_collapse_into_one_origin_request() {
                     let hits_srv = Arc::clone(&hits_srv);
                     async move {
                         hits_srv.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        tokio::time::sleep(delay).await;
                         Ok::<_, Infallible>(
                             Response::builder()
                                 .status(StatusCode::OK)
@@ -710,6 +713,12 @@ async fn one_thousand_concurrent_misses_collapse_into_one_origin_request() {
         .bind_and_spawn()
         .await
         .expect("spawn");
+    (tmp, server, origin_hits)
+}
+
+#[tokio::test]
+async fn one_thousand_concurrent_misses_collapse_into_one_origin_request() {
+    let (_tmp, server, origin_hits) = collapsing_edge(Duration::from_millis(80)).await;
     let addr = server.http_addr();
 
     let mut tasks = Vec::with_capacity(1000);
@@ -741,6 +750,39 @@ async fn one_thousand_concurrent_misses_collapse_into_one_origin_request() {
     assert_eq!(misses, 1);
     assert_eq!(hits, 999);
 
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_client_that_hangs_up_does_not_send_those_behind_it_to_the_origin() {
+    let (_tmp, server, origin_hits) = collapsing_edge(Duration::from_millis(400)).await;
+    let addr = server.http_addr();
+    let mut first = TcpStream::connect(addr).await.expect("connect");
+    first
+        .write_all(b"GET /main.css HTTP/1.1\r\nHost: collapse.example.com\r\nUser-Agent: Mozilla/5.0\r\n\r\n")
+        .await
+        .expect("write");
+    common::eventually("the origin got the first request", async || {
+        origin_hits.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let waiting: Vec<_> = (0..20)
+        .map(|_| {
+            tokio::spawn(send_req(
+                addr,
+                Method::GET,
+                "collapse.example.com",
+                "/main.css",
+                &[],
+            ))
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(first);
+    for request in waiting {
+        assert_eq!(request.await.expect("join").0, StatusCode::OK);
+    }
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 2, "one took over");
     server.shutdown().await;
 }
 

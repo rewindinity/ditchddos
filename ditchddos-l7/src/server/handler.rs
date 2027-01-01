@@ -585,25 +585,28 @@ impl DefaultL7Handler {
         }
         let foreign = crate::waf::chosen_by_another_page(req.headers());
         let path = crate::adaptive::hash(req.uri().path().as_bytes());
-        let call = ctx
+        let call = match ctx
             .domain()
-            .filter(|domain| crate::proxy::grpc::is_call(&req, domain));
+            .map(|domain| crate::proxy::grpc::admit(&req, &ctx, domain))
+        {
+            Some(Err(refused)) => {
+                let (response, decision) = *refused;
+                return (response, Some(decision), Source::Error);
+            }
+            Some(Ok(call)) => call,
+            None => None,
+        };
         let proxied = ctx
             .domain()
             .is_some_and(|domain| matches!(domain.mode, DomainMode::Proxy(_)));
-        let mut response = if let Some(domain) = call {
-            match crate::proxy::grpc::admit(&req, &ctx, domain) {
-                Ok(open) => Box::pin(self.proxy.forward_call(req, &ctx, open)).await,
-                Err(refused) => {
-                    let (response, decision) = *refused;
-                    return (response, Some(decision), Source::Error);
-                }
-            }
-        } else if proxied && is_ws_upgrade_request(&req) {
-            if let Some(live) = req.extensions_mut().remove::<LiveConfig>() {
-                let check = self.tunnel_check(live, &req, &ctx);
-                req.extensions_mut().insert(check);
-            }
+        let outlives_checks = call.is_some() || (proxied && is_ws_upgrade_request(&req));
+        if outlives_checks && let Some(live) = req.extensions_mut().remove::<LiveConfig>() {
+            let check = self.tunnel_check(live, &req, &ctx);
+            req.extensions_mut().insert(check);
+        }
+        let mut response = if let Some(open) = call {
+            Box::pin(self.proxy.forward_call(req, &ctx, open)).await
+        } else if outlives_checks {
             Box::pin(self.proxy.forward(req, &ctx)).await
         } else {
             execute_optimized_request(req, &ctx, &self.proxy, &self.static_host, &self.cache).await
@@ -758,7 +761,7 @@ async fn dispatch(
             }
         }
 
-        if is_ws_upgrade_request(&req) {
+        if is_ws_upgrade_request(&req) || crate::proxy::grpc::is_call(&req, domain_cfg) {
             req.extensions_mut().insert(LiveConfig {
                 engine: config_engine.clone(),
                 under_attack: under_attack.clone(),
@@ -819,7 +822,7 @@ fn same_backends(domain: &crate::config::DomainConfig, admitted: &[(String, u32,
 }
 
 impl DefaultL7Handler {
-    /// A tunnel closes once its client is banned, its domain is gone, paused or has other
+    /// A tunnel or gRPC call closes once its client is banned, its domain is gone, paused or has other
     /// backends or another access gate, the visitor's sign-in ran out, or Under Attack came on
     /// after it opened: the client then reconnects through the checks that apply now.
     fn tunnel_check(

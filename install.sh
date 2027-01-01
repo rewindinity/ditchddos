@@ -42,10 +42,11 @@ package_file=""
 interface=""
 
 bold() { printf '\033[1m%s\033[0m' "$*"; }
-say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
-warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2; }
+# Neither fails on a terminal that went away, which would end the script (see `hold_on`).
+say() { printf '\033[1m==>\033[0m %s\n' "$*" || :; }
+warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2 || :; }
 die() {
-	printf '\033[31merror:\033[0m %s\n' "$*" >&2
+	printf '\033[31merror:\033[0m %s\n' "$*" >&2 || :
 	exit 1
 }
 
@@ -471,6 +472,10 @@ backup_config() {
 	ls -1t "$BACKUP_DIR"/ditchddos-*.tar.gz 2>/dev/null | tail -n +$((BACKUPS_KEPT + 1)) | xargs -r rm -f
 }
 
+# An SSH session through this very node can break while the filter or the proxy is replaced. The update
+# then still has to end, or be undone, rather than stop between the two.
+hold_on() { trap '' HUP PIPE; }
+
 restore_previous() {
 	warn "putting the previous release back"
 	local saved
@@ -502,7 +507,7 @@ restore_previous() {
 
 run_make() {
 	if ! make -s -C "$src" "$@" PREFIX="$PREFIX" CONFDIR="$CONFDIR" >"$work/make.log" 2>&1; then
-		cat "$work/make.log" >&2
+		cat "$work/make.log" >&2 || :
 		return 1
 	fi
 	grep -E 'Relinked|relink|still installed' "$work/make.log" >&2 || true
@@ -699,6 +704,7 @@ do_update() {
 	backup_config "$current"
 	save_previous
 
+	hold_on
 	say "Installing DitchDDoS $target"
 	local relinked=0
 	if [ "$want_l3" = 1 ]; then
@@ -718,10 +724,12 @@ do_update() {
 	# its first-run setup has none yet.
 	if [ "$want_l7" = 1 ] && [ -f "$CONFDIR/config.json" ]; then
 		say "Checking the configuration with the new binary"
-		if ! "$BINDIR/ditchddos" --base-dir "$CONFDIR" check-config; then
+		if ! "$BINDIR/ditchddos" --base-dir "$CONFDIR" check-config >"$work/check.log" 2>&1; then
+			cat "$work/check.log" >&2 || :
 			restore_previous
 			die "the configuration does not pass the new release's checks; nothing was restarted"
 		fi
+		cat "$work/check.log" || :
 	fi
 
 	# Reload swaps the XDP program in place, without the gap a restart would leave.

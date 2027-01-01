@@ -354,7 +354,11 @@ impl FileSink {
         for index in (1..self.keep).rev() {
             let _ = std::fs::rename(numbered(index), numbered(index + 1));
         }
-        std::fs::rename(&self.path, numbered(1))
+        match std::fs::rename(&self.path, numbered(1)) {
+            // Moved or deleted by someone else: there is nothing to keep, and a new file follows.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            done => done,
+        }
     }
 
     fn write(&mut self, lines: &[u8]) -> std::io::Result<()> {
@@ -880,5 +884,9 @@ mod tests {
         assert_eq!(read("events.jsonl.1"), "cccccc\n");
         assert_eq!(read("events.jsonl.2"), "bbbbbb\n");
         assert!(!dir.path().join("events.jsonl.3").exists());
+
+        std::fs::remove_file(&sink.path).unwrap();
+        sink.write(b"eeeeee\n").expect("a deleted file is replaced");
+        assert_eq!(read("events.jsonl"), "eeeeee\n");
     }
 }

@@ -121,6 +121,21 @@ pub(super) async fn buffer_prefix(mut body: ReqBody, limit: usize, timeout: Dura
     }
 }
 
+/// Reads a body of up to `limit` bytes. One that is longer, breaks off or takes too long comes back
+/// as it was, to be refused or sent on.
+pub(crate) async fn read_whole(
+    body: ReqBody,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Bytes, ReqBody> {
+    let held = buffer_prefix(body, limit.saturating_add(1), timeout).await;
+    if held.whole && held.prefix.len() <= limit {
+        Ok(held.prefix)
+    } else {
+        Err(held.body)
+    }
+}
+
 struct Replay {
     held: VecDeque<Frame<Bytes>>,
     failure: Option<BodyError>,
@@ -183,6 +198,23 @@ mod tests {
             frames.into_iter().map(Ok::<_, BodyError>),
         ))
         .boxed()
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_not_read_whole_comes_back_as_it_was() {
+        let parts = || {
+            [&b"abc"[..], b"def"]
+                .map(|part| Frame::data(Bytes::from_static(part)))
+                .into()
+        };
+        let second = Duration::from_secs(1);
+        let read = read_whole(frames(parts()), 6, second).await;
+        assert_eq!(read.ok(), Some(Bytes::from_static(b"abcdef")));
+        let Err(body) = read_whole(frames(parts()), 5, second).await else {
+            panic!("over the limit");
+        };
+        let all = body.collect().await.expect("body").to_bytes();
+        assert_eq!(&all[..], b"abcdef");
     }
 
     #[tokio::test]

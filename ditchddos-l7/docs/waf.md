@@ -69,7 +69,8 @@ Two things are proof enough, and the client is stopped at once:
   `spa-api-recon`.
 - `pentest:bait-secret`: the request carries a secret that only a [bait file](#decoys) ever held, as
   a password (Basic, form or JSON body up to 8 KiB), a bearer token, an API key header, a query value
-  or the admin address named in the file. It works from any address, on every domain and node that
+  or the admin address named in the file. In an address that a browser opened as a page it counts as
+  *secret files* below instead, since anyone could have sent that link. It works from any address, on every domain and node that
   shares the `server_secret_key`, and after a restart. It needs `waf.decoys.bait_files`.
 
 Otherwise a client collects points per domain for `window_secs` (30 minutes), each kind once, and at
@@ -85,12 +86,13 @@ Otherwise a client collects points per domain for `window_secs` (30 minutes), ea
 | About 25 or more different paths answered `4xx` or `500` | 30 |
 | XSS | 30 |
 | Three of: source maps, API documentation, runtime status pages, admin consoles | 25 |
-| 5 or more User-Agents | 25 |
+| Evidence under 5 or more User-Agents | 25 |
 | Unknown endpoint, method or body for a protected API | 20 |
 
 What the LFI, SQL injection, XSS, CRS and API filters stop counts, and a client with some evidence is
 searched for SQL injection and XSS in the query even where those filters are off. No two kinds reach
-100, so a forum post about SQL or a site with broken links does not.
+100, so a forum post about SQL or a site with broken links does not. One request adds one kind at most,
+so a single link never gets whoever opens it banned.
 
 A client that is stopped gets `403` and a ban of `ban_secs` (an hour), which XDP enforces where it
 is attached; `0` refuses it until its window ends instead. A solved challenge does not help, as such
@@ -305,7 +307,7 @@ One GraphQL query can ask for a whole database, so rate limits alone do not prot
 | `mode` | `off` | `log` records what `enforce` would refuse and lets it through. Start with `log` |
 | `paths` | `[]` | Path prefixes, at most 32 |
 | `max_depth` | 12 | Fields inside fields |
-| `max_cost` | 5000 | Fields the answer may hold. Lists multiply what is in them by `first`, `last`, `limit`, `take`, `size` or `per_page` |
+| `max_cost` | 5000 | Fields the answer may hold. Lists multiply what is in them by `first`, `last`, `limit`, `take`, `size` or `per_page`, also inside `page`, `paging` or `pagination` |
 | `max_aliases` | 30 | The same field asked for under several names, a way around rate limits |
 | `max_batch` | 10 | Operations in one request |
 | `allow_introspection` | `false` | Whether anyone may read the schema |
@@ -319,10 +321,10 @@ a body that is not JSON, a form or `application/graphql`. The rules are `graphql
 - Turning introspection off breaks GraphiQL, code generators and some clients on that address. It hides
   the schema, it does not protect it.
 - File uploads (`multipart/form-data`) are refused on these paths. In `log` mode they pass.
-- Persisted queries sent as a hash are not judged, since the text is not in the request.
+- Persisted queries sent as a hash are not judged, since the text is not in the request. With automatic
+  persisted queries a client can store a query with small variables and call it with large ones, so
+  cap list sizes in the backend.
 - Subscriptions over WebSocket are not read after the connection opens.
-- A body over `max_body_bytes` whose length was not announced is refused in `log` mode as well, because
-  it has already been read.
 
 ## gRPC
 
@@ -350,6 +352,9 @@ limit `RESOURCE_EXHAUSTED`. What to know:
 - Messages are not read: attack patterns inside protobuf are not found.
 - Do not put gRPC paths under `waf.api.paths`. The contract check waits for whole bodies, which a stream never has.
 - Path routes choose the backend only; they do not change the path of a call.
+- `methods` also holds for requests that only carry a gRPC content type, such as one over HTTP/1.1.
+- Open calls are checked again every few seconds, as WebSocket tunnels are: they end once the client is
+  banned, the domain is paused or its backends or access gate change.
 - gRPC-Web is ordinary HTTP and needs none of this. gRPC over HTTP/3 is not supported.
 - `idle_timeout_secs` cuts quiet streams. Let the application send something more often, or raise it.
 
@@ -400,7 +405,8 @@ It needs `traffic_sample.enabled`, which new installations have on. Existing one
 requests of each kind (signed in, passed, stopped) per domain and quarter of an hour.
 
 - **It keeps personal data**: addresses, paths with their query, User-Agents and other headers. Values
-  of cookies, `Authorization` and similar headers are replaced. Name it in your privacy notice if you have to have
+  of cookies, `Authorization` and similar headers, and query parameters named like a token, key,
+  password or code, are replaced. A secret in the path itself stays. Name it in your privacy notice if you have to have
   one, or leave it off. Panel users see examples only with `stats: read`.
 - **The numbers are estimates** scaled up from the sample. A small group of clients can be missing from it.
   "Nothing changes" means nothing in the sample changes.
