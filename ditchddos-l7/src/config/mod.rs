@@ -85,21 +85,33 @@ macro_rules! redacted_debug {
     };
 }
 
+pub mod access;
+mod adaptive;
 pub mod agents;
 pub mod api;
 pub mod cache;
 pub mod crs;
 mod db_watch;
+mod defense;
 mod domain_index;
+mod durations;
 pub mod edge;
 pub mod export;
 pub mod expr;
 pub mod feeds;
 pub mod firewall;
+mod graphql;
+mod grpc;
+mod ha;
+pub mod login;
 pub mod model;
-pub mod notify;
+mod notify;
 pub mod panel;
+mod pentest;
 pub mod postgres;
+mod rule_tests;
+mod shield;
+pub mod streams;
 pub mod sync;
 pub mod threats;
 pub mod under_attack;
@@ -116,21 +128,34 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+pub use access::*;
+pub use adaptive::*;
 pub use agents::*;
 pub use api::*;
 pub use cache::*;
 pub use crs::*;
 pub use db_watch::spawn_database_watch;
+pub use defense::*;
 pub use domain_index::DomainIndex;
+pub use durations::check_durations;
+pub(crate) use durations::clamp_durations;
 pub use edge::*;
 pub use export::*;
 pub use expr::*;
 pub use feeds::*;
 pub use firewall::*;
+pub use graphql::*;
+pub use grpc::*;
+pub use ha::*;
+pub use login::*;
 pub use model::*;
 pub use notify::*;
 pub use panel::*;
+pub use pentest::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};
+pub use rule_tests::*;
+pub use shield::*;
+pub use streams::*;
 pub use sync::{
     PULL_NAME_RULE, PULL_SCHEME, PathSegment, SyncScope, is_pull_name, parse_local_path,
     validate_sync,
@@ -304,8 +329,8 @@ impl ConfigEngine {
 
         let engine = Self::new(config_path, initial_config);
 
-        engine.sync_with_postgres_if_configured().await?;
-        engine.ensure_strong_server_secret().await?;
+        let table_agrees = engine.sync_with_postgres_if_configured().await?;
+        engine.ensure_strong_server_secret(table_agrees).await?;
 
         Ok(engine)
     }
@@ -541,7 +566,7 @@ impl ConfigEngine {
 
     /// Runs after the PostgreSQL sync, so nodes sharing that table adopt one key instead of each
     /// generating their own.
-    async fn ensure_strong_server_secret(&self) -> Result<(), ConfigError> {
+    async fn ensure_strong_server_secret(&self, table_agrees: bool) -> Result<(), ConfigError> {
         let current = self.snapshot();
         if current.has_strong_server_secret() {
             return Ok(());
@@ -549,7 +574,12 @@ impl ConfigEngine {
 
         let mut updated = (*current).clone();
         updated.server_secret_key = generate_server_secret()?;
-        self.save(updated).await?;
+        if table_agrees {
+            self.save(updated).await?;
+        } else {
+            // Saving to the table would replace a row that this node could not use.
+            self.save_local(updated)?;
+        }
         warn!(
             "Replaced a weak `server_secret_key` with a generated one; nodes that do not share a \
              configuration need the same key for clearance cookies to work across them"
@@ -557,21 +587,39 @@ impl ConfigEngine {
         Ok(())
     }
 
-    /// Synchronizes local configuration with the `ditch_configs` table in PostgreSQL when `database_config_url` is set.
-    pub async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError> {
+    /// Synchronizes local configuration with the `ditch_configs` table in PostgreSQL when
+    /// `database_config_url` is set. The node starts with the `config.json` it has when the row is
+    /// not valid or the database does not answer; the watch task follows the table from then on.
+    ///
+    /// Returns whether the table and this node now agree.
+    async fn sync_with_postgres_if_configured(&self) -> Result<bool, ConfigError> {
         let current_snapshot = self.snapshot();
         let Some(db_url) = current_snapshot
             .database_config_url
             .as_deref()
             .filter(|s| !s.trim().is_empty())
         else {
-            return Ok(());
+            return Ok(true);
         };
 
         let store = PostgresConfigStore::new(db_url);
-        match store.fetch_config(&current_snapshot.node_id).await? {
+        let fetched = match store.fetch_config(&current_snapshot.node_id).await {
+            Ok(fetched) => fetched,
+            Err(err) => {
+                warn!(%err, "Cannot read `ditch_configs`; starting with the local config.json");
+                return Ok(false);
+            }
+        };
+        match fetched {
             Some(remote_cfg) => {
                 let remote_cfg = Arc::new(remote_cfg.for_node_from_database(&current_snapshot));
+                let check: Arc<ConfigCheck> = Arc::new(crate::config_check::validate_config);
+                if let Err(err) =
+                    Self::check_off_runtime(&check, &remote_cfg, "ditch_configs").await
+                {
+                    warn!(%err, "Starting with the local config.json");
+                    return Ok(false);
+                }
                 self.write_off_runtime(&remote_cfg).await?;
                 self.publish(remote_cfg);
                 info!(
@@ -580,7 +628,10 @@ impl ConfigEngine {
                 );
             }
             None => {
-                store.save_config(&current_snapshot).await?;
+                if let Err(err) = store.save_config(&current_snapshot).await {
+                    warn!(%err, "Cannot write this node's `ditch_configs` row");
+                    return Ok(false);
+                }
                 info!(
                     node_id = %current_snapshot.node_id,
                     "Seeded initial configuration into PostgreSQL `ditch_configs`"
@@ -588,7 +639,7 @@ impl ConfigEngine {
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Also returns the dotted paths of keys that nothing reads, which `check-config` refuses.
@@ -606,8 +657,9 @@ impl ConfigEngine {
     /// A node still starts with unknown keys, so an upgrade that drops one cannot keep it down.
     fn read_from_disk(path: &Path) -> Result<DitchConfig, ConfigError> {
         let (cfg, unknown) = Self::read_file_reporting(path)?;
-        warn_unknown_keys(&unknown, &path.display().to_string());
-        Ok(cfg)
+        let origin = path.display().to_string();
+        warn_unknown_keys(&unknown, &origin);
+        Ok(clamp_durations(cfg, &origin))
     }
 
     /// Writes a private temporary file, calls `fsync()`, and atomically renames it over `target_path`.
@@ -721,6 +773,7 @@ mod tests {
         let mut updated = (**initial).clone();
         updated.node_id = "edge-eu-central-1".to_string();
         updated.domains.push(DomainConfig {
+            access: Default::default(),
             domain: "example.com".to_string(),
             mode: DomainMode::proxy("http://127.0.0.1:8000".to_string()),
             protocols: ProtocolConfig::default(),
@@ -735,6 +788,8 @@ mod tests {
             headers: HeadersConfig::default(),
             redirects: Vec::new(),
             waiting_room: Default::default(),
+            grpc: Default::default(),
+            rule_tests: Vec::new(),
         });
 
         engine.save(updated).await.expect("atomic save succeeds");
@@ -772,6 +827,21 @@ mod tests {
             first.load().server_secret_key,
             other.load().server_secret_key
         );
+    }
+
+    #[tokio::test]
+    async fn a_node_starts_while_its_configuration_database_is_down() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("config.json");
+        let config = DitchConfig {
+            node_id: "kept".to_string(),
+            database_config_url: Some("postgres://u:p@127.0.0.1:1/none".to_string()),
+            ..DitchConfig::default()
+        };
+        fs::write(&cfg_path, serde_json::to_vec(&config).expect("json")).expect("write");
+        let engine = ConfigEngine::load_or_init(&cfg_path).await.expect("starts");
+        assert_eq!(engine.load().node_id, "kept");
+        assert!(engine.load().has_strong_server_secret());
     }
 
     #[tokio::test]

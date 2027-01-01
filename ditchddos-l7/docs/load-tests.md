@@ -72,6 +72,49 @@ The private link between the guests carries about 260k packets a second, so a fl
 measures the link, not the target: XDP's own rate is what `xdp-pps.sh` reports (about 4.5 Mpps
 dropped on 4 vCPUs).
 
+## Destination counting
+
+What [carpet bombing detection](attack-response.md#carpet-bombing) costs XDP, 2026-12-30:
+`tests/deploy/xdp-pps.sh` in one KVM guest with 4 vCPUs, 64-byte frames to one address, native XDP on
+veth, two runs of 5 seconds each.
+
+| | Off | On |
+|---|---|---|
+| Passed | 2.26 Mpps | 2.19 Mpps |
+| Dropped by a prefix ban | 4.68 Mpps | 4.40 Mpps |
+
+An attack on thousands of addresses misses the CPU's caches more often, which this does not show.
+
+## Attack response in a BGP lab
+
+`tests/deploy/bgp-lab.sh` tests the [attack response](attack-response.md) without a real AS. One KVM
+guest without a network card holds an attacker, visitors, the provider's router and a node as network
+namespaces, joined by a 100 Mbit/s link that the attacks fill. The router runs BIRD or GoBGP. All
+addresses and AS numbers are reserved: `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`,
+`198.18.0.0/15`, `2001:db8::/32`, AS 64496–64511, 64512–65534 and from 4200000000.
+
+```sh
+BIRD_DIR=/usr/sbin GOBGP_DIR=~/gobgp KEEPALIVED_DIR=/usr/sbin tests/deploy/bgp-lab.sh
+ONLY=flowspec,failures tests/deploy/bgp-lab.sh
+```
+
+| Scenario | Checks |
+|---|---|
+| `flowspec` | Carpet bombing over IPv4 and IPv6 fills the link; the rule goes out and visitors get through again |
+| `blackhole` | One attacked address is given up, the others stay reachable, and it comes back by itself |
+| `failures` | Suggest-only mode, a restarted, killed and hung router, a clean stop |
+| `http` | A provider's HTTP API that fails first |
+| `gobgp` | 32-bit AS numbers, blackhole and FlowSpec over IPv4 and IPv6 with GoBGP |
+| `shared_bans` | A ban travels between nodes, protected addresses and the limit hold |
+| `anycast` | Networks are announced, and withdrawn by a drain, a clean stop and a crash |
+| `vrrp` | Two nodes with closed XDP firewalls share an address through keepalived: a crash, a drain, a cut cable |
+| `mixed` | Visitors during a SYN, UDP and HTTP flood at once |
+
+BIRD has no FlowSpec datapath on Linux, so the lab turns the rules it received into nftables rules.
+Without `GOBGP_DIR` or `KEEPALIVED_DIR` those scenarios are skipped. On 2026-12-30 a shared address answered
+again 2.9 s after a crash, 3.0 s after a drain and 3.6 s after a cut cable.
+A provider's hardware, its limits on rules and its reaction time remain to be tested with the provider.
+
 ## Stress acceptance, 2026-11-24
 
 `stress-test.sh` on an AMD Ryzen 9 7900X host, kernel 7.3, QEMU 11.1 and a release build; the target

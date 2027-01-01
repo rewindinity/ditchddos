@@ -18,6 +18,10 @@ itself; `enforced` in the replies says which is the case.
 | `PUT /api/xdp/firewall` | `xdp: write` |
 | `POST /api/xdp/firewall/confirm` | `xdp: write` |
 | `PUT /api/xdp/protocols` | `xdp: write` |
+| `GET /api/xdp/shield` | `xdp: read` |
+| `PUT /api/xdp/shield` | `xdp: write` |
+| `POST /api/xdp/signatures/{id}/drop`, `POST /api/xdp/signatures/{id}/observe` | `xdp: write` |
+| `DELETE /api/xdp/signatures/{id}` | `xdp: write` |
 | `GET /api/xdp/captures`, `GET /api/xdp/captures/{name}` | `captures: read` |
 | `POST /api/xdp/captures`, `DELETE /api/xdp/captures/{name}` | `captures: write` |
 
@@ -90,9 +94,10 @@ Reply: the body of `GET /api/settings`.
   `defaults` shows those values.
 - `trusted_effective` adds the panel and cluster addresses that are always trusted to
   `trusted_networks`.
-- Per node, `status.enforced` is `false` without an attached program or while `uncovered` names an
-  interface with an address that has none (apart from `xdp.internal_interfaces`); XDP still drops
-  on `interfaces` then. `missing_maps` lists maps an older L3 build lacks.
+- Per node, `status.enforced` is `true` while the filter is attached to any interface. `uncovered`
+  names interfaces with an address and no filter (apart from `xdp.internal_interfaces`); it is for
+  information, and L7 checks bans itself for traffic that arrives there. Releases up to v0.0.5
+  report `false` while `uncovered` names one. `missing_maps` lists maps an older L3 build lacks.
 
 ## `PUT /api/xdp/limits`
 
@@ -270,6 +275,39 @@ Keeps the change on trial. Errors: `404` when none waits.
 
 Each service opens its ports in the firewall. Errors: `422` for a port declared twice, a resolver
 without clients, or a bad source. Reply: the body of `GET /api/xdp/firewall`.
+
+## `GET /api/xdp/shield`
+
+Protected targets, service filters, the TCP state filter, packet signatures and observe mode, whose
+fields are in [xdp.md](../../xdp.md#targets-services-tcp-state-and-signatures). `observe`, `targets`,
+`tcp_state`, `services` and `signatures` are the configured sections, `null` for one that
+`ditchddos-xdp` keeps. `defaults`, `observable_presets` and `target_presets` help to fill in a form.
+`status` has this node's counters and the signatures found, or `null` without XDP or with an older
+ditchddos-l3.
+
+## `PUT /api/xdp/shield`
+
+```json
+{ "observe": ["protocol"], "tcp_state": { "mode": "observe" }, "services": null }
+```
+
+A section left out stays as it is, and `null` hands it back to `ditchddos-xdp`. Reply: the body of
+`GET /api/xdp/shield`. Errors: `409` when a target covers this node and its lists would cut the
+requesting address off from the panel or SSH; `422` for more targets, prefixes or ports than the
+filter holds, or a bad value.
+
+## `POST /api/xdp/signatures/{id}/drop`
+
+Lets a signature this node found drop packets.
+
+## `POST /api/xdp/signatures/{id}/observe`
+
+Makes it only count again.
+
+## `DELETE /api/xdp/signatures/{id}`
+
+Removes it; while the attack lasts it can be found again. All three reply with the body of
+`GET /api/xdp/shield` and answer `404` for an unknown ID or a node without XDP.
 
 ## Packet captures
 

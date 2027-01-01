@@ -1,4 +1,5 @@
 use super::{ACME_CHALLENGE_PREFIX, AcmeChallengeStore};
+use crate::server::admin::{AdminLimits, Slots};
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
@@ -14,7 +15,9 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 const MAX_CONNECTIONS: usize = 64;
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// A certificate authority asks from several addresses, once or twice from each.
+const MAX_PER_ADDRESS: usize = 4;
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Answers `/.well-known/acme-challenge/` and nothing else, for as long as it is held.
 pub(super) struct Responder {
@@ -55,15 +58,26 @@ impl Responder {
         store: Arc<AcmeChallengeStore>,
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
-        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+        let slots = Arc::new(Slots::new(AdminLimits {
+            per_address: MAX_PER_ADDRESS,
+            ..AdminLimits::shared(MAX_CONNECTIONS, false)
+        }));
         let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            let mut accept_errors = crate::net::AcceptErrors::default();
+            loop {
+                let (stream, peer) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(err) => {
+                        accept_errors.handle(&err, "ACME HTTP-01").await;
+                        continue;
+                    }
+                };
+                let Some(slot) = slots.take(peer.ip(), false) else {
                     continue;
                 };
                 let store = Arc::clone(&store);
                 tokio::spawn(async move {
-                    let _permit = permit;
+                    let _slot = slot;
                     let service = service_fn(move |req: Request<Incoming>| {
                         let response = answer(&req, &store);
                         async move { Ok::<_, Infallible>(response) }
@@ -76,5 +90,39 @@ impl Responder {
             }
         });
         Ok(Self { task })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpSocket, TcpStream};
+
+    #[tokio::test]
+    async fn one_address_cannot_keep_the_authority_out() {
+        let store = Arc::new(AcmeChallengeStore::default());
+        store.insert("token", "token.thumbprint");
+        let free = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = free.local_addr().expect("address");
+        drop(free);
+        let _responder = Responder::bind(addr, store).await.expect("responder");
+
+        let mut idle = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            idle.push(TcpStream::connect(addr).await.expect("connect"));
+        }
+        let socket = TcpSocket::new_v4().expect("socket");
+        socket
+            .bind("127.0.0.2:0".parse().expect("address"))
+            .expect("bind");
+        let mut authority = socket.connect(addr).await.expect("connect");
+        authority
+            .write_all(b"GET /.well-known/acme-challenge/token HTTP/1.1\r\nhost: a\r\n\r\n")
+            .await
+            .expect("send");
+        let mut answer = String::new();
+        authority.read_to_string(&mut answer).await.expect("answer");
+        assert!(answer.ends_with("token.thumbprint"), "{answer}");
     }
 }

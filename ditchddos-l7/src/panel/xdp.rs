@@ -45,7 +45,7 @@ struct NodeXdp {
 }
 
 impl Panel {
-    async fn local_xdp_status(&self) -> Result<Option<XdpNodeStatus>, Refusal> {
+    pub(super) async fn local_xdp_status(&self) -> Result<Option<XdpNodeStatus>, Refusal> {
         let Some(local) = &self.context.local else {
             return Ok(None);
         };
@@ -254,7 +254,7 @@ impl FirewallConfirmation {
     }
 }
 
-fn panel_port(config: &crate::config::DitchConfig) -> Option<u16> {
+pub(super) fn panel_port(config: &crate::config::DitchConfig) -> Option<u16> {
     config
         .listeners
         .panel_bind
@@ -419,18 +419,14 @@ impl Panel {
         )
     }
 
-    pub(super) fn capture_view(&self) -> serde_json::Value {
+    pub(super) async fn capture_view(&self) -> Result<serde_json::Value, Refusal> {
         let captures = self.captures();
-        json!({
-            "available": captures.available(),
-            "running": captures.running(),
-            "files": captures.list(),
-            "defaults": crate::xdp::capture::CaptureRequest::default(),
-            "presets": super::super::xdp::DROP_SLOTS.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
-        })
+        tokio::task::spawn_blocking(move || view_of(&captures))
+            .await
+            .map_err(Refusal::internal)
     }
 
-    pub(super) fn start_capture(
+    pub(super) async fn start_capture(
         &self,
         request: crate::xdp::capture::CaptureRequest,
     ) -> Result<serde_json::Value, Refusal> {
@@ -443,7 +439,7 @@ impl Panel {
             "Started a packet capture",
             Vec::new(),
         );
-        Ok(self.capture_view())
+        self.capture_view().await
     }
 
     pub(super) async fn capture_file(&self, name: &str) -> Result<Vec<u8>, Refusal> {
@@ -454,13 +450,17 @@ impl Panel {
         tokio::fs::read(path).await.map_err(Refusal::internal)
     }
 
-    pub(super) fn delete_capture(&self, name: &str) -> Result<serde_json::Value, Refusal> {
-        if !self.captures().delete(name) {
+    pub(super) async fn delete_capture(&self, name: &str) -> Result<serde_json::Value, Refusal> {
+        let (captures, target) = (self.captures(), name.to_owned());
+        let deleted = tokio::task::spawn_blocking(move || captures.delete(&target))
+            .await
+            .map_err(Refusal::internal)?;
+        if !deleted {
             return Err(Refusal::not_found(
                 "no such capture, or it is still running",
             ));
         }
-        Ok(self.capture_view())
+        self.capture_view().await
     }
 }
 
@@ -470,11 +470,25 @@ impl Panel {
         method: &Method,
         parts: &[&str],
         req: Request<Incoming>,
-        _peer: SocketAddr,
+        peer: SocketAddr,
         _grant: Option<&TokenGrant>,
     ) -> ApiResponse {
         match (method, parts) {
             (&Method::GET, ["xdp"]) => reply(self.xdp().await),
+            (&Method::GET, ["xdp", "shield"]) => reply(self.shield_view().await),
+            (&Method::PUT, ["xdp", "shield"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_shield(update, peer.ip().to_canonical()).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["xdp", "signatures", id, "drop"]) => {
+                reply(self.change_l3_signature(id, Some(true)).await)
+            }
+            (&Method::POST, ["xdp", "signatures", id, "observe"]) => {
+                reply(self.change_l3_signature(id, Some(false)).await)
+            }
+            (&Method::DELETE, ["xdp", "signatures", id]) => {
+                reply(self.change_l3_signature(id, None).await)
+            }
             (&Method::PUT, ["xdp", "limits"]) => match json_body(req).await {
                 Ok(update) => reply(self.update_limits(update).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
@@ -499,4 +513,14 @@ impl Panel {
             _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
         }
     }
+}
+
+fn view_of(captures: &crate::xdp::capture::Captures) -> serde_json::Value {
+    json!({
+        "available": captures.available(),
+        "running": captures.running(),
+        "files": captures.list(),
+        "defaults": crate::xdp::capture::CaptureRequest::default(),
+        "presets": super::super::xdp::DROP_SLOTS.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
+    })
 }

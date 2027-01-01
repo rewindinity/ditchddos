@@ -139,6 +139,18 @@ impl RegisteredCert {
         self.not_after_unix_secs.saturating_sub(now_secs) <= window_secs
     }
 
+    /// Whether the PEM file at `path` starts with this certificate, which spares reading its key.
+    fn leaf_is_in(&self, path: &Path) -> bool {
+        let Ok(pem) = read_pem_file(path) else {
+            return false;
+        };
+        let first = CertificateDer::pem_slice_iter(&pem).next();
+        matches!(
+            (first, self.certified_key.end_entity_cert()),
+            (Some(Ok(on_disk)), Ok(held)) if on_disk == *held
+        )
+    }
+
     fn same_leaf_der(&self, other: &Self) -> bool {
         match (
             self.certified_key.end_entity_cert(),
@@ -262,7 +274,7 @@ const MAX_PEM_FILE_BYTES: u64 = 1024 * 1024;
 
 /// A configured path may name a device, a FIFO or a huge file; only a regular file of a sane size
 /// is read.
-fn read_pem_file(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_pem_file(path: &Path) -> std::io::Result<Vec<u8>> {
     use crate::cluster::files::{UnfitFile, read_regular_file};
     read_regular_file(path, MAX_PEM_FILE_BYTES).map_err(|err| match err {
         UnfitFile::Io(err) => err,
@@ -304,10 +316,12 @@ pub fn acme_cert_paths(domain: &str, acme_dir: &Path) -> Result<(PathBuf, PathBu
     ))
 }
 
+type CertMap = HashMap<String, RegisteredCert>;
+
 /// Lock-free certificate store backed by [`ArcSwap`] for zero-contention TLS handshakes and ACME hot-swaps.
 #[derive(Debug, Clone)]
 pub struct CertRegistry {
-    entries: Arc<ArcSwap<HashMap<String, RegisteredCert>>>,
+    entries: Arc<ArcSwap<CertMap>>,
     generation: Arc<AtomicU64>,
 }
 
@@ -340,7 +354,36 @@ impl CertRegistry {
         config: &DitchConfig,
         layout: &DirectoryLayout,
     ) -> Result<usize, TlsError> {
-        let current_snapshot = self.entries.load_full();
+        self.replace_with(|current| Self::load_strictly(config, layout, current))
+    }
+
+    /// Puts in place what `build` makes of the current certificates, and returns how many those
+    /// are. Reading the files takes a while, so a certificate that arrived meanwhile, from ACME or
+    /// an upload, starts it over instead of being lost.
+    fn replace_with<E>(
+        &self,
+        mut build: impl FnMut(&CertMap) -> Result<CertMap, E>,
+    ) -> Result<usize, E> {
+        loop {
+            let current = self.entries.load_full();
+            let next = build(&current)?;
+            let count = next.len();
+            if maps_have_identical_certs(&current, &next) {
+                return Ok(count);
+            }
+            let previous = self.entries.compare_and_swap(&current, Arc::new(next));
+            if Arc::ptr_eq(&previous, &current) {
+                self.generation.fetch_add(1, Ordering::Release);
+                return Ok(count);
+            }
+        }
+    }
+
+    fn load_strictly(
+        config: &DitchConfig,
+        layout: &DirectoryLayout,
+        current_snapshot: &CertMap,
+    ) -> Result<CertMap, TlsError> {
         let mut next_map = HashMap::with_capacity(config.domains.len());
 
         for domain_cfg in &config.domains {
@@ -403,12 +446,7 @@ impl CertRegistry {
             }
         }
 
-        let count = next_map.len();
-        if !maps_have_identical_certs(&current_snapshot, &next_map) {
-            self.entries.store(Arc::new(next_map));
-            self.generation.fetch_add(1, Ordering::Release);
-        }
-        Ok(count)
+        Ok(next_map)
     }
 
     /// [`Self::reconcile_from_config_lenient`] on the blocking pool, since it reads every
@@ -429,7 +467,16 @@ impl CertRegistry {
     }
 
     pub fn reconcile_from_config_lenient(&self, config: &DitchConfig, layout: &DirectoryLayout) {
-        let current_snapshot = self.entries.load_full();
+        let Ok(_) = self.replace_with(|current| {
+            Ok::<_, std::convert::Infallible>(Self::load_leniently(config, layout, current))
+        });
+    }
+
+    fn load_leniently(
+        config: &DitchConfig,
+        layout: &DirectoryLayout,
+        current_snapshot: &CertMap,
+    ) -> CertMap {
         let mut next_map = HashMap::with_capacity(config.domains.len());
 
         for domain_cfg in &config.domains {
@@ -470,40 +517,44 @@ impl CertRegistry {
                     }
                 }
                 TlsCertConfig::Acme { .. } => {
-                    if let Some(existing) = current_snapshot.get(&domain_key)
-                        && existing.source() == CertSource::Acme
-                    {
-                        next_map.insert(domain_key, existing.clone());
-                    } else if let Some((acme_cert, acme_key)) =
-                        find_existing_acme_cert_pair(&domain_key, layout.certs_acme_dir())
-                    {
-                        match load_registered_cert_from_pem_files(
-                            &acme_cert,
-                            &acme_key,
-                            CertSource::Acme,
-                        ) {
-                            Ok(registered) => {
-                                next_map.insert(domain_key, registered);
-                            }
-                            Err(err) => {
+                    let existing = current_snapshot
+                        .get(&domain_key)
+                        .filter(|existing| existing.source() == CertSource::Acme);
+                    let on_disk =
+                        find_existing_acme_cert_pair(&domain_key, layout.certs_acme_dir()).filter(
+                            |(cert, _)| existing.is_none_or(|existing| !existing.leaf_is_in(cert)),
+                        );
+                    let loaded = on_disk.and_then(|(acme_cert, acme_key)| {
+                        load_registered_cert_from_pem_files(&acme_cert, &acme_key, CertSource::Acme)
+                            .inspect_err(|err| {
                                 warn!(
                                     domain = %domain_key,
                                     cert = %acme_cert.display(),
                                     error = %err,
-                                    "Failed to load on-disk ACME certificate; ACME worker will re-provision"
+                                    "Failed to load on-disk ACME certificate; retaining active certificate if present"
                                 );
-                            }
+                            })
+                            .ok()
+                    });
+                    // Another node may have renewed it and pushed the files. A file older than the
+                    // certificate in use is what a failed write left behind.
+                    let newest = match (existing, loaded) {
+                        (Some(existing), Some(loaded))
+                            if loaded.not_before_unix_secs() < existing.not_before_unix_secs() =>
+                        {
+                            Some(existing.clone())
                         }
+                        (existing, loaded) => loaded.or_else(|| existing.cloned()),
+                    };
+                    if let Some(cert) = newest {
+                        next_map.insert(domain_key, cert);
                     }
                 }
                 TlsCertConfig::NoCertificate => {}
             }
         }
 
-        if !maps_have_identical_certs(&current_snapshot, &next_map) {
-            self.entries.store(Arc::new(next_map));
-            self.generation.fetch_add(1, Ordering::Release);
-        }
+        next_map
     }
 
     pub fn upsert(&self, domain: &str, certified_key: Arc<CertifiedKey>) {
@@ -603,10 +654,7 @@ impl CertRegistry {
     }
 }
 
-fn maps_have_identical_certs(
-    left: &HashMap<String, RegisteredCert>,
-    right: &HashMap<String, RegisteredCert>,
-) -> bool {
+fn maps_have_identical_certs(left: &CertMap, right: &CertMap) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -710,5 +758,88 @@ mod tests {
         assert!(acme_cert_paths("sub/example.com", dir).is_err());
         assert!(acme_cert_paths("valid.example.com", dir).is_ok());
         assert!(acme_cert_paths("*.example.com", dir).is_ok());
+    }
+
+    #[test]
+    fn a_renewed_acme_certificate_on_disk_replaces_the_one_in_memory() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = DirectoryLayout::new(dir.path());
+        std::fs::create_dir_all(layout.certs_acme_dir()).expect("acme dir");
+        let config: DitchConfig = serde_json::from_value(serde_json::json!({
+            "domains": [{
+                "domain": "edge.example.com",
+                "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" },
+                "tls": { "mode": "acme" }
+            }]
+        }))
+        .expect("config");
+        let (cert, key) =
+            acme_cert_paths("edge.example.com", layout.certs_acme_dir()).expect("paths");
+        let put = |pair: &(String, String)| {
+            std::fs::write(&cert, &pair.0).expect("cert");
+            std::fs::write(&key, &pair.1).expect("key");
+        };
+        let registry = CertRegistry::new();
+        let not_after = || {
+            registry
+                .get_exact("edge.example.com")
+                .expect("certificate")
+                .not_after_unix_secs()
+        };
+
+        let old = make_cert_with_lifetime_days("edge.example.com", 5);
+        put(&old);
+        registry.reconcile_from_config_lenient(&config, &layout);
+        let (before, generation) = (not_after(), registry.generation());
+        registry.reconcile_from_config_lenient(&config, &layout);
+        assert_eq!(registry.generation(), generation);
+
+        put(&make_cert_with_lifetime_days("edge.example.com", 90));
+        registry.reconcile_from_config_lenient(&config, &layout);
+        let renewed = not_after();
+        assert!(renewed > before);
+
+        // Half a push, with a key that does not belong to the certificate, changes nothing.
+        std::fs::write(&key, &old.1).expect("key");
+        std::fs::write(
+            &cert,
+            make_cert_with_lifetime_days("edge.example.com", 40).0,
+        )
+        .expect("cert");
+        registry.reconcile_from_config_lenient(&config, &layout);
+        assert_eq!(not_after(), renewed);
+
+        std::fs::remove_file(&cert).expect("remove");
+        registry.reconcile_from_config_lenient(&config, &layout);
+        assert_eq!(not_after(), renewed);
+    }
+
+    #[test]
+    fn a_certificate_that_arrives_during_a_reconcile_is_kept() {
+        let registered = |domain: &str| {
+            let (cert, key) = make_cert_with_lifetime_days(domain, 30);
+            load_registered_cert_from_pem_bytes(
+                cert.as_bytes(),
+                key.as_bytes(),
+                domain,
+                CertSource::Acme,
+            )
+            .expect("certificate")
+        };
+        let registry = CertRegistry::new();
+        let (loaded, arriving) = (registered("a.example.com"), registered("b.example.com"));
+        let mut rounds = 0;
+        let count = registry.replace_with(|current| {
+            rounds += 1;
+            if rounds == 1 {
+                registry.upsert_registered("b.example.com", arriving.clone());
+            }
+            let mut next = current.clone();
+            next.insert("a.example.com".to_string(), loaded.clone());
+            Ok::<_, TlsError>(next)
+        });
+        assert_eq!((count.expect("replaced"), rounds), (2, 2));
+        assert!(registry.get_exact("a.example.com").is_some());
+        assert!(registry.get_exact("b.example.com").is_some());
     }
 }

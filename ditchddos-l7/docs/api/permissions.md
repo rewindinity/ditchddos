@@ -28,11 +28,10 @@ a route missing there is closed to every token.
 | `xdp` | XDP firewall | Presets, limits, SYN proxy, QUIC, trusted networks, drop counters |
 | `datasets` | Data sets | Feeds, country and ASN sets, IP sets, User-Agent sets |
 | `notifications` | Notifications | Alert channels, attack detection, test messages |
-| `settings` | Settings | Telemetry, JA4, scan protection, page language, node settings, templates |
+| `settings` | Settings | Telemetry, JA4, scan protection, page language, node settings, templates, TCP and UDP streams |
 | `system` | Panel access and cluster | Panel host, TLS and allow list; cluster settings; cluster key rotation. **Write only**: `read` grants nothing more, since these settings are read through `settings` |
 | `backup` | Backup | Exports, restore points, imports, the backup schedule |
 | `captures` | Packet captures | Starting, listing, downloading and deleting packet captures, which hold the first 128 bytes of other people's packets |
-| `simulation` | Attack simulation | Running the protection checks. Never granted by a "full access" token; it must be chosen by name |
 
 ### Areas that amount to full control
 
@@ -92,11 +91,19 @@ own domains ([authentication.md](authentication.md#domains)).
 | GET | `/api/domains` | read | filtered |
 | GET | `/api/domains/{name}` | read | domain |
 | GET | `/api/domains/{name}/error-pages/{status}` | read | domain |
+| POST | `/api/domains/{name}/preview` | read; examples with `stats: read` | domain |
+| POST | `/api/rules/test` | read | domain |
+| GET | `/api/rules/tests` | read | filtered |
+| PUT | `/api/rules/tests/{domain}` | write | domain |
+| GET | `/api/rules/sample` | read | |
+| PUT | `/api/rules/sample` | `settings: write` | |
 | GET | `/api/upstreams` | read | |
 | POST | `/api/edge/check` | read | |
 | POST | `/api/domains` | write | own names only |
 | PUT | `/api/domains/{name}` | write | domain |
 | DELETE | `/api/domains/{name}` | write | domain |
+| GET | `/api/domains/{name}/export` | read; `backup: write` with `?redact=false` | domain |
+| POST | `/api/domains/{name}/restore/preview`, `/api/domains/{name}/restore/apply` | write; `backup: write` with `?point=` | domain |
 
 ### `cache`
 
@@ -152,6 +159,8 @@ own domains ([authentication.md](authentication.md#domains)).
 |---|---|---|
 | GET | `/api/xdp` | read |
 | GET | `/api/xdp/drops` | read |
+| GET | `/api/defense` | read |
+| POST | `/api/defense/upstream` | write |
 | PUT | `/api/settings/xdp` | write |
 | PUT | `/api/xdp/limits` | write |
 | PUT | `/api/xdp/node-limits` | write |
@@ -160,6 +169,10 @@ own domains ([authentication.md](authentication.md#domains)).
 | PUT | `/api/xdp/trusted` | write |
 | GET | `/api/xdp/firewall` | read |
 | PUT | `/api/xdp/firewall`, `/api/xdp/protocols` | write |
+| GET | `/api/xdp/shield` | read |
+| PUT | `/api/xdp/shield` | write |
+| POST | `/api/xdp/signatures/{id}/drop`, `/api/xdp/signatures/{id}/observe` | write |
+| DELETE | `/api/xdp/signatures/{id}` | write |
 | POST | `/api/xdp/firewall/confirm` | write |
 
 ### `datasets`
@@ -209,16 +222,19 @@ own domains ([authentication.md](authentication.md#domains)).
 |---|---|---|
 | GET | `/api/settings` | read |
 | GET | `/api/settings/node` | read |
+| GET | `/api/streams` | read |
 | GET | `/api/templates/{path}` | read |
 | PUT | `/api/settings/telemetry` | write; a new `postgres_url` also needs `system: write` |
 | PUT | `/api/settings/ja4` | write |
 | PUT | `/api/settings/scan` | write |
+| PUT | `/api/settings/adaptive` | write |
 | PUT | `/api/settings/pages` | write |
 | PUT | `/api/settings/listeners` | write |
 | PUT | `/api/settings/acme` | write |
 | PUT | `/api/settings/cache` | write |
 | PUT | `/api/settings/observability` | write |
 | PUT | `/api/settings/ipv6` | write |
+| PUT | `/api/streams` | write |
 | PUT | `/api/templates/{path}` | write |
 
 ### `system`
@@ -228,6 +244,7 @@ own domains ([authentication.md](authentication.md#domains)).
 | PUT | `/api/settings/panel` | write |
 | PUT | `/api/settings/cluster` | write |
 | PUT | `/api/settings/identity` | write |
+| PUT | `/api/defense/settings` | write |
 | POST | `/api/settings/cluster/rotate-key` | write |
 | GET | `/api/cluster` | read |
 | POST, PUT, DELETE | `/api/cluster/nodes` | write |

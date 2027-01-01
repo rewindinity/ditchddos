@@ -4,7 +4,9 @@ use super::{
 };
 use crate::config::{DitchConfig, NotificationsConfig};
 use crate::i18n::Locale;
-use crate::notify::detect::{IncidentKind, Rates, TOP_LISTED, TopLists, Totals, layer_of};
+use crate::notify::detect::{
+    IncidentKind, NETWORKS_LISTED, Rates, TOP_LISTED, TopLists, Totals, layer_of,
+};
 use crate::notify::discord::{Discord, Message, MessageSlot};
 use crate::notify::reports::{AttackReport, Timeline, merge_clients};
 use crate::notify::topk::{Hitter, merge};
@@ -99,6 +101,16 @@ impl Tracked {
             .map(|member| member.incident.started_at)
             .min()
             .unwrap_or(view.started_at);
+        view.strained |= self.members.values().any(|member| member.incident.strained);
+        for network in self
+            .members
+            .values()
+            .flat_map(|member| &member.incident.networks)
+        {
+            if view.networks.len() < NETWORKS_LISTED && !view.networks.contains(network) {
+                view.networks.push(network.clone());
+            }
+        }
         let nodes: BTreeSet<&str> = self.members.keys().map(|(node, _)| node.as_str()).collect();
         view.nodes = nodes.into_iter().map(str::to_owned).collect();
 
@@ -235,6 +247,8 @@ impl Book {
                         threshold: incident.threshold,
                         trigger: incident.trigger,
                         stopped_pct: incident.stopped_pct,
+                        strained: incident.strained,
+                        networks: incident.networks.clone(),
                         current: Rates::default(),
                         peak: Rates::default(),
                         totals: Totals::default(),

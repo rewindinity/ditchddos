@@ -7,9 +7,12 @@ import { dropName } from "../presets.js";
 import {
   button,
   confirmDialog,
+  copyButton,
+  durationInput,
   empty,
   failure,
   field,
+  fold,
   paneTabs,
   header,
   input,
@@ -26,9 +29,12 @@ import {
 } from "../ui.js";
 import { limitsSection } from "./xdplimits.js";
 import { captureSection, hostFirewallSection, servicesSection } from "./xdpfirewall.js";
+import { shieldSections } from "./xdpshield.js";
+import { later } from "../poll.js";
 import { t, tn } from "../i18n.js";
 import { nodeName } from "../nodes.js";
 
+const PAGE_SIZE = 25;
 const REFRESH_MS = 15_000;
 const RANGES = [
   ["1", t("1 hour")],
@@ -91,15 +97,25 @@ function presetsSection(settings) {
   );
 }
 
+const ATTACH = "sudo systemctl enable --now ditchddos-xdp@eth0";
+
+function attachHelp() {
+  return el(
+    "div.command-help",
+    el("p", t("To turn the filter on, run this on the server, with the name of its network card in place of eth0:")),
+    el("div.command", el("code", ATTACH), copyButton(ATTACH, "")),
+    el("p.hint", t("ip -br link lists the network cards. Turning it on does not interrupt open connections.")),
+  );
+}
+
 function internalInterfaces(settings) {
   let draft = [...(settings.internal_interfaces ?? [])];
   return el(
     "div",
-    el("h3.subhead", t("Internal interfaces")),
     field(
       t("Interfaces without outside traffic"),
       linesInput(draft, (values) => { draft = values; }, { class: "input mono", rows: 4 }),
-      t("Container bridges and the like, one per line; a trailing * matches the rest of the name. Traffic arriving on these was already filtered on the interface that brought it in, so XDP need not run on them for this node to count as fully covered. Applies to this node only."),
+      t("Container bridges and the like, one per line; a trailing * matches the rest of the name. Traffic arriving on these was already filtered on the interface that brought it in, so they are not listed as interfaces without XDP. Applies to this node only."),
     ),
     button(t("Save internal interfaces"), async () => {
       try {
@@ -120,7 +136,7 @@ function dropsTable(series) {
     packets: preset.packets,
     nodes: Object.fromEntries(
       series.by_node.map((node) => [
-        nodeName(node.node),
+        node.node,
         node.by_preset.find((entry) => entry.preset === preset.preset)?.packets ?? 0,
       ]),
     ),
@@ -130,7 +146,7 @@ function dropsTable(series) {
       { title: t("Preset"), cell: (row) => dropName(row.preset) },
       { title: t("All nodes"), cell: (row) => compact(row.packets) },
       ...(nodes.length > 1
-        ? nodes.map((node) => ({ title: node, cell: (row) => compact(row.nodes[node]) }))
+        ? nodes.map((node) => ({ title: nodeName(node), cell: (row) => compact(row.nodes[node]) }))
         : []),
     ],
     rows,
@@ -247,11 +263,11 @@ function synProxySection() {
           ["on", t("Always on")],
         ], set("mode"))),
         field(t("Auto activate above (SYNs/s)"), numberInput(draft.auto_above_pps, set("auto_above_pps"))),
-        field(t("Sustained for (seconds)"), numberInput(draft.auto_after_secs, set("auto_after_secs"), { min: 1 })),
-        field(t("Turn off after calm (seconds)"), numberInput(draft.auto_off_after_secs, set("auto_off_after_secs"), { min: 1 })),
+        field(t("Sustained for"), durationInput(draft.auto_after_secs, set("auto_after_secs"), { min: 1 })),
+        field(t("Turn off after calm"), durationInput(draft.auto_off_after_secs, set("auto_off_after_secs"), { min: 1 })),
         field(t("SYN-ACK budget (per second)"), numberInput(draft.synack_max_pps, set("synack_max_pps"))),
         field(t("SYN-ACK burst"), numberInput(draft.synack_burst, set("synack_burst"))),
-        field(t("Validated source TTL (seconds)"), numberInput(draft.validated_ttl_secs, set("validated_ttl_secs"), { min: 60 })),
+        field(t("Validated source TTL"), durationInput(draft.validated_ttl_secs, set("validated_ttl_secs"), { min: 60 })),
         field(t("Validated SYNs per address (per second)"), numberInput(draft.validated_syn_pps, set("validated_syn_pps"), { min: 1 })),
         field(t("Validated SYN burst"), numberInput(draft.validated_syn_burst, set("validated_syn_burst"), { min: 1 })),
       ),
@@ -423,7 +439,7 @@ function interfaceList(status) {
     .join(", ");
   const uncovered = status.uncovered ?? [];
   if (uncovered.length === 0) return attached;
-  return el("span", attached, el("br"), el("span.hint", t("Not on {interfaces}", { interfaces: uncovered.join(", ") })));
+  return el("span", attached, el("br"), el("span.hint", t("Not running on {interfaces}", { interfaces: uncovered.join(", ") })));
 }
 
 function interfacesTable(xdp) {
@@ -469,6 +485,7 @@ function interfacesTable(xdp) {
 
 export async function render(root, params = []) {
   let filter = "";
+  let page = 0;
   let nodes = [];
   let manual = { bans: [], nodes: [] };
   let hours = 1;
@@ -491,6 +508,7 @@ export async function render(root, params = []) {
   const hostFirewall = hostFirewallSection();
   const services = servicesSection();
   const captures = captureSection();
+  const shield = shieldSections();
 
   const manualByTarget = () => new Map(manual.bans.map((ban) => [ban.target, ban]));
 
@@ -554,21 +572,17 @@ export async function render(root, params = []) {
     );
   }
 
-  function draw() {
-    const failed = nodes.filter((node) => node.error);
-    const listed = manualByTarget();
-    const rows = nodes.flatMap((node) =>
-      (node.list?.bans ?? []).map((ban) => {
-        const target = ban.prefix_len ? `${ban.ip}/${ban.prefix_len}` : ban.ip;
-        return { ...ban, target, node: node.node, manual: listed.get(target) };
-      }),
-    );
-    const total = nodes.reduce((sum, node) => sum + (node.list?.total ?? 0), 0);
-    const enforced = nodes.some((node) => node.list?.enforced);
-    const partial = nodes.filter((node) => !node.list?.enforced && node.list?.uncovered?.length);
-    const stale = nodes.filter((node) => !node.list?.enforced && node.list?.stale_maps);
-    const shown = rows.filter((row) => row.target.includes(filter.trim()));
+  // The lists can hold a thousand bans per node, so they are drawn only while they are open.
+  function drawBans() {
+    if (tabs.active !== "bans") return;
+    drawManual();
+    drawActive();
+  }
 
+  function drawState() {
+    const failed = nodes.filter((node) => node.error);
+    const enforced = nodes.some((node) => node.list?.enforced);
+    const stale = nodes.filter((node) => !node.list?.enforced && node.list?.stale_maps);
     state.replaceChildren(
       ...stale.map((node) =>
         notice(
@@ -578,17 +592,7 @@ export async function render(root, params = []) {
         )),
       ...(enforced || stale.length
         ? []
-        : partial.length
-          ? partial.map((node) =>
-              notice(
-                "warn",
-                t("XDP does not cover every interface of {node}", { node: nodeName(node.node) }),
-                t("XDP drops banned packets on {attached}, but {uncovered} has an address and no XDP program, so L7 also rejects banned clients there. Attach XDP to it as well (systemctl enable --now ditchddos-xdp@NAME), or list it under Internal interfaces if no outside traffic arrives on it.", {
-                  attached: node.list.interfaces.join(", "),
-                  uncovered: (node.list.uncovered ?? []).join(", "),
-                }),
-              ))
-          : [
+        : [
               notice(
                 "warn",
                 t("XDP is not dropping packets"),
@@ -597,6 +601,22 @@ export async function render(root, params = []) {
             ]),
       ...failed.map((node) => notice("bad", t("{node} did not answer", { node: nodeName(node.node) }), node.error)),
     );
+  }
+
+  function drawActive() {
+    const listed = manualByTarget();
+    const rows = nodes.flatMap((node) =>
+      (node.list?.bans ?? []).map((ban) => {
+        const target = ban.prefix_len ? `${ban.ip}/${ban.prefix_len}` : ban.ip;
+        return { ...ban, target, node: node.node, manual: listed.get(target) };
+      }),
+    );
+    const total = nodes.reduce((sum, node) => sum + (node.list?.total ?? 0), 0);
+    const shown = rows.filter((row) => row.target.includes(filter.trim()));
+    const pages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
+    page = Math.min(page, pages - 1);
+    const first = page * PAGE_SIZE;
+    const last = Math.min(shown.length, first + PAGE_SIZE);
 
     totals.textContent = shown.length < total
       ? t("Showing {shown} of {total} bans", { shown: count(shown.length), total: count(total) })
@@ -650,9 +670,23 @@ export async function render(root, params = []) {
                   ),
               },
             ],
-            shown,
+            shown.slice(first, last),
             { rowKey: (row) => `${row.node} ${row.target}` },
           ),
+      pages > 1
+        ? el(
+            "div.pager",
+            el("span", t("{first} to {last} of {total}", { first: first + 1, last, total: shown.length })),
+            button(t("Previous"), () => {
+              page = Math.max(0, page - 1);
+              drawActive();
+            }, { name: "bx-chevron-left" }),
+            button(t("Next"), () => {
+              page = Math.min(pages - 1, page + 1);
+              drawActive();
+            }, { name: "bx-chevron-right" }),
+          )
+        : "",
     );
   }
 
@@ -710,44 +744,59 @@ export async function render(root, params = []) {
       if (stale) return;
       hostFirewall.update(firewall);
       services.update(firewall);
+      await shield.load().catch(() => {});
+      if (stale) return;
       await captures.load().catch(() => {});
       sets.replaceChildren(setsTable(xdp));
-      interfaces.replaceChildren(interfacesTable(xdp));
+      const missing = xdp.nodes.some((node) => node.status && (node.status.interfaces ?? []).length === 0);
+      interfaces.replaceChildren(interfacesTable(xdp), ...(missing ? [attachHelp()] : []));
     } catch (err) {
       if (!stale) limits.fail(err);
     }
   }
 
   async function load() {
-    clearTimeout(timer);
+    timer?.();
     try {
       [nodes, manual] = await Promise.all([api.bans(), api.manualBans(), loadXdp()]);
       if (stale) return;
-      draw();
-      drawManual();
+      drawState();
+      drawBans();
       await loadDrops();
     } catch (err) {
       if (!stale) state.replaceChildren(notice("bad", t("Bans could not be loaded"), err.message));
     } finally {
-      if (!stale) timer = setTimeout(load, REFRESH_MS);
+      if (!stale) timer = later(load, REFRESH_MS);
     }
   }
 
   const tabs = paneTabs([
     ["status", t("Status"), t("Where XDP runs on each node, what it loaded, and what it dropped.")],
+    ["bans", t("Bans"), t("Addresses dropped on every node, by hand or by the WAF.")],
     ["policies", t("Drop policies"), t("Which kinds of packets are dropped: UDP reflection, ICMP and fragment floods, anomalies and listed networks.")],
     ["firewall", t("Host firewall"), t("Which inbound ports are open, and the filters of services besides the web stack.")],
+    ["targets", t("Protected targets"), t("Servers behind this host, game and voice services, TCP state and packet signatures.")],
     ["limits", t("Thresholds & SYN flood"), t("Per-source packet limits, the SYN proxy, QUIC validation, and networks that skip them.")],
-    ["bans", t("Bans"), t("Addresses dropped on every node, by hand or by the WAF.")],
   ], params[0]);
-  root.append(
-    header(t("Network firewall"), t("Packet filtering in the network driver (XDP), before traffic reaches the WAF. It stops floods that would overwhelm the server.")),
-    state,
-    ...tabs.nodes,
-  );
+  const top = el("div");
+  const drawTitle = () => top.replaceChildren(tabs.active === "bans"
+    ? header(t("Blocked addresses"), t("Everyone kept out of the whole server, by you or automatically. To block someone on one domain only, use that domain's Security rules."), button(t("Block an address"), () => add(""), { kind: "primary", name: "bx-plus" }))
+    : header(t("Network firewall"), t("Packet filtering in the network driver (XDP), before traffic reaches the WAF. It stops floods that would overwhelm the server.")));
+  drawTitle();
+  const onTab = () => {
+    drawTitle();
+    drawBans();
+  };
+  window.addEventListener("tab-changed", onTab);
+  root.append(top, state, ...tabs.nodes);
   tabs.pane("status").append(
-    section(t("Interfaces"), t("Where each node's XDP program is attached. Attach it with ditchddos-xdp attach, or the templated systemd unit."), interfaces, internalSlot),
-    section(t("Sets at L3"), t("What the last sync loaded on each node, and why any prefixes stayed out."), sets),
+    section(t("Interfaces"), t("The network interfaces the filter runs on. One is enough for it to work. Where it does not run, such as on a VPN tunnel, L7 checks bans itself."), interfaces),
+    fold(
+      t("Interfaces and lists in detail"),
+      t("Interfaces that need no filter, and the IP sets each node loaded."),
+      section(t("Internal interfaces"), null, internalSlot),
+      section(t("Sets at L3"), t("What the last sync loaded on each node, and why any prefixes stayed out."), sets),
+    ),
   );
 
   try {
@@ -781,6 +830,7 @@ export async function render(root, params = []) {
   }
 
   tabs.pane("firewall").append(hostFirewall.node, services.node, captures.node);
+  tabs.pane("targets").append(...shield.nodes);
   tabs.pane("limits").append(trusted.node, limits.node, synProxy.node, quic.node);
   tabs.pane("bans").append(
     section(
@@ -800,7 +850,8 @@ export async function render(root, params = []) {
         "div.table-tools",
         input("", (value) => {
           filter = value;
-          draw();
+          page = 0;
+          drawActive();
         }, { placeholder: t("Find an address"), "aria-label": t("Find an address"), type: "search" }),
         totals,
         el(
@@ -816,7 +867,8 @@ export async function render(root, params = []) {
   await load();
   return () => {
     stale = true;
-    clearTimeout(timer);
+    timer?.();
+    window.removeEventListener("tab-changed", onTab);
     hostFirewall.stop();
   };
 }

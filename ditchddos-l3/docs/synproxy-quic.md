@@ -46,6 +46,9 @@ ditchddos-xdp synproxy port add 8443
 
 `attach -L` uses clsact even where tcx exists.
 
+Servers behind this host can have the SYN proxy too, with one reset for each new source: see
+`syn_reset` under [Protected targets](services.md#protected-targets).
+
 ## QUIC validation
 
 L7 issues 8-byte connection IDs that carry a tag: SipHash-2-4 of their first four bytes, under one

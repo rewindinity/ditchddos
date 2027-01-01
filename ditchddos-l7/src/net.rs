@@ -1,6 +1,7 @@
 use crate::config::DitchConfig;
 use arc_swap::ArcSwap;
 use futures_util::StreamExt;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use futures_util::stream::FuturesUnordered;
 use ip_network::IpNetwork;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -201,12 +202,20 @@ pub fn is_public(ip: IpAddr) -> bool {
                     (u32::from(high) << 16) | u32::from(low),
                 )));
             }
+            if segments[0] == 0x2002 {
+                // 6to4 carries the packet to the IPv4 address it holds.
+                return is_public(IpAddr::V4(std::net::Ipv4Addr::from(
+                    (u32::from(segments[1]) << 16) | u32::from(segments[2]),
+                )));
+            }
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || segments[..6] == [0; 6]
                 || (segments[0] & 0xfe00) == 0xfc00
-                || (segments[0] & 0xffc0) == 0xfe80)
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] & 0xffc0) == 0xfec0
+                || segments[..3] == [0x64, 0xff9b, 1])
         }
     }
 }
@@ -256,7 +265,17 @@ async fn connect_tcp_public(host: &str, port: u16) -> io::Result<TcpStream> {
 const RESOLVE_TTL: Duration = Duration::from_secs(10);
 const RESOLVE_CACHE_MAX: usize = 1024;
 
-type Resolved = dashmap::DashMap<(String, u16), (Instant, Vec<SocketAddr>)>;
+/// How long a failed lookup answers for the next ones. Short, so that a backend comes back within
+/// about a second of its name.
+const RESOLVE_FAILURE_TTL: Duration = Duration::from_secs(1);
+
+/// When the lookup ended and what it found. An [`io::Error`] cannot be cloned for every waiter.
+type Answer = (Instant, Result<Vec<SocketAddr>, (io::ErrorKind, String)>);
+/// One lookup under way or finished. Everyone who needs the name waits for the same one: each
+/// occupies a blocking thread until the resolver gives up, long after its callers have, and those
+/// threads also serve files and compression for every other domain.
+type Lookup = Shared<BoxFuture<'static, Answer>>;
+type Resolved = dashmap::DashMap<(String, u16), Lookup>;
 
 fn resolved() -> &'static Resolved {
     static RESOLVED: std::sync::OnceLock<Resolved> = std::sync::OnceLock::new();
@@ -274,29 +293,105 @@ pub async fn connect_tcp_cached(host: &str, port: u16) -> io::Result<TcpStream> 
         return TcpStream::connect(canonical(SocketAddr::new(ip, port))).await;
     }
 
-    let key = (host.to_owned(), port);
-    let cache = resolved();
-    let known = cache
-        .get(&key)
-        .filter(|entry| entry.0.elapsed() < RESOLVE_TTL)
-        .map(|entry| entry.1.clone());
-    let addresses = match known {
-        Some(addresses) => addresses,
-        None => {
-            let found: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
-            let ordered = order(found, prefers_ipv6());
-            if cache.len() >= RESOLVE_CACHE_MAX {
-                cache.clear();
-            }
-            cache.insert(key.clone(), (Instant::now(), ordered.clone()));
-            ordered
-        }
-    };
+    let addresses = resolve_cached(host, port).await?;
     let connected = race(addresses).await;
     if connected.is_err() {
-        cache.remove(&key);
+        // A lookup under way was started after the answer that failed here, so it stays.
+        resolved().remove_if(&(host.to_owned(), port), |_, lookup| {
+            lookup.peek().is_some()
+        });
     }
     connected
+}
+
+/// The addresses of `host` in the order to try them, from an answer at most [`RESOLVE_TTL`] old.
+pub(crate) async fn resolve_cached(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![canonical(SocketAddr::new(ip, port))]);
+    }
+    resolve_shared(resolved(), (host.to_owned(), port), |key| async move {
+        let found: Vec<SocketAddr> = tokio::net::lookup_host(key).await?.collect();
+        Ok(order(found, prefers_ipv6()))
+    })
+    .await
+}
+
+fn is_fresh((ended, found): &Answer) -> bool {
+    let ttl = match found {
+        Ok(_) => RESOLVE_TTL,
+        Err(_) => RESOLVE_FAILURE_TTL,
+    };
+    ended.elapsed() < ttl
+}
+
+fn is_current(lookup: &Lookup) -> bool {
+    lookup.peek().is_none_or(is_fresh)
+}
+
+async fn resolve_shared<F>(
+    cache: &Resolved,
+    key: (String, u16),
+    look_up: impl Fn((String, u16)) -> F,
+) -> io::Result<Vec<SocketAddr>>
+where
+    F: Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
+{
+    loop {
+        let current = cache
+            .get(&key)
+            .filter(|lookup| is_current(lookup))
+            .map(|lookup| lookup.clone());
+        let lookup = match current {
+            Some(lookup) => lookup,
+            None => start_lookup(cache, &key, &look_up),
+        };
+        let answer = lookup.await;
+        // One whose callers had all given up may have ended long ago, unseen until now.
+        if is_fresh(&answer) {
+            return answer
+                .1
+                .map_err(|(kind, message)| io::Error::new(kind, message));
+        }
+    }
+}
+
+/// Decided under the entry's lock, so that callers arriving together start one lookup.
+fn start_lookup<F>(
+    cache: &Resolved,
+    key: &(String, u16),
+    look_up: impl Fn((String, u16)) -> F,
+) -> Lookup
+where
+    F: Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
+{
+    if cache.len() >= RESOLVE_CACHE_MAX {
+        cache.retain(|_, lookup| lookup.peek().is_none());
+    }
+    let entry = match cache.entry(key.clone()) {
+        dashmap::Entry::Occupied(held) if is_current(held.get()) => return held.get().clone(),
+        entry => entry,
+    };
+    let running = look_up(key.clone());
+    // A task of its own, so that it notes when it ended even if nobody waits any more.
+    let task = tokio::spawn(async move {
+        let found = running.await;
+        let found = found.map_err(|err| (err.kind(), err.to_string()));
+        (Instant::now(), found)
+    });
+    let lookup = async move {
+        task.await.unwrap_or_else(|err| {
+            let failed = (io::ErrorKind::Other, err.to_string());
+            (Instant::now(), Err(failed))
+        })
+    }
+    .boxed()
+    .shared();
+    entry.insert(lookup.clone());
+    lookup
 }
 
 /// Alternates the families, beginning with IPv6 when it is preferred and otherwise with the
@@ -382,12 +477,45 @@ pub fn listen_group(
         let listener = listen_tcp(addr, prefer_ipv6)?;
         return Ok(vec![tokio::net::TcpListener::from_std(listener)?]);
     }
+    shared_group(addr, Type::STREAM, Protocol::TCP, prefer_ipv6, count)?
+        .into_iter()
+        .map(|socket| tokio::net::TcpListener::from_std(listening(socket)?))
+        .collect()
+}
+
+/// [`listen_group`] for datagrams: each client's reach one socket, in the order they came.
+pub(crate) fn bind_udp_group(
+    addr: SocketAddr,
+    prefer_ipv6: bool,
+    count: usize,
+) -> io::Result<Vec<tokio::net::UdpSocket>> {
+    let sockets = if count <= 1 {
+        vec![open(addr, Type::DGRAM, Protocol::UDP, prefer_ipv6, false)?]
+    } else {
+        shared_group(addr, Type::DGRAM, Protocol::UDP, prefer_ipv6, count)?
+    };
+    sockets
+        .into_iter()
+        .map(|socket| {
+            socket.set_nonblocking(true)?;
+            tokio::net::UdpSocket::from_std(socket.into())
+        })
+        .collect()
+}
+
+fn shared_group(
+    addr: SocketAddr,
+    kind: Type,
+    protocol: Protocol,
+    prefer_ipv6: bool,
+    count: usize,
+) -> io::Result<Vec<Socket>> {
     // `SO_REUSEPORT` would join a port another instance of this user holds instead of failing.
     // Port `0` needs no check: the kernel never picks a port that is in use for it.
     if addr.port() != 0 {
-        drop(open(addr, Type::STREAM, Protocol::TCP, prefer_ipv6, false)?);
+        drop(open(addr, kind, protocol, prefer_ipv6, false)?);
     }
-    let first = open(addr, Type::STREAM, Protocol::TCP, prefer_ipv6, true)?;
+    let first = open(addr, kind, protocol, prefer_ipv6, true)?;
     let bound = first
         .local_addr()?
         .as_socket()
@@ -398,10 +526,9 @@ pub fn listen_group(
         None
     };
     let mut group = Vec::with_capacity(count);
-    group.push(tokio::net::TcpListener::from_std(listening(first)?)?);
+    group.push(first);
     for _ in 1..count {
-        let socket = bind(bound, Type::STREAM, Protocol::TCP, only_v6, true)?;
-        group.push(tokio::net::TcpListener::from_std(listening(socket)?)?);
+        group.push(bind(bound, kind, protocol, only_v6, true)?);
     }
     Ok(group)
 }
@@ -602,6 +729,10 @@ mod tests {
             "fe80::1",
             "ff02::1",
             "64:ff9b::a9fe:a9fe",
+            "2002:a00:1::1",
+            "2002:7f00:1::",
+            "64:ff9b:1::a00:1",
+            "fec0::1",
         ] {
             assert!(!is_public(inward.parse().expect("ip")), "{inward}");
         }
@@ -642,6 +773,93 @@ mod tests {
         drop(listener);
         assert!(connect_tcp_cached("localhost", port).await.is_err());
         assert!(!resolved().contains_key(&key), "a failure resolves afresh");
+    }
+
+    #[tokio::test]
+    async fn callers_share_a_lookup_that_outlives_them_and_its_failure() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cache = Resolved::default();
+        let started = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let resolve = || {
+            let (started, release) = (Arc::clone(&started), Arc::clone(&release));
+            resolve_shared(&cache, ("backend.test".to_owned(), 80), move |_| {
+                let (started, release) = (Arc::clone(&started), Arc::clone(&release));
+                async move {
+                    started.fetch_add(1, Ordering::Relaxed);
+                    let _permit = release.acquire().await;
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "no DNS server answered",
+                    ))
+                }
+            })
+        };
+
+        for _ in 0..5 {
+            let waiting = futures_util::future::join_all((0..100).map(|_| resolve()));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), waiting)
+                    .await
+                    .is_err(),
+                "still resolving"
+            );
+        }
+        assert_eq!(started.load(Ordering::Relaxed), 1);
+
+        release.add_permits(1);
+        for _ in 0..3 {
+            let err = resolve().await.expect_err("failed");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(err.to_string(), "no DNS server answered");
+        }
+        assert_eq!(started.load(Ordering::Relaxed), 1, "the failure is kept");
+
+        tokio::time::sleep(RESOLVE_FAILURE_TTL).await;
+        assert!(resolve().await.is_err());
+        assert_eq!(started.load(Ordering::Relaxed), 2, "but not for long");
+
+        // Abandoned, then failing unseen: the next caller must not get that old answer.
+        release.forget_permits(1);
+        tokio::time::sleep(RESOLVE_FAILURE_TTL).await;
+        let abandoned = tokio::time::timeout(Duration::from_millis(10), resolve()).await;
+        assert!(abandoned.is_err());
+        release.add_permits(1);
+        tokio::time::sleep(RESOLVE_FAILURE_TTL + Duration::from_millis(50)).await;
+        assert!(resolve().await.is_err());
+        assert_eq!(started.load(Ordering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    async fn a_datagram_group_keeps_each_client_on_one_socket() {
+        use std::io::Read as _;
+        let group = bind_udp_group(addr("127.0.0.1:0"), false, 4).expect("group");
+        let bound = group[0].local_addr().expect("address");
+        assert!(bind_udp_group(bound, false, 4).is_err(), "a taken port");
+
+        let mut holders = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("client");
+            for _ in 0..3 {
+                client.send_to(b"x", bound).await.expect("send");
+            }
+            let mut buf = [0; 8];
+            let got: Vec<usize> = group
+                .iter()
+                .map(|socket| {
+                    // Straight from the socket: `try_recv` would wait for the reactor's word.
+                    let socket = socket2::SockRef::from(socket);
+                    std::iter::from_fn(|| (&*socket).read(&mut buf).ok()).count()
+                })
+                .collect();
+            assert_eq!(got.iter().filter(|&&count| count > 0).count(), 1, "{got:?}");
+            assert_eq!(got.iter().sum::<usize>(), 3);
+            holders.insert(got.iter().position(|&count| count > 0));
+        }
+        assert!(holders.len() > 1, "clients spread over the sockets");
     }
 
     #[tokio::test]

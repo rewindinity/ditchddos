@@ -321,6 +321,12 @@ impl SetupAnswers {
         let mut notes = Vec::new();
         let mode = self.mode();
 
+        if !base.setup_completed {
+            config.adaptive.mode = crate::config::AdaptiveMode::Enforce;
+            config.repeat_bans.enabled = true;
+            config.pentest_guard.mode = crate::config::AdaptiveMode::Enforce;
+            config.traffic_sample.enabled = true;
+        }
         config.setup_completed = true;
         config.role = Some(RoleConfig {
             mode: self.role,
@@ -627,7 +633,7 @@ impl SetupAnswers {
     }
 }
 
-fn apply_domain(
+pub(crate) fn apply_domain(
     config: &mut DitchConfig,
     answers: &DomainAnswers,
     layout: &DirectoryLayout,
@@ -771,12 +777,26 @@ mod tests {
         answers.panel.acme_email = Some("ops@example.com".to_string());
         answers.cluster.worker_nodes = vec!["http://127.0.0.1:9443/".to_string()];
 
-        let applied = answers
-            .apply(&DitchConfig::default(), &layout)
-            .expect("apply");
+        let base = DitchConfig {
+            setup_completed: false,
+            ..DitchConfig::default()
+        };
+        let applied = answers.apply(&base, &layout).expect("apply");
         let config = &applied.config;
 
         assert!(config.setup_completed);
+        assert_eq!(config.adaptive.mode, crate::config::AdaptiveMode::Enforce);
+        assert!(config.repeat_bans.enabled);
+        assert_eq!(
+            config.pentest_guard.mode,
+            crate::config::AdaptiveMode::Enforce
+        );
+        assert!(config.traffic_sample.enabled);
+        let again = answers
+            .apply(&DitchConfig::default(), &layout)
+            .expect("a setup run on a server that is already set up");
+        assert!(again.config.adaptive.is_default() && again.config.repeat_bans.is_default());
+        assert!(!again.config.traffic_sample.enabled);
         assert_eq!(
             config.role,
             Some(RoleConfig {

@@ -1,0 +1,2 @@
+{"n": 50}
+query A($n: Int = 5) @live { users(first: $n) { ...F ... on T @include(if: true) { a: b } } } fragment F on User { id posts(last: 3, where: {a: [1, "x"]}) { id } } # end

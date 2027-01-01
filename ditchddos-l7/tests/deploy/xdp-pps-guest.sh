@@ -52,7 +52,7 @@ run() { # NAME SIZE SRC_MIN SRC_MAX UDP_SRC
 	sleep 3
 	rx0=$(cat /sys/class/net/vx/statistics/rx_packets) d0=$(drops) t0=$(date +%s.%N)
 	read -r _ u0 n0 s0 i0 w0 q0 sq0 _ </proc/stat
-	sleep 10
+	sleep "${SECONDS_PER_RUN:-10}"
 	rx1=$(cat /sys/class/net/vx/statistics/rx_packets) d1=$(drops) t1=$(date +%s.%N)
 	read -r _ u1 n1 s1 i1 w1 q1 sq1 _ </proc/stat
 	echo stop | ip netns exec gen tee /proc/net/pktgen/pgctrl >/dev/null
@@ -69,10 +69,36 @@ print(f"RESULT {name} rx_pps={(int(rx1) - int(rx0)) / dt:,.0f} xdp_drop_pps={(in
 PY
 }
 
+count_destinations() { # on|off: what L7 sets for defense.carpet
+	python3 - "$1" <<'PY'
+import ctypes, struct, sys
+libc = ctypes.CDLL(None, use_errno=True)
+def bpf(command, attr):
+    result = libc.syscall(321, command, ctypes.create_string_buffer(attr, 128), 128)
+    if result < 0:
+        raise OSError(ctypes.get_errno(), f"bpf({command})")
+    return result
+path = ctypes.create_string_buffer(b"/sys/fs/bpf/ditchddos/xdp_stage_config")
+fd = bpf(7, struct.pack("QII", ctypes.addressof(path), 0, 0))
+key, value = ctypes.create_string_buffer(4), ctypes.create_string_buffer(256)
+entry = struct.pack("IxxxxQQQ", fd, ctypes.addressof(key), ctypes.addressof(value), 0)
+bpf(1, entry)
+flags = struct.unpack_from("I", value)[0]
+struct.pack_into("I", value, 0, flags | 0x40 if sys.argv[1] == "on" else flags & ~0x40)
+bpf(2, entry)
+PY
+}
 echo "NOTE cpus=$cpus kernel=$(uname -r)"
 run pass-random-sources 64 1.0.0.1 126.255.255.254 40000
+count_destinations on
+run pass-counting-destinations 64 1.0.0.1 126.255.255.254 40000
+count_destinations off
+run pass-random-sources-again 64 1.0.0.1 126.255.255.254 40000
 ditchddos-xdp cidr add manual 0.0.0.0/1 >/dev/null
 run manual-prefix-drop 64 1.0.0.1 126.255.255.254 40000
+count_destinations on
+run manual-prefix-drop-counting 64 1.0.0.1 126.255.255.254 40000
+count_destinations off
 ditchddos-xdp cidr del 0.0.0.0/1 >/dev/null
 run amp-source-53 64 1.0.0.1 126.255.255.254 53
 run single-source 64 203.0.113.9 203.0.113.9 40000

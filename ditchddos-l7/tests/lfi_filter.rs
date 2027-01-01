@@ -26,6 +26,7 @@ const PAGE: &str = "backend page";
 
 fn domain_config(mode: DomainMode) -> DomainConfig {
     DomainConfig {
+        access: Default::default(),
         domain: HOST_NAME.to_string(),
         mode,
         protocols: ProtocolConfig::default(),
@@ -40,6 +41,8 @@ fn domain_config(mode: DomainMode) -> DomainConfig {
         headers: HeadersConfig::default(),
         redirects: Vec::new(),
         waiting_room: Default::default(),
+        grpc: Default::default(),
+        rule_tests: Vec::new(),
     }
 }
 

@@ -1,10 +1,13 @@
 pub mod capture;
+mod destinations;
 mod firewall;
+pub mod l3_signatures;
 mod manager;
 mod maps;
 mod offload;
+pub mod probe;
 pub mod quic;
-pub mod selftest;
+mod stages;
 mod synproxy;
 mod sys;
 
@@ -25,16 +28,18 @@ pub(crate) use manager::monitors_pass_by_address;
 pub use manager::{SyncReport, XdpManager};
 pub use maps::{
     ATTACH_GENERIC, BAN_FLAG_AUTO, BAN_FLAG_L7, BAN_FLAG_PREFIX, BAN_FLAG_STORED, CIDR_ACTION_DROP,
-    CIDR_ACTION_PASS, CIDR_ACTION_TRUST, CIDR_SET_LOCAL, CIDR_SET_MANAGED, CidrRule, CidrWriter,
-    DROP_SLOTS, GUARD_MAP, PASSED_SLOTS, PRESET_ANTI_AMP, PRESET_ASN, PRESET_BYTE_RATE,
-    PRESET_DITCHDDOS, PRESET_FIREWALL, PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP,
-    PRESET_L4_ANOMALY, PRESET_MALICIOUS, PRESET_MANUAL, PRESET_MANUAL_BLOCK, PRESET_NONE,
-    PRESET_PROTOCOL, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SLOTS, PRESET_SYNFLOOD,
-    PRESET_SYNPROXY, PRESET_TLS_ANOMALY, PROXY_MAPS, QuicCell, STAT_MALFORMED, STAT_NON_IP,
-    STAT_PASSED, STAT_WHITELISTED, SynProxyCell, XdpError, XdpMaps,
+    CIDR_ACTION_PASS, CIDR_ACTION_TRUST, CIDR_SET_LOCAL, CIDR_SET_MANAGED, CIDR_SET_TRUSTED,
+    CidrRule, CidrWriter, DROP_SLOTS, GUARD_MAP, PASSED_SLOTS, PRESET_ANTI_AMP, PRESET_ASN,
+    PRESET_BYTE_RATE, PRESET_DITCHDDOS, PRESET_FIREWALL, PRESET_FRAGMENT, PRESET_GEOBLOCK,
+    PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS, PRESET_MANUAL, PRESET_MANUAL_BLOCK,
+    PRESET_NONE, PRESET_PROTOCOL, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SIGNATURE,
+    PRESET_SLOTS, PRESET_SYNFLOOD, PRESET_SYNPROXY, PRESET_TARGET, PRESET_TCP_STATE,
+    PRESET_TLS_ANOMALY, PROXY_MAPS, QuicCell, STAT_MALFORMED, STAT_NON_IP, STAT_PASSED,
+    STAT_WHITELISTED, SynProxyCell, XdpError, XdpMaps,
 };
 use maps::{LIMIT_MAX_BURST, LIMIT_MAX_PPS, LIMIT_MAX_RATE_BYTES};
 pub use offload::{spawn_offload, xdp_only_sets};
+pub use stages::{STAGE_MAP, ShieldStatus, StageController, TargetStatus, target_that_refuses};
 pub use synproxy::{AutoSwitch, SynProxyController, listener_ports};
 
 /// Cells of `xdp_synproxy_stats`.
@@ -285,10 +290,11 @@ pub struct QuicXdpStatus {
 pub struct XdpStatus {
     /// `false` under `--no-xdp`, where every other field is empty.
     pub loaded: bool,
+    /// The program drops packets on at least one interface.
     pub enforced: bool,
     pub interfaces: Vec<String>,
     /// Interfaces with an address that the program is not attached to, apart from
-    /// `xdp.internal_interfaces`. Any of them leaves `enforced` off while `interfaces` is not empty.
+    /// `xdp.internal_interfaces`. L7 checks bans itself for what arrives there.
     #[serde(default)]
     pub uncovered: Vec<String>,
     /// The maps L7 opened are no longer the pinned ones: `ditchddos-xdp` was reloaded and L7
@@ -317,6 +323,9 @@ pub struct XdpStatus {
     pub missing_maps: Vec<String>,
     #[serde(default)]
     pub firewall: Option<FirewallStatus>,
+    /// `None` when the loaded `ditchddos-l3` predates targets, service filters and signatures.
+    #[serde(default)]
+    pub shield: Option<ShieldStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,10 +335,10 @@ pub struct BanList {
     /// Every packet XDP dropped, including those of presets that keep no ban.
     #[serde(default)]
     pub dropped_total: u64,
-    /// `false` when L7 rejects these bans itself: they only exist in memory, the XDP program is
-    /// not attached to any interface, or it misses one of `uncovered`.
+    /// `false` when only L7 rejects these bans: they exist in memory alone, or the XDP program is
+    /// attached to no interface.
     pub enforced: bool,
-    /// Where the program is attached; XDP drops the bans there whatever `enforced` says.
+    /// Where the program is attached.
     #[serde(default)]
     pub interfaces: Vec<String>,
     #[serde(default)]
@@ -337,6 +346,15 @@ pub struct BanList {
     #[serde(default)]
     pub stale_maps: bool,
     pub bans: Vec<BanRecord>,
+}
+
+impl BanList {
+    /// Nodes up to v0.0.5 reported `enforced` off while XDP missed any interface.
+    #[must_use]
+    pub fn from_any_release(mut self) -> Self {
+        self.enforced |= !self.interfaces.is_empty() && !self.stale_maps;
+        self
+    }
 }
 
 /// Ban counts and the addresses that dropped the most, for reports, the overview and metrics.
@@ -666,28 +684,13 @@ impl BanLookup for BanBackend {
     }
 }
 
-/// Why XDP does not enforce for a whole node.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EnforcementGap {
-    None,
-    /// No interface runs the program.
-    Detached,
-    /// `ditchddos-xdp` was reloaded after L7 opened the maps.
-    StaleMaps,
-    /// Attached, but these interfaces with an address run no program.
-    Uncovered(Vec<String>),
-}
-
 impl BanBackend {
-    /// The interfaces XDP misses while it runs on others; empty in every other case.
+    /// Whether an attached XDP program drops bans on this node, on every interface or on some.
     #[must_use]
-    pub fn uncovered_interfaces(&self) -> Vec<String> {
+    pub fn filters_at_l3(&self) -> bool {
         match self {
-            Self::Xdp(maps) => match maps.enforcement_gap() {
-                EnforcementGap::Uncovered(interfaces) => interfaces,
-                _ => Vec::new(),
-            },
-            Self::Memory(_) => Vec::new(),
+            Self::Memory(_) => false,
+            Self::Xdp(maps) => maps.is_filtering(),
         }
     }
 }

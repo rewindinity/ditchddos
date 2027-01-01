@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io};
 use thiserror::Error;
 use tokio::runtime::Handle;
-use tracing::warn;
+use tracing::info;
 
 /// How long L7 may take to notice that the XDP program was detached and start rejecting bans itself.
 const ENFORCEMENT_RECHECK: Duration = Duration::from_secs(1);
@@ -126,14 +126,16 @@ pub struct XdpMaps {
     firewall: Option<super::firewall::FirewallMaps>,
     /// `None` when the loaded `ditchddos-l3` predates packet captures.
     capture: Option<super::capture::CaptureMaps>,
+    /// `None` when the loaded `ditchddos-l3` predates targets, services, TCP state and signatures.
+    stages: Option<super::stages::StageMaps>,
     cidr_hint: Option<CidrHint>,
     /// When L7 last wrote a QUIC key, in Unix seconds.
     quic_key_written_at: AtomicU64,
     opened_at: Instant,
     enforcing: AtomicBool,
     enforcement_checked_ms: AtomicU64,
-    /// The uncovered interfaces last warned about, so a lasting gap is logged once.
-    uncovered_warned: Mutex<Vec<String>>,
+    /// The uncovered interfaces last logged, so a lasting gap is logged once.
+    uncovered_logged: Mutex<Vec<String>>,
     /// What the last enforcement check found, for reports that must not wait on syscalls.
     attached_any: AtomicBool,
     maps_current: AtomicBool,
@@ -232,11 +234,12 @@ impl XdpMaps {
             proxy: ProxyMaps::open(pin_dir)?,
             firewall: super::firewall::FirewallMaps::open(pin_dir)?,
             capture: super::capture::CaptureMaps::open(pin_dir)?,
+            stages: super::stages::StageMaps::open(pin_dir)?,
             cidr_hint: CidrHint::open(pin_dir),
             quic_key_written_at: AtomicU64::new(0),
             opened_at: Instant::now(),
             enforcing: AtomicBool::new(false),
-            uncovered_warned: Mutex::new(Vec::new()),
+            uncovered_logged: Mutex::new(Vec::new()),
             attached_any: AtomicBool::new(false),
             maps_current: AtomicBool::new(true),
             internal_interfaces: Mutex::new(crate::config::default_internal_interfaces()),
@@ -272,6 +275,10 @@ impl XdpMaps {
     #[must_use]
     pub const fn firewall_maps(&self) -> Option<&super::firewall::FirewallMaps> {
         self.firewall.as_ref()
+    }
+
+    pub(super) const fn stage_maps(&self) -> Option<&super::stages::StageMaps> {
+        self.stages.as_ref()
     }
 
     pub(super) const fn capture_maps(&self) -> Option<&super::capture::CaptureMaps> {
@@ -360,6 +367,12 @@ impl XdpMaps {
         self.check_enforcement()
     }
 
+    /// [`Self::is_filtering`] checked now. Blocking.
+    fn check_filtering(&self) -> bool {
+        self.check_enforcement();
+        self.attached_any.load(Ordering::Relaxed) && self.maps_current.load(Ordering::Relaxed)
+    }
+
     /// XDP enforces for the node only when it runs on every interface traffic arrives on;
     /// otherwise L7 keeps its own ban checks and the sets it would leave to XDP, for everyone.
     fn check_enforcement(&self) -> bool {
@@ -374,43 +387,31 @@ impl XdpMaps {
         self.attached_any
             .store(!attached.is_empty(), Ordering::Relaxed);
         self.maps_current.store(current, Ordering::Relaxed);
-        let mut warned = self
-            .uncovered_warned
+        let mut logged = self
+            .uncovered_logged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *warned != uncovered {
+        if *logged != uncovered {
             if !uncovered.is_empty() {
-                warn!(
+                info!(
                     interfaces = ?uncovered,
-                    "XDP is not attached to every interface with an address; L7 keeps enforcing bans and every IP set itself"
+                    "XDP filters on the interfaces it is attached to; L7 checks bans and IP sets itself for the others"
                 );
             }
-            *warned = uncovered;
+            *logged = uncovered;
         }
-        drop(warned);
+        drop(logged);
         self.enforcing.store(enforcing, Ordering::Relaxed);
         enforcing
     }
 
-    /// Why XDP does not enforce for the whole node, as of the last check.
+    /// Whether the program runs on any interface with the maps held here, as of the last check.
+    /// This is what an operator means by XDP working; [`Self::is_enforcing`] also asks that no
+    /// interface is left to L7.
     #[must_use]
-    pub fn enforcement_gap(&self) -> super::EnforcementGap {
-        use super::EnforcementGap;
-        if self.enforcing.load(Ordering::Relaxed) {
-            return EnforcementGap::None;
-        }
-        if !self.maps_current.load(Ordering::Relaxed) {
-            return EnforcementGap::StaleMaps;
-        }
-        if !self.attached_any.load(Ordering::Relaxed) {
-            return EnforcementGap::Detached;
-        }
-        EnforcementGap::Uncovered(
-            self.uncovered_warned
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
-        )
+    pub fn is_filtering(self: &Arc<Self>) -> bool {
+        self.is_enforcing();
+        self.attached_any.load(Ordering::Relaxed) && self.maps_current.load(Ordering::Relaxed)
     }
 
     pub fn set_internal_interfaces(&self, patterns: &[String]) {

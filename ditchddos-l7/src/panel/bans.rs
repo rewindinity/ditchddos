@@ -203,7 +203,8 @@ impl Panel {
             }
         }
 
-        let creator = self.context.engine.load().panel.admin_username.clone();
+        let creator = super::activity::acting_label()
+            .unwrap_or_else(|| self.context.engine.load().panel.admin_username.clone());
         let view = self
             .edit_bans(move |bans, now| {
                 if bans.iter().any(|existing| existing.target == target) {
@@ -388,7 +389,7 @@ impl Panel {
         }
         for reply in self.context.manager.bans(limit).await {
             let (list, error) = match reply.result {
-                Ok(list) => (Some(list), None),
+                Ok(list) => (Some(list.from_any_release()), None),
                 Err(error) => (None, Some(error)),
             };
             nodes.push(NodeBans {
@@ -403,6 +404,16 @@ impl Panel {
     pub(super) async fn unban(&self, ip: IpAddr) -> serde_json::Value {
         let ip = ip.to_canonical();
 
+        if let Some(defense) = self
+            .context
+            .local
+            .as_ref()
+            .and_then(|local| local.watch.defense.as_ref())
+        {
+            defense
+                .shared_bans()
+                .unbanned(ip, crate::challenge::unix_now());
+        }
         let removed_here = self
             .context
             .local

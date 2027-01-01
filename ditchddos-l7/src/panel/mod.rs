@@ -7,9 +7,11 @@ pub(crate) mod assets;
 pub(crate) mod auth;
 mod backup;
 mod bans;
+mod blocked_share;
 mod capabilities;
 mod certificates;
 mod cluster;
+mod defense;
 mod domain_backup;
 mod domains;
 mod drops;
@@ -22,11 +24,14 @@ mod passkeys;
 pub mod recovery;
 mod reports;
 mod restore_points;
+mod rule_checks;
+mod rule_test;
 mod secrets;
 mod settings;
+mod shield;
 mod signin;
-mod simulation;
 mod stats;
+mod streams;
 mod sync;
 mod templates;
 mod threats;
@@ -51,6 +56,7 @@ use crate::server::admin::{AdminLimits, Admission, run_admin_listener};
 use crate::tls::load_certified_key_from_pem_files;
 use crate::xdp::{XdpControl, XdpMaps};
 use auth::{LoginThrottle, Sessions, hash_password, random_hex};
+use futures_util::future::BoxFuture;
 use rustls::server::ResolvesServerCert;
 use stats::Stats;
 use std::net::SocketAddr;
@@ -77,6 +83,9 @@ pub use tls::{PanelCertResolver, PanelCertificates, binds_overlap, effective_tls
 const MAX_CONNECTIONS: usize = 256;
 /// A browser opens six at most; the rest of a busy address waits for them.
 pub(crate) const MAX_CONNECTIONS_PER_ADDRESS: usize = 16;
+pub(crate) use activity::ACTIVITY_FILE;
+pub(crate) use restore_points::DIR as RESTORE_POINTS_DIR;
+
 pub(crate) const INITIAL_PASSWORD_FILE: &str = "panel-initial-password";
 /// A hash takes a core for about 100 ms, and this port has no WAF in front of it.
 const MAX_CONCURRENT_HASHES: usize = 2;
@@ -161,8 +170,16 @@ pub(crate) struct Panel {
     hashing: Semaphore,
     /// Password checks of a signed-in administrator, which sign-in traffic must not starve.
     step_up_hashing: Semaphore,
+    /// The same for panel users, who must not hold up the administrator's confirmations.
+    user_step_up_hashing: Semaphore,
+    user_sign_ins: auth::UserLimiter,
+    user_wrong_passwords: auth::UserLimiter,
+    /// Domains whose certificate is being ordered by hand, so that repeated requests for one
+    /// domain cannot queue in front of the orders of the others.
+    renewing: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Held across read, change and save, so that two edits cannot lose one another.
     config_edits: Mutex<()>,
+    blocklist_edits: Mutex<()>,
     stats: Stats,
     secure_cookies: bool,
     notifier: Notifier,
@@ -187,6 +204,7 @@ pub struct PanelServer {
     task: JoinHandle<()>,
     sampler: JoinHandle<()>,
     restore_points: JoinHandle<()>,
+    blocked_share: JoinHandle<()>,
     firewall_watch: JoinHandle<()>,
     /// HTTP/3 on the panel's UDP port, when `panel.http3` is on for a TLS panel.
     h3: Option<JoinHandle<()>>,
@@ -221,10 +239,20 @@ impl PanelServer {
         .await
     }
 
-    pub async fn start_with_options(
+    /// Boxed so that this crate compiles the panel once. The body of a plain `async fn` is compiled
+    /// again in every crate that awaits it, which here means each test binary.
+    pub fn start_with_options(
+        context: PanelContext,
+        options: PanelOptions,
+    ) -> BoxFuture<'static, Result<Self, PanelError>> {
+        Box::pin(Self::bind_and_spawn(context, options))
+    }
+
+    async fn bind_and_spawn(
         context: PanelContext,
         options: PanelOptions,
     ) -> Result<Self, PanelError> {
+        crate::static_host::guard::protect(&context.layout);
         let channels = options.channels;
         let report_store = crate::notify::ReportStore::load(context.layout.reports_dir());
         let ipinfo = ipinfo::IpInfo::new(
@@ -301,7 +329,12 @@ impl PanelServer {
             throttle: LoginThrottle::default(),
             hashing: Semaphore::new(MAX_CONCURRENT_HASHES),
             step_up_hashing: Semaphore::new(1),
+            user_step_up_hashing: Semaphore::new(1),
+            user_sign_ins: auth::UserLimiter::default(),
+            user_wrong_passwords: auth::UserLimiter::default(),
+            renewing: std::sync::Mutex::default(),
             config_edits: Mutex::new(()),
+            blocklist_edits: Mutex::new(()),
             secure_cookies: acceptor.is_some(),
             notifier,
             totp: account::TotpState::default(),
@@ -326,6 +359,7 @@ impl PanelServer {
         let admission: Arc<dyn Admission> = Arc::clone(&panel) as Arc<dyn Admission>;
         let restore_points =
             restore_points::spawn_schedule(Arc::clone(&panel), shutdown_rx.clone());
+        let blocked_share = blocked_share::spawn_watch(Arc::clone(&panel), shutdown_rx.clone());
         let firewall_watch = xdp::spawn_firewall_watch(Arc::clone(&panel), shutdown_rx.clone());
         let quic = match &panel_tls {
             Some(panel_tls) if config.panel.http3 => panel_quic_endpoint(panel_tls, addr),
@@ -377,6 +411,7 @@ impl PanelServer {
             task,
             sampler,
             restore_points,
+            blocked_share,
             firewall_watch,
             h3,
             notifier: notifier_service,
@@ -394,6 +429,7 @@ impl PanelServer {
         let _ = self.task.await;
         let _ = self.sampler.await;
         let _ = self.restore_points.await;
+        let _ = self.blocked_share.await;
         let _ = self.firewall_watch.await;
         if let Some(h3) = self.h3 {
             let _ = h3.await;
@@ -545,4 +581,10 @@ async fn ensure_password(context: &PanelContext) -> Result<(), PanelError> {
         "Generated the panel password; read it from this file"
     );
     Ok(())
+}
+
+#[cfg(any(test, fuzzing))]
+pub(crate) fn fuzz_webauthn(attestation: &[u8]) -> bool {
+    webauthn::RelyingParty::from_host("localhost", true)
+        .is_ok_and(|rp| webauthn::register(&rp, attestation).is_ok())
 }

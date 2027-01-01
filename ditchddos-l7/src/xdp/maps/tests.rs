@@ -79,6 +79,7 @@ fn identifiers_match_the_c_contract() {
     assert_eq!(c_define("PRESET_SLOTS"), PRESET_SLOTS);
     assert_eq!(c_define("CIDR_SET_MANAGED"), u32::from(CIDR_SET_MANAGED));
     assert_eq!(c_define("CIDR_SET_LOCAL"), u32::from(CIDR_SET_LOCAL));
+    assert_eq!(c_define("CIDR_SET_TRUSTED"), u32::from(CIDR_SET_TRUSTED));
     for (name, cell) in [
         ("SYNPROXY_STAT_SYN", SYNPROXY_STAT_SYN),
         ("SYNPROXY_STAT_SYNACK_SENT", SYNPROXY_STAT_SYNACK_SENT),

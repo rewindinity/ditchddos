@@ -3,7 +3,7 @@
 
 use super::Panel;
 use super::api::json_body;
-use super::auth::{MIN_PASSWORD_CHARS, hash_password, random_hex};
+use super::auth::{MAX_WRONG_CURRENT_PASSWORDS, MIN_PASSWORD_CHARS, hash_password, random_hex};
 use super::tokens::{Shape, shape, unix_now};
 use crate::config::{ApiPermissions, MAX_PANEL_USERS, PanelUserConfig};
 use crate::server::admin::{ApiResponse, Refusal, reply};
@@ -11,6 +11,7 @@ use http::{Method, Request, StatusCode};
 use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::time::Instant;
 
 const ID_BYTES: usize = 6;
 
@@ -288,6 +289,16 @@ impl Panel {
     ) -> Result<serde_json::Value, Refusal> {
         let change: OwnPassword = json_body(req).await?;
         check_password(&change.new)?;
+        let now = Instant::now();
+        if self
+            .user_wrong_passwords
+            .is_over(id, MAX_WRONG_CURRENT_PASSWORDS, now)
+        {
+            return Err(Refusal::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed attempts; wait a minute and try again",
+            ));
+        }
         let stored = self
             .context
             .engine
@@ -299,9 +310,10 @@ impl Panel {
             .map(|user| user.password_hash.clone())
             .ok_or_else(|| Refusal::not_found("no user with that id"))?;
         if !self
-            .verify_against(&self.step_up_hashing, Some(stored), change.current)
+            .verify_against(&self.user_step_up_hashing, Some(stored), change.current)
             .await?
         {
+            self.user_wrong_passwords.count(id, now);
             return Err(Refusal::new(
                 StatusCode::FORBIDDEN,
                 "the current password is wrong",

@@ -69,6 +69,8 @@ Most rules take an **action**, written in one of three forms:
 | `path_filter` | | See [Path filter](#path-filter) |
 | `rate_limit` | | See [Rate limit](#rate-limit) |
 | `scan_protection` | `{}` | See [Scan protection](#scan-protection) |
+| `adaptive` | `{}` | See [Adaptive protection](#adaptive-protection) |
+| `pentest_guard` | `{}` | See [Pentest guard](#pentest-guard) |
 | `decoys` | `{}` | See [Decoys](#decoys) |
 | `under_attack` | `{}` | Overrides of the global Under Attack settings ([under-attack.md](under-attack.md)) |
 
@@ -157,6 +159,11 @@ refused for want of a list.
 that the rule leaves alone; everyone else gets `action`. An entry that is neither a network nor a
 loaded set matches nobody.
 
+An edit can bring each list of path rules of a domain (these, `rate_limit.path_rules`, `cors.paths`
+and the conditions of header rules) to 256 entries, a regex to 1 MiB of memory once compiled and all
+of them together to 32 MiB. More is answered with 422; what a configuration already holds keeps
+working.
+
 ### LFI
 
 | Field | Default | Meaning |
@@ -187,15 +194,18 @@ honest input.
 `waf.crs` scores a request against rules in the OWASP CRS `SecRule` format, as CRS's anomaly mode
 does: each rule that matches adds its severity (critical 5, error 4, warning 3, notice 2), and a
 request whose score reaches `inbound_threshold` is refused with 403 (`crs:<first rule id>` in the
-logs). A form or JSON body is read up to `body_bytes` and scored with the request line and headers.
+logs). A form, multipart or JSON body is read up to `body_bytes` and scored with the request line and
+headers. Files in a multipart form are not scored. A body that says it is JSON and is not adds 5
+points as rule `200002`, which `exclusions` can name. In `enforce` mode a compressed body answers 415
+(`body:encoded`) and one that stops arriving 408 (`body:slow`); `log` mode only records both.
 
 | Field | Default | Meaning |
 |---|---|---|
 | `mode` | `off` | `off`, `log` (records requests over the threshold and passes them) or `enforce` |
 | `paranoia` | 1 | 1 or 2; rules tagged `paranoia-level/2` run only at 2 |
 | `inbound_threshold` | 5 | The score that refuses |
-| `exclusions` | `[]` | `{"rules": "942100"}` or `{"rules": "941000-941999", "path": "/editor/"}` |
-| `body_bytes` | 131072 | How much of a form or JSON body is read; at most 1 MiB |
+| `exclusions` | `[]` | `{"rules": "942100"}` or `{"rules": "941000-941999", "path": "/editor/"}`; `path` must match the path as sent and as normalized |
+| `body_bytes` | 131072 | How much of a form, multipart or JSON body is read; at most 1 MiB |
 
 The bundled rules cover scanners (913), protocol (920, 921), LFI (930), RFI (931), command
 execution (932), PHP (933), Node.js, prototype pollution and template injection (934), XSS (941),
@@ -240,6 +250,44 @@ Counts requests per client (an IPv4 address or an IPv6 client prefix) over a sli
 
 While Under Attack mode is on, the limits are multiplied by its `rate_limit_factor`.
 
+A path rule counts by `key`: `client_ip` (default), `network` (the /24 or /48), `asn`, `ja4`,
+`http2_fingerprint`, `cookie:NAME` or `header:NAME`. Over the hard limit of any key but `client_ip`
+the request is refused with `429` and nobody is banned, since one value may stand for many people. A
+cookie or header sent with several values counts for each, and with more than four under one shared
+counter. A request without the value, such as one without the cookie, is held to the limits by address alone.
+
+## Sign-in protection
+
+`waf.login` counts failed sign-ins:
+
+```json
+"login": {
+  "mode": "on", "window_secs": 900,
+  "account_failures": 10, "account_action": "challenge",
+  "client_failures": 20, "client_action": "drop",
+  "endpoints": [
+    { "path": "/api/login", "match_type": "exact", "method": "POST",
+      "account_from": "body", "account_field": "user.email",
+      "failure_statuses": [401, 403], "failure_location": "" }
+  ]
+}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `mode` | `off` | `off`, `observe` or `on` |
+| `window_secs` | `900` | 1 to 86400 |
+| `account_failures`, `account_action` | `10`, `challenge` | Failures of one account from any address; `0` off |
+| `client_failures`, `client_action` | `20`, `drop` | Failures of one client on any account; `0` off |
+| `endpoints` | `[]` | At most 16. `account_from` is `body` (form or JSON field `account_field`, dots go into objects) or `basic` |
+| `failure_statuses`, `failure_location` | `[401, 403]`, empty | Backend answers that mean a failure: a status, or a redirect whose `Location` contains the text |
+
+A `drop` answers `429`. The rule IDs are `login:account` and `login:client`.
+
+The account is looked for in every format the body could be read as, without regard to case. A
+sign-in that names several accounts counts for the first four; one that names more, or cannot be read,
+counts as well under one counter shared by all such sign-ins of the domain.
+
 ## Scan protection
 
 Overrides of the global scan protection ([settings.md](../general/settings.md#put-apisettingsscan)),
@@ -247,6 +295,29 @@ field by field. A field left out follows the global value.
 
 ```json
 { "scan_protection": { "threshold": 20, "ban_secs": 86400 } }
+```
+
+## Adaptive protection
+
+Overrides of the global adaptive protection
+([settings.md](../general/settings.md#put-apisettingsadaptive)), field by field: `mode`,
+`protect_backend`, `client_backend_secs` and `behaviour_score`. A field left out follows the global
+value. The rules it names are `adaptive:backend`, `adaptive:cost`, `adaptive:cost:hard` and
+`adaptive:behaviour`.
+
+```json
+{ "adaptive": { "mode": "enforce", "client_backend_secs": 60 } }
+```
+
+## Pentest guard
+
+Overrides of the global pentest guard ([waf.md](../../waf.md#pentest-guard)), field by field: `mode`,
+`score` (1 to 1000), `window_secs` (up to a day) and `ban_secs` (up to 30 days, `0` for no ban). A
+field left out follows the global value. The rules it names are `pentest:agent`,
+`pentest:bait-secret` and `pentest:behaviour`. The bait secrets need `decoys.bait_files`.
+
+```json
+{ "pentest_guard": { "mode": "enforce", "ban_secs": 86400 }, "decoys": { "bait_files": true } }
 ```
 
 ## Decoys
@@ -267,7 +338,8 @@ Made-up answers in place of refusals, both off by default ([waf.md](../../waf.md
 
 In `advanced` mode the WAF runs `expression_rules` in order instead of the network and anti-bot
 layers. The path filter, rate limits and Under Attack still run for every request that no rule
-passes. `pass` is a whitelist that skips them too, so keep it for clients you fully trust; `allow`
+passes. `pass` is a whitelist that skips them too, so keep it for clients you fully trust (a rule that
+reads `uri_path` does not pass a path with `..` or one encoded too many times); `allow`
 only ends the rules. Up to 100 rules.
 
 ```json
@@ -307,6 +379,7 @@ only ends the rules. Up to 100 rules.
 | `when` | A condition |
 | `then` | `allow` (stops every later rule; the path filter, rate limits and Under Attack still run), `pass` (whitelist: stops every later rule and skips the path filter, rate limits and Under Attack), `block` or `challenge` |
 | `else` | Optional: what happens when the condition does not hold; without it, the next rule decides |
+| `observe` | Default `false`. Counts what the rule would stop and leaves the request to the next rule |
 
 A condition is `{ "type": "all", "of": [ … ] }`, `{ "type": "any", "of": [ … ] }`,
 `{ "type": "not", "of": { … } }` or a match. A rule holds at most 64 nodes, nested at most 6 deep.
@@ -324,6 +397,14 @@ A condition is `{ "type": "all", "of": [ … ] }`, `{ "type": "any", "of": [ …
 | `referer` | The whole `Referer` header; empty without one |
 | `referer_host` | The host of `Origin`, or of `Referer` where `Origin` is missing or `null`: lowercase, without port, credentials or a trailing dot; empty without either header or for a URL without `scheme://` |
 | `suspect` | `any`, `suspect_path`, `lfi`, `sqli`, `xss` |
+| `method` | The request method |
+| `host` | The requested host, lowercase and without the port |
+| `http_version` | `1.0`, `1.1`, `2` or `3` |
+| `header` | The header named in `name` |
+| `cookie` | The cookie named in `name` |
+| `query` | The query parameter named in `name`, decoded; the whole raw query without a `name` |
+| `ja4` | The JA4 TLS fingerprint; empty without TLS |
+| `http2_fingerprint` | `settings\|window_update\|priority\|pseudo_headers`; empty outside HTTP/2 |
 
 | `op` | Takes |
 |---|---|

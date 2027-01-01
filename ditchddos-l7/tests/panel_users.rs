@@ -15,6 +15,9 @@ use std::net::SocketAddr;
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 
+mod common;
+use common::seed_panel_password;
+
 struct Client {
     addr: SocketAddr,
     cookie: Option<String>,
@@ -65,6 +68,7 @@ async fn start(tmp: &TempDir) -> (PanelServer, String) {
           "tls": { "mode": "none" } }
     ]))
     .expect("domains");
+    seed_panel_password(&layout, &mut config);
     engine.save_local(config).expect("save");
     let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
     let server = PanelServer::start(PanelContext {
@@ -383,5 +387,196 @@ async fn names_stay_apart_and_networks_do_not_reveal_a_password() {
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    server.shutdown().await;
+}
+
+/// A static domain serves whatever its directory holds, so the choice of it is a way to read the
+/// node's files, `config.json` with its password hashes first.
+#[tokio::test]
+async fn a_files_directory_never_opens_the_nodes_own_files() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (server, admin_password) = start(&tmp).await;
+    let addr = server.local_addr();
+    let (mut admin, _) = signed_in(addr, "admin", &admin_password).await;
+    let (status, body) = admin
+        .send(
+            Method::POST,
+            "/api/account/users",
+            &json!({
+                "username": "dave", "password": "dave-pass-12345",
+                "permissions": { "domains": "write" }, "domains": ["a.example"],
+                "admin_password": admin_password,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (mut dave, _) = signed_in(addr, "dave", "dave-pass-12345").await;
+
+    let site = tmp.path().join("www");
+    fs::create_dir(&site).expect("mkdir");
+    let restore = "/api/domains/a.example/restore/apply";
+    let serving = |root: &std::path::Path| {
+        json!({ "ditchddos_domain": 1, "domain": {
+            "domain": "a.example", "mode": { "type": "static", "root_dir": root },
+            "tls": { "mode": "none" },
+        }})
+    };
+    for root in [
+        tmp.path().to_path_buf(),
+        tmp.path().join("state"),
+        "/".into(),
+    ] {
+        let (status, body) = admin.send(Method::POST, restore, &serving(&root)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = dave.send(Method::POST, restore, &serving(&root)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let (status, body) = dave.send(Method::POST, restore, &serving(&site)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = admin.send(Method::POST, restore, &serving(&site)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The user still edits everything else about the domain an administrator set up.
+    let (_, current) = dave
+        .send(Method::GET, "/api/domains/a.example", &Value::Null)
+        .await;
+    let current: Value = serde_json::from_str(&current).expect("json");
+    let update = async |client: &mut Client, change: &dyn Fn(&mut Value)| {
+        let mut domain = current["domain"].clone();
+        change(&mut domain);
+        let body = json!({ "domain": domain, "revision": current["revision"] });
+        client
+            .send(Method::PUT, "/api/domains/a.example", &body)
+            .await
+    };
+    let (status, body) = update(&mut dave, &|domain| {
+        domain["mode"]["root_dir"] = json!(tmp.path());
+    })
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = update(&mut dave, &|domain| domain["waf"]["paused"] = json!(true)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    server.shutdown().await;
+}
+
+async fn add_user(admin: &mut Client, admin_password: &str, user: Value) {
+    let mut user = user;
+    user["admin_password"] = json!(admin_password);
+    let (status, body) = admin.send(Method::POST, "/api/account/users", &user).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn writes_on_one_domain_do_not_answer_with_the_others() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (server, admin_password) = start(&tmp).await;
+    let (mut admin, _) = signed_in(server.local_addr(), "admin", &admin_password).await;
+    add_user(
+        &mut admin,
+        &admin_password,
+        json!({
+            "username": "alice", "password": "alice-pass-1234",
+            "permissions": { "under_attack": "write", "certificates": "write" },
+            "domains": ["a.example"],
+        }),
+    )
+    .await;
+    let (mut alice, _) = signed_in(server.local_addr(), "alice", "alice-pass-1234").await;
+
+    let mode = json!({ "mode": "auto" });
+    for (method, path, body) in [
+        (Method::POST, "/api/domains/a.example/under-attack", &mode),
+        (Method::PUT, "/api/domains/a.example/tls", &json!({})),
+    ] {
+        let (status, reply) = alice.send(method.clone(), path, body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert!(!reply.contains("b.example"), "{path}: {reply}");
+        let reply: Value = serde_json::from_str(&reply).expect("json");
+        assert_eq!(reply["domains"][0]["domain"], "a.example");
+        for hidden in ["panel", "workers", "settings", "history"] {
+            assert!(reply.get(hidden).is_none(), "{path}: {hidden}");
+        }
+
+        let (status, reply) = admin.send(method, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert!(reply.contains("b.example"), "{path}: {reply}");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn certificates_are_out_of_reach_of_the_ip_set_routes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (server, admin_password) = start(&tmp).await;
+    let (mut admin, _) = signed_in(server.local_addr(), "admin", &admin_password).await;
+    add_user(
+        &mut admin,
+        &admin_password,
+        json!({
+            "username": "sets", "password": "sets-pass-12345",
+            "permissions": { "datasets": "write" },
+        }),
+    )
+    .await;
+    let (mut sets, _) = signed_in(server.local_addr(), "sets", "sets-pass-12345").await;
+    let key = tmp.path().join("certs/acme/a.example.key");
+    fs::write(&key, "kept").expect("key");
+
+    let path = "/api/ipsets/acme_certificate/a.example.key";
+    for (method, body) in [
+        (Method::PUT, json!("-----BEGIN PRIVATE KEY-----")),
+        (Method::DELETE, Value::Null),
+    ] {
+        let (status, reply) = sets.send(method, path, &body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    }
+    assert_eq!(fs::read_to_string(&key).expect("key"), "kept");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_user_cannot_reset_the_count_of_wrong_admin_passwords() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (server, admin_password) = start(&tmp).await;
+    let (mut admin, _) = signed_in(server.local_addr(), "admin", &admin_password).await;
+    add_user(
+        &mut admin,
+        &admin_password,
+        json!({
+            "username": "eve", "password": "eve-pass-12345", "permissions": { "stats": "read" },
+        }),
+    )
+    .await;
+
+    for _ in 0..4 {
+        let (_, status) = signed_in(server.local_addr(), "admin", "a-wrong-guess").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (mut eve, status) = signed_in(server.local_addr(), "eve", "eve-pass-12345").await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, status) = signed_in(server.local_addr(), "admin", "a-wrong-guess").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, status) = signed_in(server.local_addr(), "admin", "a-wrong-guess").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Their own current password is not theirs to guess either.
+    let change = json!({ "current": "a-wrong-guess", "new": "eve-newpass-123" });
+    for _ in 0..5 {
+        let (status, body) = eve.send(Method::POST, "/api/password", &change).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let (status, _) = eve.send(Method::POST, "/api/password", &change).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, body) = admin
+        .send(
+            Method::POST,
+            "/api/account/users",
+            &json!({
+                "username": "zoe", "password": "zoe-pass-123456",
+                "permissions": { "stats": "read" }, "admin_password": admin_password,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "the admin still confirms: {body}");
     server.shutdown().await;
 }

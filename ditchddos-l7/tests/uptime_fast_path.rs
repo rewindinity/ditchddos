@@ -146,6 +146,7 @@ fn observe(req: &Request<Incoming>) -> SeenRequest {
 
 fn domain_config(name: &str, mode: DomainMode, verify_mode: MonitorVerifyMode) -> DomainConfig {
     DomainConfig {
+        access: Default::default(),
         domain: name.to_string(),
         mode,
         protocols: ProtocolConfig::default(),
@@ -165,6 +166,8 @@ fn domain_config(name: &str, mode: DomainMode, verify_mode: MonitorVerifyMode) -
         headers: HeadersConfig::default(),
         redirects: Vec::new(),
         waiting_room: Default::default(),
+        grpc: Default::default(),
+        rule_tests: Vec::new(),
     }
 }
 

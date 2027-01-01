@@ -6,6 +6,73 @@ use serde_json::Value;
 /// Nesting deeper than this is refused whatever the schema says.
 pub const MAX_DEPTH: usize = 32;
 
+/// A JSON body in which no object names a member twice: parsers differ in which one they keep, so
+/// the backend might read the value the schema was not held against.
+pub struct UniqueNames(pub Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueNames {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueNamesVisitor).map(Self)
+    }
+}
+
+struct UniqueNamesVisitor;
+
+impl<'de> serde::de::Visitor<'de> for UniqueNamesVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
+        let mut list = Vec::new();
+        while let Some(UniqueNames(item)) = items.next_element()? {
+            list.push(item);
+        }
+        Ok(Value::Array(list))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut members: A) -> Result<Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some((name, UniqueNames(value))) = members.next_entry::<String, _>()? {
+            if object.contains_key(&name) {
+                return Err(serde::de::Error::custom("an object names a member twice"));
+            }
+            object.insert(name, value);
+        }
+        Ok(Value::Object(object))
+    }
+}
+
 fn kind_of(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
@@ -163,6 +230,24 @@ mod tests {
         ];
         for (value, valid) in cases {
             assert_eq!(validate(&value, &user).is_ok(), valid, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_body_reads_as_before_and_a_name_given_twice_is_refused() {
+        let text =
+            r#"{"a":[1,-2,2.5,"x",null,true,{"a":{"b":18446744073709551615}}],"b":"\u0041"}"#;
+        let UniqueNames(value) = serde_json::from_str(text).expect("json");
+        assert_eq!(value, serde_json::from_str::<Value>(text).expect("json"));
+        for twice in [
+            r#"{"role":"admin","role":"user"}"#,
+            r#"[{"a":{"x":1,"\u0078":2}}]"#,
+        ] {
+            let refused = serde_json::from_str::<UniqueNames>(twice);
+            assert!(
+                refused.is_err_and(|err| err.to_string().contains("twice")),
+                "{twice}"
+            );
         }
     }
 

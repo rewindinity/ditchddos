@@ -151,33 +151,45 @@ impl KeyExchange {
 pub enum ClientTable {
     RateLimit,
     RateLimitNetwork,
+    RateLimitKeys,
+    Logins,
     Scan,
     Trust,
     PowSalts,
     UpstreamClients,
     Unsolved,
+    Behaviour,
+    Pentest,
 }
 
 impl ClientTable {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 11] = [
         Self::RateLimit,
         Self::RateLimitNetwork,
+        Self::RateLimitKeys,
+        Self::Logins,
         Self::Scan,
         Self::Trust,
         Self::PowSalts,
         Self::UpstreamClients,
         Self::Unsolved,
+        Self::Behaviour,
+        Self::Pentest,
     ];
 
     const fn as_str(self) -> &'static str {
         match self {
             Self::RateLimit => "rate_limit",
             Self::RateLimitNetwork => "rate_limit_network",
+            Self::RateLimitKeys => "rate_limit_keys",
+            Self::Logins => "logins",
             Self::Scan => "scan",
             Self::Trust => "trust",
             Self::PowSalts => "pow_salts",
             Self::UpstreamClients => "upstream_clients",
             Self::Unsolved => "unsolved_challenges",
+            Self::Behaviour => "behaviour",
+            Self::Pentest => "pentest",
         }
     }
 }
@@ -235,7 +247,7 @@ impl BackendErrorKind {
             ProxyError::ConnectIo(_) => Self::Connect,
             ProxyError::WriteTimeout => Self::WriteTimeout,
             ProxyError::ReadTimeout => Self::ReadTimeout,
-            ProxyError::UpstreamHttp(_) => Self::Protocol,
+            ProxyError::UpstreamHttp(_) | ProxyError::NoHttp2 => Self::Protocol,
             ProxyError::NoDescriptor => Self::Saturated,
             ProxyError::InvalidBackendUrl { .. }
             | ProxyError::UnsupportedBackendScheme { .. }
@@ -327,6 +339,8 @@ pub(crate) struct DomainMetrics {
     cache_misses: AtomicU64,
     cache_rules: FastDashMap<String, Arc<RuleCacheMetrics>>,
     header_rules_skipped: AtomicU64,
+    /// What a rule in observe mode would have stopped, by rule ID.
+    observed: FastDashMap<String, Arc<AtomicU64>>,
 }
 
 impl DomainMetrics {
@@ -400,6 +414,24 @@ impl DomainMetrics {
     pub(crate) fn header_rules_skipped(&self, rules: u64) {
         self.header_rules_skipped
             .fetch_add(rules, Ordering::Relaxed);
+    }
+
+    pub(crate) fn observed(&self, rule: &str) {
+        if let Some(count) = self.observed.get(rule) {
+            count.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.observed
+            .entry(rule.to_owned())
+            .or_default()
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn observed_by_rule(&self) -> std::collections::BTreeMap<String, u64> {
+        self.observed
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().load(Ordering::Relaxed)))
+            .collect()
     }
 
     fn cache_rule(&self, rule: &str) -> Arc<RuleCacheMetrics> {
@@ -561,6 +593,15 @@ impl Metrics {
             .unwrap_or_default()
     }
 
+    /// What each rule in observe mode would have stopped since the start.
+    #[must_use]
+    pub fn observed_requests(&self, domain: &str) -> std::collections::BTreeMap<String, u64> {
+        self.domains
+            .get(domain)
+            .map(|metrics| metrics.observed_by_rule())
+            .unwrap_or_default()
+    }
+
     #[must_use]
     pub fn rule_hits(&self, domain: &str, rule: &str) -> u64 {
         let Some(metrics) = self.domains.get(domain) else {
@@ -643,6 +684,42 @@ impl Metrics {
     }
 
     /// Only feeds in `names`, which come from the configuration.
+    pub(crate) fn render_streams(out: &mut Exposition, config: &crate::config::DitchConfig) {
+        use crate::streams::Outcome;
+        let streams = crate::streams::running_counters(config);
+        if streams.is_empty() {
+            return;
+        }
+        out.family(&catalog::STREAM_CONNECTIONS);
+        for (name, counters) in &streams {
+            let open = counters.open.load(Ordering::Relaxed);
+            out.sample(catalog::STREAM_CONNECTIONS.name, &[("stream", name)], open);
+        }
+        out.family(&catalog::STREAM_CONNECTIONS_TOTAL);
+        for (name, counters) in &streams {
+            for outcome in Outcome::ALL {
+                out.sample(
+                    catalog::STREAM_CONNECTIONS_TOTAL.name,
+                    &[("stream", name), ("result", outcome.as_str())],
+                    counters.outcome(outcome),
+                );
+            }
+        }
+        out.family(&catalog::STREAM_BYTES_TOTAL);
+        for (name, counters) in &streams {
+            for (direction, bytes) in [
+                ("in", &counters.from_clients),
+                ("out", &counters.to_clients),
+            ] {
+                out.sample(
+                    catalog::STREAM_BYTES_TOTAL.name,
+                    &[("stream", name), ("direction", direction)],
+                    bytes.load(Ordering::Relaxed),
+                );
+            }
+        }
+    }
+
     pub(crate) fn render_feeds(&self, out: &mut Exposition, names: &[&str]) {
         let samples: Vec<(&str, FeedSample)> = names
             .iter()
@@ -763,6 +840,15 @@ impl Metrics {
             }
         }
 
+        out.family(&catalog::BACKEND_REQUEST_LIMIT);
+        for (domain, _) in &shown {
+            out.sample(
+                catalog::BACKEND_REQUEST_LIMIT.name,
+                &[("domain", domain)],
+                crate::adaptive::limit(domain).unwrap_or_default(),
+            );
+        }
+
         out.family(&catalog::CACHE_REQUESTS_TOTAL);
         for (domain, metrics) in &shown {
             for (result, count) in [
@@ -820,6 +906,17 @@ impl Metrics {
                 out.sample(
                     catalog::HEADER_RULES_SKIPPED_TOTAL.name,
                     &[("domain", domain)],
+                    count,
+                );
+            }
+        }
+
+        out.family(&catalog::WAF_OBSERVED_REQUESTS_TOTAL);
+        for (domain, metrics) in &shown {
+            for (rule, count) in metrics.observed_by_rule() {
+                out.sample(
+                    catalog::WAF_OBSERVED_REQUESTS_TOTAL.name,
+                    &[("domain", domain), ("rule", &rule)],
                     count,
                 );
             }

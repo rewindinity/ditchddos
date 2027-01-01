@@ -55,6 +55,36 @@ pub enum ExprField {
     RefererHost,
     /// `suspect_path`, `lfi`, `sqli`, `xss` or `any`.
     Suspect,
+    /// The request method, such as `POST`.
+    Method,
+    /// The requested host, lowercase and without the port.
+    Host,
+    /// `1.0`, `1.1`, `2` or `3`.
+    HttpVersion,
+    /// The header in `name`; several of one name are joined with `, `.
+    Header,
+    /// The cookie in `name`. Any cookie of that name may match.
+    Cookie,
+    /// The query parameter in `name`, decoded, or the whole raw query without a `name`. Any
+    /// parameter of that name may match.
+    Query,
+    /// The JA4 TLS fingerprint; empty without TLS.
+    Ja4,
+    /// The HTTP/2 fingerprint `settings|window_update|priority|pseudo_headers`; empty outside
+    /// HTTP/2 over TCP.
+    Http2Fingerprint,
+}
+
+impl ExprField {
+    /// Whether [`Predicate::name`] must, may or may not be set.
+    #[must_use]
+    pub const fn takes_name(self) -> Option<bool> {
+        match self {
+            Self::Header | Self::Cookie => Some(true),
+            Self::Query => Some(false),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +117,9 @@ pub const SOURCES: [&str; 10] = [
 #[serde(deny_unknown_fields)]
 pub struct Predicate {
     pub field: ExprField,
+    /// Which header, cookie or query parameter.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub op: ExprOp,
     /// For `eq`, `ne` and the text operators.
     #[serde(default)]
@@ -127,6 +160,11 @@ impl Condition {
     }
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn enabled() -> bool {
     true
 }
@@ -137,6 +175,9 @@ pub struct ExpressionRule {
     pub name: String,
     #[serde(default = "enabled")]
     pub enabled: bool,
+    /// Counts what the rule would stop and leaves the request to the next rule.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub observe: bool,
     pub when: Condition,
     pub then: ExprAction,
     /// What happens when the condition does not hold. Without it, the next rule decides.

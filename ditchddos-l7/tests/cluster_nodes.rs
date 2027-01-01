@@ -54,6 +54,21 @@ impl Node {
         panic!("timed out waiting for a log containing `{needle}`");
     }
 
+    /// A node serves, and logs so, a moment before it listens for SIGTERM; one sent in between
+    /// kills it.
+    fn terminate(&self) {
+        let status = format!("/proc/{}/status", self.child.id());
+        wait_until("the SIGTERM handler", || {
+            fs::read_to_string(&status)
+                .expect("status")
+                .lines()
+                .find_map(|line| line.strip_prefix("SigCgt:"))
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+                .is_some_and(|caught| caught >> (15 - 1) & 1 == 1)
+        });
+        self.signal("TERM");
+    }
+
     fn signal(&self, name: &str) {
         let status = Command::new("kill")
             .args([format!("-{name}"), self.child.id().to_string()])
@@ -188,9 +203,9 @@ fn a_panel_process_keeps_a_worker_process_in_step() {
             && worker_dir.path().join("ipsets/geoip/DE.cidr").exists()
     });
 
-    panel.signal("TERM");
+    panel.terminate();
     panel.wait_for_clean_exit();
-    worker.signal("TERM");
+    worker.terminate();
     worker.wait_for_clean_exit();
 }
 
@@ -221,7 +236,7 @@ fn a_panel_process_serves_the_panel_and_stays_up() {
     assert!(reply.contains("\"signed_in\":false"), "{reply}");
     assert!(base_dir.path().join("panel-initial-password").is_file());
 
-    panel.signal("TERM");
+    panel.terminate();
     panel.wait_for_clean_exit();
 }
 
@@ -245,7 +260,7 @@ fn a_public_panel_without_tls_starts_with_a_self_signed_certificate() {
             .join("state/panel-tls/self-signed.key")
             .is_file()
     );
-    panel.signal("TERM");
+    panel.terminate();
     panel.wait_for_clean_exit();
 }
 
@@ -262,7 +277,7 @@ fn a_worker_without_a_key_serves_traffic_and_opens_no_api() {
 
     worker.wait_for_log("listeners active");
     worker.wait_for_log("Cluster API disabled");
-    worker.signal("TERM");
+    worker.terminate();
     worker.wait_for_clean_exit();
 }
 

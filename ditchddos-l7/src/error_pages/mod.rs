@@ -5,7 +5,7 @@ use crate::config::{DitchConfig, ErrorPageConfig};
 use crate::metrics::DomainMetrics;
 use crate::server::handler::{ReqBody, RespBody, empty_response_body, full_response_body};
 use crate::server::metadata::RequestContext;
-use crate::server::runtime::ConfigRuntime;
+use crate::server::runtime::RuntimeHandle;
 use arc_swap::ArcSwapOption;
 use http::header::{
     ACCEPT_LANGUAGE, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue,
@@ -51,7 +51,7 @@ pub(crate) fn rejection_ray_id(resp: &Response<RespBody>) -> Option<RayId> {
 
 /// What rendering needs after the proxy has consumed the request and its context.
 pub(crate) struct PageRequest {
-    runtime: Arc<ConfigRuntime>,
+    runtime: RuntimeHandle,
     domain_index: usize,
     client_ip: IpAddr,
     version: Version,
@@ -63,7 +63,7 @@ pub(crate) struct PageRequest {
 impl PageRequest {
     pub(crate) fn capture(req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Self> {
         Some(Self {
-            runtime: Arc::clone(ctx.runtime()),
+            runtime: ctx.runtime().clone(),
             domain_index: ctx.domain_index()?,
             client_ip: ctx.client_ip(),
             version: req.version(),

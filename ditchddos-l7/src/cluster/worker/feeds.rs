@@ -1,4 +1,5 @@
 use super::ApiState;
+use crate::config::SyncScope;
 use crate::server::admin::{Refusal, read_body};
 use http::StatusCode;
 use hyper::body::Incoming;
@@ -16,6 +17,7 @@ impl ApiState {
         &self,
         name: &str,
     ) -> Result<Vec<crate::feeds::RunSummary>, Refusal> {
+        self.takes(SyncScope::SetsFeeds)?;
         self.feeds()?
             .update_now(Some(name))
             .await
@@ -26,6 +28,7 @@ impl ApiState {
         &self,
         name: &str,
     ) -> Result<crate::feeds::RunRecord, Refusal> {
+        self.takes(SyncScope::SetsFeeds)?;
         self.feeds()?
             .apply_held(name)
             .await
@@ -36,6 +39,7 @@ impl ApiState {
         &self,
         body: Incoming,
     ) -> Result<crate::feeds::CountriesReport, Refusal> {
+        self.takes(SyncScope::SetsGeoAsn)?;
         let bytes = read_body(body, 64 * 1024).await?;
         let codes: Vec<String> = if bytes.is_empty() {
             Vec::new()
@@ -53,6 +57,7 @@ impl ApiState {
         &self,
         body: Incoming,
     ) -> Result<crate::feeds::AsnsReport, Refusal> {
+        self.takes(SyncScope::SetsGeoAsn)?;
         let bytes = read_body(body, 64 * 1024).await?;
         let numbers: Vec<String> = if bytes.is_empty() {
             Vec::new()
@@ -70,6 +75,7 @@ impl ApiState {
         &self,
         name: &str,
     ) -> Result<crate::feeds::RunRecord, Refusal> {
+        self.takes(SyncScope::SetsGeoAsn)?;
         self.feeds()?
             .apply_held_asn(name)
             .await
@@ -80,6 +86,7 @@ impl ApiState {
         &self,
         iso: &str,
     ) -> Result<crate::feeds::RunRecord, Refusal> {
+        self.takes(SyncScope::SetsGeoAsn)?;
         self.feeds()?
             .apply_held_country(iso)
             .await

@@ -57,6 +57,16 @@ pub(super) struct ThreatSettingsView {
     sniffcat_key_set: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AdaptiveSettings {
+    adaptive: crate::config::AdaptiveConfig,
+    repeat_bans: crate::config::RepeatBansConfig,
+    /// Left as it is when absent, as clients from before it existed do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pentest_guard: Option<crate::config::PentestGuardConfig>,
+}
+
 pub(super) fn settings_view(config: &ThreatsConfig) -> ThreatSettingsView {
     ThreatSettingsView {
         report_enabled: config.report_enabled,
@@ -95,6 +105,32 @@ impl Panel {
             .map_err(Refusal::unprocessable)?;
         self.edit_config(move |config| {
             config.scan_protection = update;
+            Ok(())
+        })
+        .await?;
+        Ok(update)
+    }
+
+    pub(super) async fn update_adaptive(
+        &self,
+        update: AdaptiveSettings,
+    ) -> Result<AdaptiveSettings, Refusal> {
+        update
+            .adaptive
+            .validate("adaptive")
+            .and_then(|()| update.repeat_bans.validate("repeat_bans"))
+            .and_then(|()| {
+                update
+                    .pentest_guard
+                    .map_or(Ok(()), |guard| guard.validate("pentest_guard"))
+            })
+            .map_err(Refusal::unprocessable)?;
+        self.edit_config(move |config| {
+            config.adaptive = update.adaptive;
+            config.repeat_bans = update.repeat_bans;
+            if let Some(guard) = update.pentest_guard {
+                config.pentest_guard = guard;
+            }
             Ok(())
         })
         .await?;
@@ -181,6 +217,8 @@ impl Panel {
             ));
         }
 
+        // Held from read to reload, so that two promotions keep each other's addresses.
+        let _serialized = self.blocklist_edits.lock().await;
         let name = format!("{LOCAL_BLOCKLIST}.cidr");
         let read_name = name.clone();
         let existing = self

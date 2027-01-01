@@ -19,6 +19,8 @@ const LEVELS = {
   },
 };
 
+const ADAPTIVE = { low: "observe", high: "enforce" };
+
 const plain = (rule, wanted) => {
   const { action, ban_secs: banSecs, challenge } = actionOf(rule ?? "pass");
   return action === wanted && !banSecs && !challenge;
@@ -36,9 +38,18 @@ export function currentLevel(waf) {
   return "custom";
 }
 
-function apply(waf, name) {
+export const LEVEL_CHOICES = [["low", t("Low")], ["medium", t("Medium")], ["high", t("High")]];
+export const levelName = (level) => LEVEL_CHOICES.find(([value]) => value === level)?.[1] ?? t("Custom");
+
+export function applyLevel(waf, name) {
   Object.assign(waf.anti_bot, LEVELS[name].bots);
   Object.assign(waf.rate_limit, LEVELS[name].rate);
+  // Medium follows the global setting, and none of this decides which level is shown.
+  for (const guard of ["adaptive", "pentest_guard"]) {
+    waf[guard] ??= {};
+    if (ADAPTIVE[name]) waf[guard].mode = ADAPTIVE[name];
+    else delete waf[guard].mode;
+  }
 }
 
 // One choice for how strict the domain is, in place of a dozen rules; changing a rule afterwards
@@ -82,7 +93,7 @@ export function securityLevel(domain, touch, context) {
             "data-level": value,
             "aria-checked": value === current ? "true" : "false",
             onclick: () => {
-              apply(waf, value);
+              applyLevel(waf, value);
               touch();
               context.redraw();
             },
@@ -94,7 +105,6 @@ export function securityLevel(domain, touch, context) {
     ),
     el(
       "p.hint.level-attack",
-      icon("bx-error"),
       t("Under attack right now? Turn on Under Attack mode on the overview: every visitor gets a challenge first."),
       " ",
       el("a", { href: domainHref(domain.domain, "overview") }, t("Open overview")),

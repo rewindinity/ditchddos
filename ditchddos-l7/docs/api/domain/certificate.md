@@ -103,7 +103,8 @@ Orders a new certificate now, on the node that orders and on every worker that h
 ```
 
 Let's Encrypt rate limits apply; a failed order shows in `error` and in `last_error`. Errors: `404`
-no such domain; `422` the domain uses a custom certificate.
+no such domain; `409` an order of this domain asked for here is still running; `422` the domain uses a
+custom certificate.
 
 ## `PUT /api/domains/{name}/tls`
 
@@ -123,5 +124,6 @@ Changes the renewal policy or worker sync of a domain without sending the whole 
 { "auto_renew": true, "renew_before_days": 14 }
 ```
 
-Reply: the body of `GET /api/tls`. Errors: `422` a renewal setting on a custom certificate,
+Reply: the body of `GET /api/tls`; a caller limited to some domains gets only `domains` with this
+domain's entry. Errors: `422` a renewal setting on a custom certificate,
 `sync_to_workers` on an ACME one or on files outside `certs/custom/`, or days out of range.

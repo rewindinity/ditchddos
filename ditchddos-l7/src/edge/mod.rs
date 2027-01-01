@@ -13,7 +13,7 @@ use crate::ipset::IpSetManager;
 use crate::metrics::metrics;
 use crate::server::handler::{ReqBody, RespBody, empty_response_body};
 use crate::server::metadata::RequestContext;
-use crate::waf::{RequestPath, WafDecision, WafVerdict, rejection_response};
+use crate::waf::{WafDecision, WafVerdict, normalized_path, rejection_response};
 use arc_swap::ArcSwapOption;
 use cors::{CorsPolicy, CorsRequest};
 use headers::{HeaderPolicy, Matched, Var, Vars};
@@ -168,7 +168,7 @@ impl Edge {
         })?;
 
         let path = if domain.needs_path {
-            RequestPath::parse(req.uri()).normalized.into_owned()
+            normalized_path(req.uri()).into_owned()
         } else {
             String::new()
         };
@@ -419,6 +419,13 @@ impl EdgeRequest {
             }
         }
         resp
+    }
+}
+
+/// Attaches `from`'s request header rules to a request made on its behalf.
+pub(crate) fn copy_rewrite<A, B>(from: &Request<A>, to: &mut Request<B>) {
+    if let Some(rewrite) = from.extensions().get::<RequestRewrite>() {
+        to.extensions_mut().insert(rewrite.clone());
     }
 }
 

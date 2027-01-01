@@ -135,6 +135,10 @@ pub struct DomainWafConfig {
     pub rate_limit: RateLimitConfig,
     #[serde(skip_serializing_if = "ScanProtectionOverride::is_empty")]
     pub scan_protection: ScanProtectionOverride,
+    #[serde(skip_serializing_if = "crate::config::AdaptiveOverride::is_empty")]
+    pub adaptive: crate::config::AdaptiveOverride,
+    #[serde(skip_serializing_if = "crate::config::PentestGuardOverride::is_empty")]
+    pub pentest_guard: crate::config::PentestGuardOverride,
     #[serde(skip_serializing_if = "crate::config::UnderAttackOverride::is_empty")]
     pub under_attack: crate::config::UnderAttackOverride,
     /// Set only in the configuration the request path sees while the mode is on for the domain.
@@ -150,12 +154,18 @@ pub struct DomainWafConfig {
     /// API paths, their contract, authentication and limits per caller.
     #[serde(skip_serializing_if = "crate::config::ApiConfig::is_default")]
     pub api: crate::config::ApiConfig,
+    /// What one GraphQL request may ask for.
+    #[serde(skip_serializing_if = "crate::config::GraphqlConfig::is_default")]
+    pub graphql: crate::config::GraphqlConfig,
     /// The OWASP CRS subset with anomaly scoring.
     #[serde(skip_serializing_if = "crate::config::CrsConfig::is_default")]
     pub crs: crate::config::CrsConfig,
     /// Made-up answers that keep scanners and AI crawlers busy instead of refusing them.
     #[serde(skip_serializing_if = "DecoyConfig::is_default")]
     pub decoys: DecoyConfig,
+    /// Failed sign-ins, counted by account and by client from what the backend answers.
+    #[serde(skip_serializing_if = "crate::config::LoginConfig::is_default")]
+    pub login: crate::config::LoginConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -279,13 +289,17 @@ impl Default for DomainWafConfig {
             path_filter: PathFilterConfig::default(),
             rate_limit: RateLimitConfig::default(),
             scan_protection: ScanProtectionOverride::default(),
+            adaptive: crate::config::AdaptiveOverride::default(),
+            pentest_guard: crate::config::PentestGuardOverride::default(),
             under_attack: crate::config::UnderAttackOverride::default(),
             active_under_attack: None,
             paused: false,
             auto_signatures: AutoSignatureConfig::default(),
             api: crate::config::ApiConfig::default(),
+            graphql: crate::config::GraphqlConfig::default(),
             crs: crate::config::CrsConfig::default(),
             decoys: DecoyConfig::default(),
+            login: crate::config::LoginConfig::default(),
         }
     }
 }
@@ -372,7 +386,7 @@ impl Default for AntiBotConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PathMatchType {
     Exact,
@@ -513,11 +527,87 @@ pub struct PathRateLimitRule {
     pub id: String,
     pub match_type: PathMatchType,
     pub pattern: String,
+    /// What requests are counted by.
+    #[serde(default, skip_serializing_if = "RateLimitKey::is_client_ip")]
+    pub key: RateLimitKey,
     pub window_secs: u64,
     pub soft_limit_requests: u64,
     pub soft_limit_action: RuleAction,
     pub hard_limit_requests: u64,
+    /// Used with `client_ip` only: over the hard limit of another key requests are refused and
+    /// nobody is banned, since one address may stand for many clients of that key.
     pub hard_limit_ban_secs: u64,
+}
+
+/// Written as `client_ip`, `network`, `asn`, `ja4`, `http2_fingerprint`, `cookie:NAME` or
+/// `header:NAME`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum RateLimitKey {
+    #[default]
+    ClientIp,
+    /// The /24 of an IPv4 client or the /48 of an IPv6 one.
+    Network,
+    /// The AS number, from the ASN sets that are loaded.
+    Asn,
+    Ja4,
+    Http2Fingerprint,
+    Cookie(String),
+    Header(http::HeaderName),
+}
+
+impl RateLimitKey {
+    #[must_use]
+    pub const fn is_client_ip(&self) -> bool {
+        matches!(self, Self::ClientIp)
+    }
+}
+
+impl TryFrom<String> for RateLimitKey {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<Self, String> {
+        Ok(match raw.as_str() {
+            "client_ip" => Self::ClientIp,
+            "network" => Self::Network,
+            "asn" => Self::Asn,
+            "ja4" => Self::Ja4,
+            "http2_fingerprint" => Self::Http2Fingerprint,
+            other => match other.split_once(':') {
+                Some(("cookie", name))
+                    if !name.is_empty()
+                        && !name.contains(['=', ';', ',', ' '])
+                        && !name.contains(char::is_control) =>
+                {
+                    Self::Cookie(name.to_owned())
+                }
+                Some(("header", name)) => Self::Header(
+                    http::HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes())
+                        .map_err(|_| format!("`{name}` is not a header name"))?,
+                ),
+                _ => {
+                    return Err(format!(
+                        "`{other}` is not a rate limit key: use client_ip, network, asn, ja4, \
+                         http2_fingerprint, cookie:NAME or header:NAME"
+                    ));
+                }
+            },
+        })
+    }
+}
+
+impl From<RateLimitKey> for String {
+    fn from(key: RateLimitKey) -> Self {
+        match key {
+            RateLimitKey::ClientIp => "client_ip".to_owned(),
+            RateLimitKey::Network => "network".to_owned(),
+            RateLimitKey::Asn => "asn".to_owned(),
+            RateLimitKey::Ja4 => "ja4".to_owned(),
+            RateLimitKey::Http2Fingerprint => "http2_fingerprint".to_owned(),
+            RateLimitKey::Cookie(name) => format!("cookie:{name}"),
+            RateLimitKey::Header(name) => format!("header:{name}"),
+        }
+    }
 }
 
 impl Default for RateLimitConfig {

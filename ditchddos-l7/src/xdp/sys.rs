@@ -15,8 +15,10 @@ const BPF_PROG_TEST_RUN: libc::c_int = 10;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
 const BPF_MAP_LOOKUP_BATCH: libc::c_int = 24;
 
+pub(super) const BPF_MAP_TYPE_HASH: u32 = 1;
 pub(super) const BPF_MAP_TYPE_ARRAY: u32 = 2;
 pub(super) const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
+pub(super) const BPF_MAP_TYPE_LRU_PERCPU_HASH: u32 = 10;
 pub(super) const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 pub(super) const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
 pub(super) const BPF_MAP_TYPE_ARRAY_OF_MAPS: u32 = 12;
@@ -337,7 +339,11 @@ impl Map {
     /// the first key if an LRU eviction removes the one it was given.
     pub(super) fn for_each(&self, mut visit: impl FnMut(&[u8], &[u8])) -> io::Result<()> {
         let key_size = self.info.key_size as usize;
-        let value_size = self.info.value_size as usize;
+        let value_size = if self.info.map_type == BPF_MAP_TYPE_LRU_PERCPU_HASH {
+            (self.info.value_size as usize).next_multiple_of(8) * possible_cpus()?
+        } else {
+            self.info.value_size as usize
+        };
         let mut keys = vec![0u8; BATCH_ENTRIES * key_size];
         let mut values = vec![0u8; BATCH_ENTRIES * value_size];
         // Hash maps keep a 4-byte bucket here, but arrays and LPM tries keep the last key, which
@@ -364,8 +370,9 @@ impl Map {
                 elem_flags: 0,
                 flags: 0,
             };
-            // SAFETY: `keys` and `values` hold `count` entries of the map's sizes, and both cursor
-            // buffers hold a whole key as well as a bucket number.
+            // SAFETY: `keys` and `values` hold `count` entries of the map's sizes, a value for each
+            // possible CPU in a per-CPU map, and both cursor buffers hold a whole key as well as a
+            // bucket number.
             let finished = match unsafe { bpf(BPF_MAP_LOOKUP_BATCH, &mut attr) } {
                 Ok(_) => false,
                 Err(err) if err.raw_os_error() == Some(libc::ENOENT) => true,
@@ -636,6 +643,43 @@ pub(super) fn addressed_interfaces() -> Vec<String> {
         libc::freeifaddrs(list);
     }
     names
+}
+
+/// Every address of this host's interfaces, loopback included.
+pub(super) fn interface_addresses() -> Vec<std::net::IpAddr> {
+    let mut addresses = Vec::new();
+    // SAFETY: as in `addressed_interfaces`; an address of a family is read as that family's
+    // `sockaddr`, which is what the kernel stored.
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&raw mut list) != 0 {
+            return addresses;
+        }
+        let mut cursor = list;
+        while !cursor.is_null() {
+            let entry = &*cursor;
+            if !entry.ifa_addr.is_null() {
+                match i32::from((*entry.ifa_addr).sa_family) {
+                    libc::AF_INET => {
+                        let address: libc::sockaddr_in =
+                            std::ptr::read_unaligned(entry.ifa_addr.cast());
+                        addresses.push(std::net::IpAddr::from(
+                            address.sin_addr.s_addr.to_ne_bytes(),
+                        ));
+                    }
+                    libc::AF_INET6 => {
+                        let address: libc::sockaddr_in6 =
+                            std::ptr::read_unaligned(entry.ifa_addr.cast());
+                        addresses.push(std::net::IpAddr::from(address.sin6_addr.s6_addr));
+                    }
+                    _ => {}
+                }
+            }
+            cursor = entry.ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    addresses
 }
 
 /// The index stands in for an interface that went away since it was attached.

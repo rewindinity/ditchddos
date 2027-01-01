@@ -8,12 +8,13 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-static BUILTIN_TARGETS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    include_str!("lfi_targets.txt")
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect()
-});
+static BUILTIN_TARGETS: LazyLock<HashSet<&'static str, foldhash::fast::RandomState>> =
+    LazyLock::new(|| {
+        include_str!("lfi_targets.txt")
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect()
+    });
 
 static BUILTIN_MAX_LEN: LazyLock<usize> = LazyLock::new(|| {
     BUILTIN_TARGETS
@@ -270,6 +271,16 @@ fn scan_decoded(raw: &[u8], placement: Placement, targets: &LfiTargets) -> Optio
         let path = path.to_ascii_lowercase();
         return (targets.contains(&path) || is_structural_target(&path)).then_some(LfiRule::Target);
     }
+    if placement == Placement::Value
+        && let Some(name) = simple_name(raw)
+    {
+        return super::path::is_sensitive_segment(name.trim_end_matches('.'))
+            .then_some(LfiRule::Target);
+    }
+    analyse(raw, placement, targets)
+}
+
+fn analyse(raw: &[u8], placement: Placement, targets: &LfiTargets) -> Option<LfiRule> {
     let analysis = Analysis::new(raw);
     if analysis.wrapper {
         return Some(LfiRule::Wrapper);
@@ -313,29 +324,116 @@ pub(crate) fn cookie_fields(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> 
 /// Text fields of a `multipart/form-data` body. File parts are skipped: their content is data, not
 /// a parameter. A part is a file only when its Content-Disposition carries a `filename` or
 /// `filename*` parameter, as backends decide. A part cut off by the inspection limit is scanned as
-/// far as it goes, and one whose header block has no end is scanned whole.
+/// far as it goes, and one whose header block has no end is scanned whole. A part marked as base64
+/// gives its decoded text as well, since backends such as Django decode it.
 pub(crate) fn multipart_fields<'a>(
     body: &'a [u8],
     boundary: &str,
-) -> impl Iterator<Item = &'a [u8]> + 'a {
-    let delimiter = format!("--{boundary}").into_bytes();
-    let parts: Vec<&'a [u8]> = split_on(body, &delimiter).skip(1).collect::<Vec<_>>();
-    parts.into_iter().filter_map(|part| {
+) -> impl Iterator<Item = Cow<'a, [u8]>> + 'a {
+    multipart_parts(body, format!("--{boundary}").as_bytes())
+        .filter(|part| !part.is_file())
+        .flat_map(|part| {
+            let decoded = part.decoded().map(Cow::Owned);
+            [Some(Cow::Borrowed(part.value)), decoded]
+        })
+        .flatten()
+}
+
+pub(crate) struct Part<'a> {
+    /// Empty when the header block has no end; `value` then holds the whole part.
+    head: &'a [u8],
+    pub(crate) value: &'a [u8],
+}
+
+/// The parts of a multipart body between its delimiters, `--` and the boundary.
+pub(crate) fn multipart_parts<'a>(
+    body: &'a [u8],
+    delimiter: &[u8],
+) -> impl Iterator<Item = Part<'a>> + use<'a> {
+    let parts: Vec<&'a [u8]> = split_on(body, delimiter).skip(1).collect();
+    parts.into_iter().map(|part| {
         let part = part
             .strip_prefix(b"\r\n")
             .or_else(|| part.strip_prefix(b"\n"))
             .unwrap_or(part);
         let Some((head_end, value_start)) = header_block_end(part) else {
-            return Some(part);
+            return Part {
+                head: &[],
+                value: part,
+            };
         };
         let value = &part[value_start..];
-        (!is_file_part(&part[..head_end])).then(|| {
-            value
+        Part {
+            head: &part[..head_end],
+            value: value
                 .strip_suffix(b"\r\n")
                 .or_else(|| value.strip_suffix(b"\n"))
-                .unwrap_or(value)
-        })
+                .unwrap_or(value),
+        }
     })
+}
+
+impl Part<'_> {
+    pub(crate) fn is_file(&self) -> bool {
+        is_file_part(self.head)
+    }
+
+    fn header<'h>(&'h self, wanted: &'h str) -> impl Iterator<Item = Cow<'h, str>> {
+        self.head
+            .split(|&byte| byte == b'\n')
+            .filter_map(move |line| {
+                let colon = line.iter().position(|&byte| byte == b':')?;
+                line[..colon]
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(wanted.as_bytes())
+                    .then(|| String::from_utf8_lossy(line[colon + 1..].trim_ascii()))
+            })
+    }
+
+    /// Every name the part gives its field; more than one only in a header made to confuse.
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.header("content-disposition")
+            .flat_map(|value| {
+                header_parameters(&value)
+                    .skip(1)
+                    .filter_map(|parameter| {
+                        let (name, value) = parameter.split_once('=')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("name")
+                            .then(|| value.trim().trim_matches('"').to_owned())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The value of a part marked as base64, read past what is not base64.
+    pub(crate) fn decoded(&self) -> Option<Vec<u8>> {
+        use base64::Engine as _;
+        use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+        const LENIENT: GeneralPurpose = GeneralPurpose::new(
+            &base64::alphabet::STANDARD,
+            GeneralPurposeConfig::new()
+                .with_decode_allow_trailing_bits(true)
+                .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+        );
+        if !self
+            .header("content-transfer-encoding")
+            .any(|coding| coding.eq_ignore_ascii_case("base64"))
+        {
+            return None;
+        }
+        let mut digits: Vec<u8> = self
+            .value
+            .iter()
+            .copied()
+            .filter(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+            .collect();
+        if digits.len() % 4 == 1 {
+            digits.pop();
+        }
+        LENIENT.decode(digits).ok()
+    }
 }
 
 /// Where a part's headers end, at the first empty line. Backends such as PHP accept lines that end
@@ -408,7 +506,7 @@ pub fn scan_cookies(headers: &HeaderMap, targets: &LfiTargets) -> Option<LfiRule
 #[cfg(test)]
 #[must_use]
 pub fn scan_multipart(body: &[u8], boundary: &str, targets: &LfiTargets) -> Option<LfiRule> {
-    multipart_fields(body, boundary).find_map(|value| scan(value, Placement::Value, targets))
+    multipart_fields(body, boundary).find_map(|value| scan(&value, Placement::Value, targets))
 }
 
 /// At most this many boundaries are tried per body. The ones common parsers pick come first, so a
@@ -480,10 +578,9 @@ fn split_on<'a>(haystack: &'a [u8], needle: &[u8]) -> impl Iterator<Item = &'a [
     })
 }
 
+/// Linear in both lengths, as the client chooses the needle when it is a multipart boundary.
 pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 /// A path with nothing to decode, no dot segments and no roots can only be a target as a whole.
@@ -504,14 +601,35 @@ fn simple_path(raw: &[u8]) -> Option<&str> {
 }
 
 fn has_hex_prefix(raw: &[u8]) -> bool {
-    raw.windows(2).any(|pair| pair.eq_ignore_ascii_case(b"0x"))
+    raw.windows(2)
+        .any(|pair| pair[0] == b'0' && pair[1] | 0x20 == b'x')
 }
 
 /// Nothing to decode and nothing that could separate, climb or name a scheme: most parameters.
 fn is_plain(raw: &[u8]) -> bool {
-    raw.iter()
-        .all(|&byte| byte.is_ascii() && !matches!(byte, b'%' | b'/' | b'\\' | b'.' | b':' | b'\0'))
-        && !has_hex_prefix(raw)
+    const PLAIN: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut byte = 1;
+        while byte < 128 {
+            table[byte] = !matches!(byte as u8, b'%' | b'/' | b'\\' | b'.' | b':');
+            byte += 1;
+        }
+        table
+    };
+    raw.iter().all(|&byte| PLAIN[usize::from(byte)]) && !has_hex_prefix(raw)
+}
+
+/// A value of names and single dots, such as a version, a JWT or a file name. With no separator,
+/// escape, scheme or `..` in it, all it can name is one file.
+fn simple_name(raw: &[u8]) -> Option<&str> {
+    let simple = raw.len() <= MAX_FS_NAME_BYTES
+        && raw.iter().enumerate().all(|(index, &byte)| match byte {
+            b'.' => raw.get(index + 1) != Some(&b'.'),
+            b'_' | b'-' => true,
+            _ => byte.is_ascii_alphanumeric(),
+        })
+        && !has_hex_prefix(raw);
+    simple.then(|| std::str::from_utf8(raw).ok())?
 }
 
 /// For includes that decode their argument first: `Li4vLi4v` is `../../`, `L2V0Yy9wYXNzd2Q=` is
@@ -943,6 +1061,66 @@ mod tests {
         scan(raw.as_bytes(), Placement::Path, &LfiTargets::default())
     }
 
+    /// The short cuts must decide exactly as the full analysis would.
+    #[test]
+    fn short_cuts_agree_with_the_analysis() {
+        const PIECES: &[&str] = &[
+            ".",
+            ".",
+            "..",
+            "-",
+            "_",
+            "a",
+            "Z9",
+            "0x2e",
+            "0X",
+            "0",
+            "x",
+            "env",
+            ".env",
+            ".git",
+            "wp-config",
+            ".php",
+            ".bak",
+            "sess_ab",
+            "tmp",
+            "etc",
+            "passwd",
+            "/",
+            "\\",
+            "%2e",
+            ":",
+            "~",
+            " ",
+            "boot.ini",
+            "proc",
+            "data:",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ];
+        let targets = LfiTargets::with_extra(["secret/one.txt"]);
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % bound as u64).expect("small")
+        };
+        let mut found = 0;
+        for _ in 0..40_000 {
+            // Mostly from the harmless pieces, so that the short cuts are what is tested.
+            let pool = if next(4) == 0 { PIECES.len() } else { 21 };
+            let raw: String = (0..=next(7)).map(|_| PIECES[next(pool)]).collect();
+            let short = scan_decoded(raw.as_bytes(), Placement::Value, &targets);
+            assert_eq!(
+                short,
+                analyse(raw.as_bytes(), Placement::Value, &targets),
+                "{raw}"
+            );
+            found += usize::from(short.is_some());
+        }
+        assert!(found > 200, "the pieces must also make attacks: {found}");
+    }
+
     #[test]
     fn absolute_targets_need_no_traversal() {
         for raw in [
@@ -1135,6 +1313,36 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(COOKIE, "theme=dark; tpl=../../etc/passwd".parse().unwrap());
         assert_eq!(scan_cookies(&headers, &targets), Some(LfiRule::Target));
+    }
+
+    #[test]
+    fn a_base64_part_is_scanned_as_sent_and_decoded() {
+        let targets = LfiTargets::default();
+        let body = |value: &str| {
+            format!(
+                "--b\r\nContent-Disposition: form-data; name=\"tpl\"\r\nContent-Transfer-Encoding: BASE64\r\n\r\n{value}\r\n--b--\r\n"
+            )
+        };
+        for value in ["L2V0Yy9wYXNzd2Q=", "L2V0Yy9w\r\nYXNzd2Q", "/etc/passwd"] {
+            assert_eq!(
+                scan_multipart(body(value).as_bytes(), "b", &targets),
+                Some(LfiRule::Target),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            scan_multipart(body("aGVsbG8=").as_bytes(), "b", &targets),
+            None
+        );
+    }
+
+    #[test]
+    fn a_long_boundary_costs_no_more_than_a_short_one() {
+        let body = vec![b'a'; 1 << 20];
+        let boundary = format!("{}b{}", "a".repeat(35_000), "a".repeat(35_000));
+        let started = std::time::Instant::now();
+        assert!(find(&body, boundary.as_bytes()).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

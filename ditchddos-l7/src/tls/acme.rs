@@ -12,6 +12,7 @@ use crate::tls::cert::{
 use crate::tls::crypto_provider;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -402,7 +403,12 @@ impl AcmeManager {
         self.reconcile_notify.notify_one();
     }
 
-    pub async fn reconcile_once(&self) -> AcmeReconcileReport {
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn reconcile_once(&self) -> BoxFuture<'_, AcmeReconcileReport> {
+        Box::pin(self.reconcile())
+    }
+
+    async fn reconcile(&self) -> AcmeReconcileReport {
         let _guard = self.reconcile_lock.lock().await;
         let cfg = self.config_engine.snapshot();
         if !self.panel_only {
@@ -695,7 +701,16 @@ impl AcmeManager {
     }
 
     /// Orders a certificate now, whatever the schedule, the backoff or `auto_renew` say.
-    pub async fn renew_now(&self, raw_domain: &str) -> Result<RenewalStatus, AcmeError> {
+    ///
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn renew_now<'a>(
+        &'a self,
+        raw_domain: &'a str,
+    ) -> BoxFuture<'a, Result<RenewalStatus, AcmeError>> {
+        Box::pin(self.renew(raw_domain))
+    }
+
+    async fn renew(&self, raw_domain: &str) -> Result<RenewalStatus, AcmeError> {
         let _guard = self.reconcile_lock.lock().await;
         let cfg = self.config_engine.snapshot();
         let domain = normalize_domain(raw_domain).into_owned();
@@ -747,7 +762,15 @@ impl AcmeManager {
         }
     }
 
-    pub async fn run_renewal_worker(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn run_renewal_worker(
+        self: Arc<Self>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> BoxFuture<'static, ()> {
+        Box::pin(self.renew_until_shutdown(shutdown_rx))
+    }
+
+    async fn renew_until_shutdown(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
         loop {
             let report = self.reconcile_once().await;
             debug!(?report, "Completed an ACME certificate check");

@@ -14,7 +14,7 @@ use serde_json::json;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use tokio_postgres::Client;
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(6);
@@ -191,6 +191,14 @@ pub(super) struct Analytics {
     domains: Vec<DomainTotals>,
     nodes: Vec<NodeTotals>,
     top: std::collections::BTreeMap<&'static str, Vec<TopEntry>>,
+    /// Requests from addresses no country set held when they were recorded.
+    unlocated: Unlocated,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub(super) struct Unlocated {
+    count: i64,
+    stopped: i64,
 }
 
 const TOP_NAMES: [&str; 8] = [
@@ -205,7 +213,9 @@ const TOP_NAMES: [&str; 8] = [
 ];
 
 /// Every top list in one scan of the logs. `GROUPING()` has one bit per column, set for the columns
-/// a row is not grouped by, so each row's list is the one bit left clear.
+/// a row is not grouped by, so each row's list is the one bit left clear. The countries, list 127,
+/// come whole: the panel draws them on a map. Theirs is also the only list to keep its null key, the
+/// requests without a country.
 const TOP_QUERY: &str = r#"
     SELECT list, key, total, stopped FROM (
         SELECT list, key, total, stopped,
@@ -227,15 +237,19 @@ const TOP_QUERY: &str = r#"
             GROUP BY GROUPING SETS ((country_code), (asn), (client), (url_path),
                                     (matched_rule_id), (status), (action_taken), (key_exchange))
         ) AS grouped
-        WHERE key IS NOT NULL
+        WHERE key IS NOT NULL OR list = 127
     ) AS ranked
-    WHERE rank <= 10
+    WHERE rank <= CASE list WHEN 127 THEN 250 ELSE 10 END
     ORDER BY list, rank
 "#;
 
 fn top_entries(
     rows: &[tokio_postgres::Row],
-) -> std::collections::BTreeMap<&'static str, Vec<TopEntry>> {
+) -> (
+    std::collections::BTreeMap<&'static str, Vec<TopEntry>>,
+    Unlocated,
+) {
+    let mut unlocated = Unlocated::default();
     let mut top: std::collections::BTreeMap<&'static str, Vec<TopEntry>> =
         TOP_NAMES.iter().map(|name| (*name, Vec::new())).collect();
     for row in rows {
@@ -244,16 +258,23 @@ fn top_entries(
         if grouped.count_ones() != 1 {
             continue;
         }
+        let Some(key) = row.get(1) else {
+            unlocated = Unlocated {
+                count: row.get(2),
+                stopped: row.get(3),
+            };
+            continue;
+        };
         let index = TOP_NAMES.len() - 1 - grouped.trailing_zeros() as usize;
         if let Some(entries) = top.get_mut(TOP_NAMES[index]) {
             entries.push(TopEntry {
-                key: row.get(1),
+                key,
                 count: row.get(2),
                 stopped: row.get(3),
             });
         }
     }
-    top
+    (top, unlocated)
 }
 
 /// About 100 to 300 points whatever the window, on steps a person reads easily.
@@ -278,6 +299,8 @@ pub(super) struct LogFilter {
     pub(super) asn: Option<String>,
     pub(super) action: Option<String>,
     pub(super) rule: Option<String>,
+    /// Only the last hours, which bounds the search when few rows match.
+    pub(super) hours: Option<i32>,
     pub(super) before_id: Option<i64>,
     pub(super) limit: i64,
 }
@@ -330,11 +353,29 @@ pub(super) fn fill_series(rows: &[(u64, i64, i64)], now: u64) -> Vec<Point> {
         .collect()
 }
 
-/// Reads what the telemetry pipeline stored. One connection is enough for one operator, and the
-/// mutex keeps a slow query from opening a second.
+/// The telemetry writer and the configuration table share the server's connections with these.
+const MAX_CONNECTIONS: usize = 4;
+
+/// Reads what the telemetry pipeline stored. One connection is kept for the next query; others are
+/// opened only while several queries run at once.
 pub(super) struct Stats {
     engine: ConfigEngine,
     connection: Mutex<Option<(String, Client)>>,
+    open: Semaphore,
+}
+
+struct Held<'a> {
+    client: Client,
+    url: String,
+    _open: SemaphorePermit<'a>,
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        &self.client
+    }
 }
 
 impl Stats {
@@ -342,6 +383,7 @@ impl Stats {
         Self {
             engine,
             connection: Mutex::new(None),
+            open: Semaphore::new(MAX_CONNECTIONS),
         }
     }
 
@@ -359,7 +401,12 @@ impl Stats {
 
     /// The connection stays out of its slot until a query succeeds, so that one left in an unknown
     /// state by a timeout is never reused.
-    async fn take_client(&self) -> Result<Client, StatsError> {
+    async fn take_client(&self) -> Result<Held<'_>, StatsError> {
+        let open = tokio::time::timeout(QUERY_TIMEOUT, self.open.acquire())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(StatsError::Timeout)?;
         let url = self
             .engine
             .load()
@@ -367,18 +414,22 @@ impl Stats {
             .map(str::to_owned)
             .ok_or(StatsError::NoDatabase)?;
 
-        match self.connection.lock().await.take() {
-            Some((known, client)) if known == url && !client.is_closed() => Ok(client),
+        let kept = self.connection.lock().await.take();
+        let client = match kept {
+            Some((known, client)) if known == url && !client.is_closed() => client,
             _ => tokio::time::timeout(QUERY_TIMEOUT, Self::connect(&url))
                 .await
-                .map_err(|_| StatsError::Timeout)?,
-        }
+                .map_err(|_| StatsError::Timeout)??,
+        };
+        Ok(Held {
+            client,
+            url,
+            _open: open,
+        })
     }
 
-    async fn keep_client(&self, client: Client) {
-        if let Some(url) = self.engine.load().telemetry_postgres_url() {
-            *self.connection.lock().await = Some((url.to_owned(), client));
-        }
+    async fn keep_client(&self, held: Held<'_>) {
+        *self.connection.lock().await = Some((held.url, held.client));
     }
 
     pub(super) fn source(&self, hours: u32) -> Source {
@@ -430,6 +481,20 @@ impl Stats {
             })
             .collect();
         Ok((summary, fill_series(&rows, unix_secs(SystemTime::now()))))
+    }
+
+    /// Every domain's totals over the last `hours`.
+    pub(super) async fn totals(&self, hours: u32) -> Result<Summary, StatsError> {
+        let sql = self
+            .source(hours)
+            .sql("SELECT {sums} FROM {table} WHERE {time} >= now() - make_interval(hours => $1)");
+        let hours = i32::try_from(hours).unwrap_or(i32::MAX);
+        let client = self.take_client().await?;
+        let row = tokio::time::timeout(QUERY_TIMEOUT, client.query_one(&sql, &[&hours]))
+            .await
+            .map_err(|_| StatsError::Timeout)??;
+        self.keep_client(client).await;
+        Ok(Summary::from_row(&row, 0))
     }
 
     /// The live window of every domain at once, for the small charts beside each one.
@@ -549,6 +614,7 @@ impl Stats {
                 .await
                 .map_err(|_| StatsError::Timeout)??;
         self.keep_client(client).await;
+        let (top, unlocated) = top_entries(&top);
 
         Ok(Analytics {
             bucket_secs: u64::try_from(bucket_secs).unwrap_or(0),
@@ -589,7 +655,8 @@ impl Stats {
                     totals: Summary::from_row(row, 1),
                 })
                 .collect(),
-            top: top_entries(&top),
+            top,
+            unlocated,
         })
     }
 
@@ -608,7 +675,7 @@ impl Stats {
             pattern.push('%');
             pattern
         });
-        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 9] = [
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 10] = [
             &filter.domain,
             &filter.client,
             &path,
@@ -618,6 +685,7 @@ impl Stats {
             &filter.before_id,
             &filter.limit,
             &filter.asn,
+            &filter.hours,
         ];
         let query = client.query(
             r#"SELECT id, "timestamp", node_id, domain, host(client_ip), country_code, method,
@@ -628,10 +696,12 @@ impl Stats {
                  AND ($2::TEXT IS NULL OR client_ip <<= $2::TEXT::INET)
                  AND ($3::TEXT IS NULL OR lower(url_path) LIKE lower($3))
                  AND ($4::TEXT IS NULL OR country_code = $4)
-                 AND ($5::TEXT IS NULL OR action_taken = $5)
+                 AND ($5::TEXT IS NULL OR action_taken = $5
+                      OR ($5 = 'stopped' AND action_taken <> 'pass'))
                  AND ($6::TEXT IS NULL OR matched_rule_id = $6)
                  AND ($7::BIGINT IS NULL OR id < $7)
                  AND ($9::TEXT IS NULL OR asn = $9)
+                 AND ($10::INT IS NULL OR "timestamp" >= now() - make_interval(hours => $10))
                ORDER BY id DESC
                LIMIT $8"#,
             &params,
@@ -722,9 +792,15 @@ impl Panel {
             ),
         };
 
+        let blocked_share = match (&summary, domain) {
+            (Some(summary), None) => self.blocked_share(Some((hours, summary))).await,
+            _ => None,
+        };
+
         json!({
             "hours": hours,
             "bucket_secs": super::stats::BUCKET_SECS,
+            "blocked_share": blocked_share,
             "telemetry": { "mode": mode, "database_configured": database_configured, "store": store },
             "summary": summary,
             "source": self.stats.source(hours),
@@ -810,6 +886,9 @@ impl Panel {
             }),
             action,
             rule: non_empty(query_param(uri, "rule")),
+            hours: query_param(uri, "hours")
+                .and_then(|hours| hours.parse::<i32>().ok())
+                .map(|hours| hours.clamp(1, 8760)),
             before_id: query_param(uri, "before").and_then(|id| id.parse().ok()),
             limit: query_param(uri, "limit")
                 .and_then(|limit| limit.parse().ok())

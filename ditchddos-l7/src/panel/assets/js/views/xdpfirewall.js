@@ -5,6 +5,7 @@ import {
   advanced,
   button,
   confirmDialog,
+  durationInput,
   empty,
   failure,
   field,
@@ -250,7 +251,7 @@ export function hostFirewallSection() {
           t("Pass every rule in every mode, like the trusted networks and the panel's allowed networks.")),
         el(
           "div.field-grid",
-          field(t("Confirmation time (seconds)"), numberInput(draft.confirm_secs, (value) => { draft.confirm_secs = value; }, { min: 1, max: 3600 }),
+          field(t("Confirmation time"), durationInput(draft.confirm_secs, (value) => { draft.confirm_secs = value; }, { min: 1 }),
             t("A stricter change is undone unless you confirm it within this time.")),
         ),
         toggle(managed.on, (value) => { managed.on = value; }, t("Manage the firewall from the panel"),
@@ -408,7 +409,7 @@ export function servicesSection() {
         field(t("New connections per minute"), numberInput(ssh.value.new_per_min, (value) => { ssh.value.new_per_min = value; }, { min: 1 })),
         field(t("Burst"), numberInput(ssh.value.burst, (value) => { ssh.value.burst = value; }, { min: 1 })),
         field(t("Ban after this many excess connections"), numberInput(ssh.value.ban_after, (value) => { ssh.value.ban_after = value; })),
-        field(t("Ban length (seconds)"), numberInput(ssh.value.ban_secs, (value) => { ssh.value.ban_secs = value; })),
+        field(t("Ban length"), durationInput(ssh.value.ban_secs, (value) => { ssh.value.ban_secs = value; })),
       ),
       button(t("Save services"), async () => {
         draft.wireguard = portList(wgPorts.text).map((port) => ({ port, peers: wgPeers.list }));

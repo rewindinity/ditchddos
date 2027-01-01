@@ -102,6 +102,8 @@ The main sections:
 | `listeners`     | Bind addresses, connection limits, trusted proxies and PROXY protocol                           | [configuration](docs/configuration.md)                        |
 | `panel`         | Admin account, panel TLS, who may open it, API tokens, restore points                           | [configuration](docs/configuration.md)                        |
 | `under_attack`  | How Under Attack mode challenges, and when it switches on by itself                             | [Under Attack mode](docs/under-attack.md)                     |
+| `defense`       | How full the link is, escalation, help from the provider, bans shared in a cluster               | [Attack response](docs/attack-response.md)                    |
+| `ha`            | An address shared with other nodes, networks announced by anycast                               | [High availability](docs/high-availability.md)                |
 | `feeds`         | Lists that update themselves, country and ASN sets                                              | [feeds](docs/feeds.md)                                        |
 | `notifications` | Discord, ntfy and e-mail channels, and the attack detection thresholds                          | [configuration](docs/configuration.md)                        |
 | `xdp`           | Presets, lists mirrored into XDP, trusted networks, limits, SYN proxy, firewall                 | [XDP settings](docs/xdp.md)                                   |
@@ -137,6 +139,13 @@ talk to a running node use the control socket there, so they need the same base 
 
 | Command                                                  | What it does                                                                                                      |
 | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `status`                                                 | Whether everything works, the domains, and what needs attention. Always exits zero when it can read the config.   |
+| `doctor`                                                 | Checks configuration, backends, certificates, DNS, XDP and the database; exits non-zero when a part is broken.    |
+| `menu`                                                   | The everyday tasks as a list to choose from.                                                                      |
+| `domain list\|add\|remove`                               | `add NAME TARGET` takes `host:port`, a URL or a directory, and applies it at once.                                |
+| `ban ADDRESS [--for 1h]`, `unban`, `bans`                | Manual bans on the running node, sent to the workers of a panel.                                                  |
+| `panel`                                                  | The panel's address and how to recover the account.                                                               |
+| `reload`                                                 | What `systemctl reload` does, and reports what was refused.                                                       |
 | `check-config`                                           | Runs every check the node would run for its role and exits non-zero on the first error. Writes nothing.           |
 | `setup [--non-interactive …]`                            | Runs the setup in the console, or from flags, and writes `config.json`. `ditchddos setup --help` lists the flags. |
 | `admin reset-password [--password-file F \| --generate]` | Sets a new panel password and revokes API tokens and sessions.                                                    |
@@ -170,6 +179,8 @@ restart.
 | [Configuration reference](docs/configuration.md) | Every section of `config.json`, listeners, IPv6, notifications, panel, domains, base directory |
 | [WAF filters](docs/waf.md)                   | LFI, SQL injection and XSS, User-Agent sets, expression rules, API protection, CRS subset   |
 | [Under Attack mode](docs/under-attack.md)    | Switching, fresh clearances, API paths, known clients, attack signatures                     |
+| [Attack response](docs/attack-response.md)   | Link monitor, carpet bombing, escalation, BGP and provider APIs, shared bans                 |
+| [High availability](docs/high-availability.md) | A shared address with keepalived, anycast over BGP, drain                                  |
 | [Cache rules](docs/cache.md)                 | Rules, keys, TTLs, stale serving, purge, the disk tier                                       |
 | [Feeds](docs/feeds.md)                       | Feed sources and guards, country and ASN sets                                                |
 | [XDP settings](docs/xdp.md)                  | SYN proxy, QUIC validation, host firewall and protocol filters as set from L7               |

@@ -426,7 +426,10 @@ impl SyncedFiles {
 
         let written = if matches!(
             kind,
-            FileKind::Bans | FileKind::UnderAttack | FileKind::Certificate
+            FileKind::Bans
+                | FileKind::UnderAttack
+                | FileKind::Certificate
+                | FileKind::AcmeCertificate
         ) {
             atomic_write_private(&path, bytes)
         } else {
@@ -652,6 +655,20 @@ mod tests {
     }
 
     #[test]
+    fn synced_private_keys_are_readable_by_their_owner_only() {
+        let tmp = TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(tmp.path());
+        layout.ensure_directories().expect("directories");
+        let files = SyncedFiles::new(layout.clone());
+        for kind in [FileKind::Certificate, FileKind::AcmeCertificate] {
+            files
+                .write(kind, "a.example.key", b"-----BEGIN PRIVATE KEY-----")
+                .expect("write");
+            assert_eq!(mode(&kind.dir(&layout).join("a.example.key")), 0o600);
+        }
+    }
+
+    #[test]
     fn replaced_files_create_their_directory_and_clean_up_after_a_failure() {
         let tmp = TempDir::new().expect("tempdir");
         let dir = tmp.path().join("state").join("nested");
@@ -806,13 +823,9 @@ mod tests {
     #[test]
     fn a_feed_sized_list_passes_where_an_upload_would_not() {
         let (_tmp, files) = files();
-        let lines = crate::ipset::MAX_SET_PREFIXES + 1;
-        let mut list = String::with_capacity(lines * 16);
-        for index in 0..lines {
-            let index = u32::try_from(index).expect("fits");
-            let [_, b, c, d] = index.to_be_bytes();
-            list.push_str(&format!("10.{b}.{c}.{d}\n"));
-        }
+        // 254 prefixes a line, so that few lines have to be read and stored.
+        let list = "::1-ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe\n"
+            .repeat(crate::ipset::MAX_SET_PREFIXES / 254 + 1);
         assert_eq!(crate::ipset::cidr_list_prefixes(&list), None);
 
         files

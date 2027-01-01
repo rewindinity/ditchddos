@@ -27,6 +27,8 @@ const SPACING: Duration = Duration::from_secs(1);
 const CLIENT_NAME: &str = concat!("DitchDDoS/", env!("CARGO_PKG_VERSION"));
 const MAX_TEXT_CHARS: usize = 3_000;
 const MAX_SLACK_FIELDS: usize = 10;
+/// Slack refuses the whole message over one longer field.
+const MAX_SLACK_FIELD_CHARS: usize = 2_000;
 /// The documented shape of the generic webhook's body.
 pub const WEBHOOK_PAYLOAD_VERSION: u32 = 1;
 
@@ -57,19 +59,23 @@ fn retry_after(headers: &http::HeaderMap, body: &[u8]) -> Duration {
         .unwrap_or(Duration::ZERO)
 }
 
-pub(crate) async fn deliver(pool: &UpstreamPool, delivery: &Delivery) -> Attempt {
+/// One request with its whole reply, whatever the status.
+pub(crate) async fn exchange(
+    pool: &UpstreamPool,
+    delivery: &Delivery,
+) -> Result<(http::response::Parts, Bytes), String> {
     let (Ok(target), Ok(uri)) = (
         ParsedBackendTarget::parse(&delivery.url),
         delivery.url.parse::<http::Uri>(),
     ) else {
-        return Attempt::Failed(format!("invalid {} URL", delivery.what));
+        return Err(format!("invalid {} URL", delivery.what));
     };
     let (Some(authority), Some(path)) = (
         uri.authority()
             .map(|authority| authority.as_str().to_owned()),
         uri.path_and_query().map(|path| path.as_str().to_owned()),
     ) else {
-        return Attempt::Failed(format!("invalid {} URL", delivery.what));
+        return Err(format!("invalid {} URL", delivery.what));
     };
 
     let exchange = async {
@@ -109,12 +115,18 @@ pub(crate) async fn deliver(pool: &UpstreamPool, delivery: &Delivery) -> Attempt
             return Ok((parts, bytes));
         }
     };
-    let (parts, bytes) = match timeout(REQUEST_TIMEOUT, exchange).await {
-        Ok(Ok(reply)) => reply,
-        Ok(Err(err)) => return Attempt::Retry(Duration::ZERO, err),
-        Err(_) => {
-            return Attempt::Retry(Duration::ZERO, format!("the {} timed out", delivery.what));
-        }
+    timeout(REQUEST_TIMEOUT, exchange)
+        .await
+        .unwrap_or_else(|_| Err(format!("the {} timed out", delivery.what)))
+}
+
+pub(crate) async fn deliver(pool: &UpstreamPool, delivery: &Delivery) -> Attempt {
+    if ParsedBackendTarget::parse(&delivery.url).is_err() {
+        return Attempt::Failed(format!("invalid {} URL", delivery.what));
+    }
+    let (parts, bytes) = match exchange(pool, delivery).await {
+        Ok(reply) => reply,
+        Err(err) => return Attempt::Retry(Duration::ZERO, err),
     };
     let status = parts.status;
     let reason = format!("HTTP {}", status.as_u16());
@@ -143,6 +155,18 @@ fn outbox(kind: &'static str) -> Outbox<Delivery> {
 
 fn clipped(text: &str) -> String {
     text.chars().take(MAX_TEXT_CHARS).collect()
+}
+
+/// At most `most` characters, without half an entity at the end.
+fn clipped_escaped(escaped: &str, most: usize) -> &str {
+    let Some((end, _)) = escaped.char_indices().nth(most) else {
+        return escaped;
+    };
+    let kept = &escaped[..end];
+    match kept.rfind('&') {
+        Some(entity) if !kept[entity..].contains(';') => &kept[..entity],
+        _ => kept,
+    }
 }
 
 /// Slack's mrkdwn treats these three as markup.
@@ -176,7 +200,7 @@ fn slack_payload(config: &SlackConfig, message: &Message) -> Value {
     if !text.is_empty() {
         blocks.push(json!({
             "type": "section",
-            "text": { "type": "mrkdwn", "text": clipped(&slack_escape(&text)) },
+            "text": { "type": "mrkdwn", "text": clipped_escaped(&slack_escape(&text), MAX_TEXT_CHARS) },
         }));
     }
     let fields: Vec<Value> = message
@@ -186,11 +210,14 @@ fn slack_payload(config: &SlackConfig, message: &Message) -> Value {
         .map(|(name, value, _)| {
             json!({
                 "type": "mrkdwn",
-                "text": clipped(&format!(
-                    "*{}*\n{}",
-                    slack_escape(&super::plain(name)),
-                    slack_escape(&super::plain(value))
-                )),
+                "text": clipped_escaped(
+                    &format!(
+                        "*{}*\n{}",
+                        slack_escape(&super::plain(name)),
+                        slack_escape(&super::plain(value))
+                    ),
+                    MAX_SLACK_FIELD_CHARS,
+                ),
             })
         })
         .collect();

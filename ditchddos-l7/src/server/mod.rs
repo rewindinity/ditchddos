@@ -1,15 +1,16 @@
 pub(crate) mod admin;
 pub(crate) mod admin_h3;
 mod connection;
-mod forwarded;
+pub(crate) mod forwarded;
+pub mod h2_fingerprint;
 mod h3_limit;
 pub mod handler;
 mod limits;
 pub(crate) mod live;
 pub(crate) use limits::{ClientDescriptor, client_descriptor, descriptors};
 pub mod metadata;
-mod proxy_protocol;
-mod quic;
+pub(crate) mod proxy_protocol;
+pub(crate) mod quic;
 pub(crate) mod runtime;
 mod tcp;
 
@@ -27,6 +28,7 @@ use crate::under_attack::UnderAttack;
 use crate::waf::{BanSink, NoopBanSink, WafConfigError, WafEngine};
 use crate::xdp::BanBackend;
 use crate::xdp::quic::QuicCidKeys;
+use futures_util::future::BoxFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,6 +93,7 @@ pub struct L7ServerBuilder {
     ban_sink: Option<Arc<dyn BanSink>>,
     detection_bans: Option<BanBackend>,
     handshake_timeout: Duration,
+    send_rate_window: Duration,
     http_bind_override: Option<SocketAddr>,
     https_bind_override: Option<SocketAddr>,
     quic_cids: Option<QuicCidKeys>,
@@ -117,6 +120,7 @@ impl L7ServerBuilder {
             ban_sink: None,
             detection_bans: None,
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+            send_rate_window: connection::SEND_RATE_WINDOW,
             http_bind_override: None,
             https_bind_override: None,
             quic_cids: None,
@@ -150,7 +154,13 @@ impl L7ServerBuilder {
         });
 
         let recorded: Arc<dyn BanSink> = Arc::new(crate::threats::RecordingSink::new(
-            Arc::new(runtime.bans.clone()),
+            Arc::new(crate::bans::repeat::RepeatBanSink::new(
+                Arc::new(crate::defense::shared_bans::SharingSink::new(
+                    Arc::new(runtime.bans.clone()),
+                    runtime.defense.shared_bans().clone(),
+                )),
+                runtime.config_engine.clone(),
+            )),
             runtime.threats.clone(),
         ));
 
@@ -291,6 +301,14 @@ impl L7ServerBuilder {
         self
     }
 
+    /// How much waiting on a client one measure of its reading rate covers. Whole seconds; tests
+    /// shorten it.
+    #[must_use]
+    pub const fn send_rate_window(mut self, window: Duration) -> Self {
+        self.send_rate_window = window;
+        self
+    }
+
     #[must_use]
     pub const fn http_bind(mut self, addr: SocketAddr) -> Self {
         self.http_bind_override = Some(addr);
@@ -303,7 +321,12 @@ impl L7ServerBuilder {
         self
     }
 
-    pub async fn bind_and_spawn(mut self) -> Result<L7Server, ServerError> {
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn bind_and_spawn(self) -> BoxFuture<'static, Result<L7Server, ServerError>> {
+        Box::pin(self.start())
+    }
+
+    async fn start(mut self) -> Result<L7Server, ServerError> {
         let cert_registry = self
             .cert_registry
             .unwrap_or_else(|| Arc::new(CertRegistry::new()));
@@ -338,6 +361,8 @@ impl L7ServerBuilder {
         let telemetry = self.telemetry.unwrap_or_default();
         let detector = AttackDetector::new(self.ip_sets.clone());
         let mut upstreams = UpstreamHealth::default();
+        let waf_engine = self.waf_engine.unwrap_or_default();
+        let streams_waf = waf_engine.clone();
         let (handler, telemetry): (Arc<dyn RequestHandler>, _) = match self.custom_handler {
             // Only the default handler records anything.
             Some(custom) => (custom, Telemetry::default()),
@@ -349,7 +374,7 @@ impl L7ServerBuilder {
                 upstreams = proxy.upstream_health();
                 let default_handler =
                     DefaultL7Handler::with_proxy_and_cache(proxy, response_cache.clone())
-                        .with_waf(self.waf_engine.unwrap_or_default())
+                        .with_waf(waf_engine)
                         .with_error_pages(error_pages)
                         .with_turnstile(self.turnstile.unwrap_or_default())
                         .with_telemetry(telemetry.clone())
@@ -405,6 +430,7 @@ impl L7ServerBuilder {
             resolver: Arc::new(forwarded::ClientResolver::new(self.ip_sets.clone())),
             alt_svc: handler::alt_svc_value(quic_port),
             handshake_timeout: self.handshake_timeout,
+            send_rate_window: self.send_rate_window,
             under_attack: under_attack.clone(),
             runtimes: Arc::default(),
         });
@@ -428,6 +454,13 @@ impl L7ServerBuilder {
         let h3_task = crate::supervise::spawn_critical(
             "HTTP/3 listener",
             quic::run_h3_udp_listener(quic_endpoint, quic_base, shared, shutdown_rx.clone()),
+        );
+
+        let streams_task = crate::streams::spawn(
+            self.config_engine.clone(),
+            streams_waf,
+            self.ip_sets.clone(),
+            shutdown_rx.clone(),
         );
 
         let acme_task = self.acme_manager.as_ref().map(|mgr| {
@@ -457,6 +490,7 @@ impl L7ServerBuilder {
             http_task,
             https_task,
             h3_task,
+            streams_task,
             acme_task,
             quic_cids,
             quic_rotation,
@@ -482,6 +516,7 @@ pub struct L7Server {
     http_task: JoinHandle<()>,
     https_task: JoinHandle<()>,
     h3_task: JoinHandle<()>,
+    streams_task: JoinHandle<()>,
     acme_task: Option<JoinHandle<()>>,
     quic_cids: QuicCidKeys,
     quic_rotation: JoinHandle<()>,
@@ -564,7 +599,12 @@ impl L7Server {
 
     pub async fn shutdown(self) {
         self.initiate_shutdown();
-        let _ = tokio::join!(self.http_task, self.https_task, self.h3_task);
+        let _ = tokio::join!(
+            self.http_task,
+            self.https_task,
+            self.h3_task,
+            self.streams_task
+        );
         self.quic_rotation.abort();
         self.quic_cids.release();
         if let Some(acme_task) = self.acme_task {

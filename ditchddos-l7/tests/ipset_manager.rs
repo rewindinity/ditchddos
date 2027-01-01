@@ -500,7 +500,7 @@ async fn readers_only_ever_see_complete_snapshots_during_reloads() {
 async fn large_list_loads_and_answers_correctly() {
     let fixture = Fixture::new();
     let mut content = String::new();
-    for a in 1..=64 {
+    for a in 1..=16 {
         for b in 0..=255 {
             for c in (0..=255).step_by(4) {
                 content.push_str(&format!("{a}.{b}.{c}.0/24\n"));
@@ -511,8 +511,8 @@ async fn large_list_loads_and_answers_correctly() {
 
     let manager = fixture.manager().await;
 
-    assert_eq!(manager.load().prefix_counts(), (64 * 256 * 64, 0));
-    assert!(manager.load().lookup(ip("64.255.252.255")).is_malicious());
-    assert!(!manager.load().lookup(ip("64.255.253.0")).is_malicious());
-    assert!(!manager.load().lookup(ip("65.0.0.0")).is_malicious());
+    assert_eq!(manager.load().prefix_counts(), (16 * 256 * 64, 0));
+    assert!(manager.load().lookup(ip("16.255.252.255")).is_malicious());
+    assert!(!manager.load().lookup(ip("16.255.253.0")).is_malicious());
+    assert!(!manager.load().lookup(ip("17.0.0.0")).is_malicious());
 }

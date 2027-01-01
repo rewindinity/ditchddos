@@ -3,14 +3,16 @@ use super::maps::{
     PRESET_NONE, XdpError, XdpMaps,
 };
 use super::{SetKind, SetSync, SyncStatus, XdpGuardValues, XdpLimitValues};
-use crate::bans::{BanTarget, ManualBans, guard_exempt_networks, is_too_broad};
+use crate::bans::{
+    BanTarget, ManualBans, firewall_exempt_networks, guard_exempt_networks, is_too_broad,
+};
 use crate::challenge::unix_now;
 use crate::config::{ConfigEngine, DitchConfig, MonitorVerifyMode, XdpConfig};
 use crate::ipset::{
     IpSetCategory, IpSetManager, IpSetSnapshot, asn_set_name, read_networks_with, strip_cidr_suffix,
 };
 use crate::under_attack::UnderAttack;
-use crate::xdp::CIDR_SET_MANAGED;
+use crate::xdp::{CIDR_SET_MANAGED, CIDR_SET_TRUSTED};
 use ip_network::IpNetwork;
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -26,6 +28,9 @@ const MANUAL_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const HINT_RENEW_INTERVAL: Duration = Duration::from_secs(2);
 const EPHEMERAL_RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
 const DEFAULT_EPHEMERAL_FLOOR: u64 = 32_768;
+
+/// The literal trusted proxies and the resolvers, which no list or ban drops.
+const UNBANNED_SET: &str = "proxies-and-resolvers";
 
 type Entry = (IpNetwork, CidrRule);
 /// An entry and the index of the list it came from. Kept small: a bad-network list puts millions
@@ -63,18 +68,33 @@ pub struct XdpManager {
     ip_sets: IpSetManager,
     manual: ManualBans,
     under_attack: UnderAttack,
+    /// What `ditchddos-xdp` had set before an attack tightened it, while no configuration owns it.
+    before_attack: Mutex<Option<CliLimits>>,
     synced: Mutex<Option<Wanted>>,
     /// The list generation whose removals were last applied to the ban map.
     stored_generation: Mutex<Option<u64>>,
 }
 
-/// Manual subnets, trusted networks, then the proxy sets named as trusted proxies.
+#[derive(Debug, Clone)]
+struct CliLimits {
+    limits: XdpLimitValues,
+    guard: Option<XdpGuardValues>,
+    amp_ports: Vec<u16>,
+}
+
+/// What the `ban` step of `defense.escalation` makes of a ban limit; 0 stays off.
+pub(super) const fn ban_sooner(after: u64) -> u64 {
+    after.div_ceil(4)
+}
+
+/// Manual subnets, the networks that pass the firewall and those only no list or ban drops, then the
+/// proxy sets named as trusted proxies.
 type Wanted = (
     XdpConfig,
     bool,
     u64,
     Vec<IpNetwork>,
-    Vec<IpNetwork>,
+    (Vec<IpNetwork>, Vec<IpNetwork>),
     Vec<String>,
 );
 
@@ -92,6 +112,7 @@ impl XdpManager {
             ip_sets,
             manual,
             under_attack: UnderAttack::in_memory(),
+            before_attack: Mutex::new(None),
             synced: Mutex::new(None),
             stored_generation: Mutex::new(None),
         }
@@ -211,13 +232,15 @@ impl XdpManager {
             })
             .collect();
         subnets.sort_unstable();
-        let trusted = guard_exempt_networks(&config, &crate::bans::system_resolvers());
+        let trusted = firewall_exempt_networks(&config);
+        let mut unbanned = guard_exempt_networks(&config, &crate::bans::system_resolvers());
+        unbanned.retain(|network| trusted.binary_search(network).is_err());
         let wanted = (
             config.xdp.clone(),
             monitors,
             sets.generation(),
             subnets,
-            trusted,
+            (trusted, unbanned),
             trusted_proxy_sets(&config),
         );
         if synced.as_ref() == Some(&wanted) {
@@ -232,7 +255,7 @@ impl XdpManager {
             monitors,
             &sets,
             &wanted.3,
-            (&wanted.4, &wanted.5),
+            (&wanted.4.0, &wanted.4.1, &wanted.5),
         );
         self.maps.apply_presets(&config.xdp)?;
 
@@ -245,14 +268,50 @@ impl XdpManager {
     /// configuration decides that field.
     pub fn sync_limits(&self) -> Result<(), XdpError> {
         let config = self.engine.load();
-        let mut limits = config.xdp.effective_limits();
-        if self.under_attack.node_active()
-            && let Some(tighter) = &config.xdp.under_attack.limits
-        {
-            limits = Some(tighter.apply(&limits.unwrap_or_default()));
-        }
+        let configured = config.xdp.effective_limits();
+        let tighter = config
+            .xdp
+            .under_attack
+            .limits
+            .as_ref()
+            .filter(|_| self.under_attack.tightens_limits());
+        let sooner = self.under_attack.bans_sooner();
         let ban_prefix = config.ipv6.client_prefix;
-        let Some(limits) = limits else {
+
+        let mut held = self.before_attack.lock().expect("limits lock");
+        if configured.is_some() {
+            *held = None;
+        } else if tighter.is_some() || sooner {
+            if held.is_none() {
+                *held = Some(CliLimits {
+                    limits: XdpLimitValues {
+                        v6_ban_prefix: u64::from(ban_prefix),
+                        ..self.maps.limits()?
+                    },
+                    guard: self.maps.guard()?,
+                    amp_ports: self.maps.amp_ports()?,
+                });
+            }
+        } else if let Some(before) = held.as_ref() {
+            self.write_cli_limits(before)?;
+            *held = None;
+            info!("Put back the XDP limits from before the attack");
+        }
+
+        if let (None, Some(before)) = (tighter, held.as_ref()) {
+            let mut sooner = before.clone();
+            if let Some(guard) = &mut sooner.guard {
+                guard.ban_after = ban_sooner(guard.ban_after);
+            }
+            self.write_cli_limits(&sooner)?;
+        }
+        drop(held);
+
+        let limits = match (configured, tighter) {
+            (configured, Some(tighter)) => Some(tighter.apply(&configured.unwrap_or_default())),
+            (configured, None) => configured,
+        };
+        let Some(mut limits) = limits else {
             // The CLI owns the other fields then, but only L7 knows the prefix its bans cover.
             let mut current = self.maps.limits()?;
             if current.v6_ban_prefix != u64::from(ban_prefix) {
@@ -261,6 +320,9 @@ impl XdpManager {
             }
             return Ok(());
         };
+        if sooner {
+            limits.auto_ban_after = ban_sooner(limits.auto_ban_after);
+        }
         let values = XdpLimitValues::from_config(&limits, ephemeral_port_floor(), ban_prefix);
         let rewritten = self.maps.write_limits(&values)?;
         let guard = self
@@ -275,6 +337,15 @@ impl XdpManager {
                 "Wrote the XDP limits from the configuration"
             );
         }
+        Ok(())
+    }
+
+    fn write_cli_limits(&self, values: &CliLimits) -> Result<(), XdpError> {
+        self.maps.write_limits(&values.limits)?;
+        if let Some(guard) = &values.guard {
+            self.maps.write_guard(guard)?;
+        }
+        self.maps.write_amp_ports(&values.amp_ports)?;
         Ok(())
     }
 
@@ -312,21 +383,24 @@ impl XdpManager {
         monitors: bool,
         sets: &IpSetSnapshot,
         manual_subnets: &[IpNetwork],
-        (trusted, proxy_sets): (&[IpNetwork], &[String]),
+        (trusted, unbanned, proxy_sets): (&[IpNetwork], &[IpNetwork], &[String]),
     ) -> Result<SyncReport, XdpError> {
         // Trusted first, so that no list or ban at the same prefix shuts the administrator out;
         // then an operator's block, so that it wins a prefix it shares with any list.
-        let trusted_rule = CidrRule::trust(managed_set_id(PRESET_NONE, "trusted"));
+        let trusted_rule = CidrRule::trust(CIDR_SET_TRUSTED);
+        let unbanned_rule = CidrRule::trust(managed_set_id(PRESET_NONE, UNBANNED_SET));
         let manual_rule = CidrRule::drop(
             PRESET_MANUAL_BLOCK,
             managed_set_id(PRESET_MANUAL_BLOCK, "manual"),
         );
         let mut reports = vec![
             SetSync::new("trusted", SetKind::Trusted, true),
+            SetSync::new(UNBANNED_SET, SetKind::Trusted, true),
             SetSync::new("manual", SetKind::Manual, true),
         ];
         reports[0].prefixes = trusted.len();
-        reports[1].prefixes = manual_subnets.len();
+        reports[1].prefixes = unbanned.len();
+        reports[2].prefixes = manual_subnets.len();
         let (mut selected, idle) = selected_sets(config, monitors, sets);
         selected.splice(0..0, selected_proxy_sets(proxy_sets, sets));
         // Streamed straight into one buffer, and the live trie walked only after, so a
@@ -334,10 +408,11 @@ impl XdpManager {
         let mut all: Vec<Sourced> = trusted
             .iter()
             .map(|network| (*network, trusted_rule, 0))
+            .chain(unbanned.iter().map(|network| (*network, unbanned_rule, 1)))
             .chain(
                 manual_subnets
                     .iter()
-                    .map(|network| (*network, manual_rule, 1)),
+                    .map(|network| (*network, manual_rule, 2)),
             )
             .collect();
         let mut unreadable = Vec::new();
@@ -374,7 +449,7 @@ impl XdpManager {
             reports[list as usize].prefixes = all.len() - start;
         }
 
-        let merged = merge_sorted(all, reports.len());
+        let merged = merge_sorted(all, reports.len(), &[trusted_rule, unbanned_rule]);
         for (report, (too_broad, shadowed)) in reports
             .iter_mut()
             .zip(merged.too_broad.iter().zip(&merged.shadowed))
@@ -575,7 +650,7 @@ impl SetSync {
 }
 
 /// The floor of the range this host picks ephemeral ports from, as `ditchddos-xdp attach` reads it.
-fn ephemeral_port_floor() -> u64 {
+pub(super) fn ephemeral_port_floor() -> u64 {
     std::fs::read_to_string(EPHEMERAL_RANGE)
         .ok()
         .and_then(|range| range.split_whitespace().next()?.parse().ok())
@@ -598,7 +673,9 @@ fn managed_set_id(preset: u8, name: &str) -> u16 {
         .fold(0x811c_9dc5_u32 ^ u32::from(preset), |hash, byte| {
             (hash ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(0x0100_0193)
         });
-    CIDR_SET_MANAGED | ((hash ^ (hash >> 16)) & 0x7fff) as u16
+    let id = CIDR_SET_MANAGED | ((hash ^ (hash >> 16)) & 0x7fff) as u16;
+    // Only the administrator's networks may carry the id that passes the firewall.
+    if id == CIDR_SET_TRUSTED { id ^ 1 } else { id }
 }
 
 /// `ua_only` trusts any address, so its monitors get no address whitelisted at L3.
@@ -767,18 +844,27 @@ fn merge_sets(lists: Vec<(CidrRule, Vec<IpNetwork>)>) -> Merged {
         let list = u32::try_from(list).unwrap_or(u32::MAX);
         all.extend(networks.into_iter().map(|network| (network, rule, list)));
     }
-    merge_sorted(all, count)
+    merge_sorted(all, count, &[CidrRule::trust(CIDR_SET_TRUSTED)])
+}
+
+fn covers(outer: &IpNetwork, inner: &IpNetwork) -> bool {
+    outer.netmask() <= inner.netmask() && outer.contains(inner.network_address())
 }
 
 /// One entry per prefix, from the first list that holds it. Counts are per list. Filtered in
 /// place, since a second copy of a bad-network list would double what a sync holds in memory.
-fn merge_sorted(mut all: Vec<Sourced>, lists: usize) -> Merged {
+///
+/// The filter obeys the longest match, so an entry inside a network of a `shielding` rule would
+/// shut out part of it and is left out as well, unless an operator blocked it by hand.
+fn merge_sorted(mut all: Vec<Sourced>, lists: usize, shielding: &[CidrRule]) -> Merged {
     let mut too_broad = vec![0; lists];
     let mut shadowed = vec![0; lists];
     all.sort_unstable_by_key(|(network, _, list)| (*network, *list));
 
     let mut previous = None;
-    all.retain(|(network, _, list)| {
+    // A network sorts ahead of those inside it, so the last outermost one is all there is to check.
+    let mut shield: Option<IpNetwork> = None;
+    all.retain(|(network, rule, list)| {
         let list = *list as usize;
         if previous == Some(*network) {
             shadowed[list] += 1;
@@ -788,6 +874,14 @@ fn merge_sorted(mut all: Vec<Sourced>, lists: usize) -> Merged {
         if is_too_broad(network) {
             too_broad[list] += 1;
             return false;
+        }
+        let shielded = shield.is_some_and(|outer| covers(&outer, network));
+        if shielded && rule.set_id != CIDR_SET_TRUSTED && rule.preset_id != PRESET_MANUAL_BLOCK {
+            shadowed[list] += 1;
+            return false;
+        }
+        if !shielded && shielding.contains(rule) {
+            shield = Some(*network);
         }
         true
     });
@@ -975,6 +1069,61 @@ mod tests {
                 (network("203.0.113.0/24"), BAD, 0)
             ]
         );
+    }
+
+    #[test]
+    fn no_list_cuts_a_hole_into_a_trusted_network() {
+        let trusted = CidrRule::trust(CIDR_SET_TRUSTED);
+        let manual = CidrRule::drop(PRESET_MANUAL_BLOCK, 0x8005);
+        let merged = merge_sets(vec![
+            (
+                trusted,
+                vec![network("10.1.0.0/16"), network("2001:db8::/48")],
+            ),
+            (manual, vec![network("10.1.9.0/24")]),
+            (
+                BAD,
+                vec![
+                    network("10.0.0.0/12"),
+                    network("10.1.2.0/24"),
+                    network("10.1.9.9/32"),
+                    network("10.2.0.0/24"),
+                    network("2001:db8:0:1::/64"),
+                    network("2001:db8:1::/64"),
+                ],
+            ),
+        ]);
+        let kept: Vec<_> = merged
+            .desired
+            .iter()
+            .map(|(network, rule, _)| (*network, *rule))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (network("10.0.0.0/12"), BAD),
+                (network("10.1.0.0/16"), trusted),
+                (network("10.1.9.0/24"), manual),
+                (network("10.2.0.0/24"), BAD),
+                (network("2001:db8::/48"), trusted),
+                (network("2001:db8:1::/64"), BAD),
+            ]
+        );
+        assert_eq!(merged.shadowed, [0, 0, 3]);
+    }
+
+    #[test]
+    fn only_the_administrators_networks_carry_the_id_that_passes_the_firewall() {
+        // What every earlier release wrote for them, which the filter relies on.
+        let hash = "trusted".bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+        assert_eq!(
+            CIDR_SET_MANAGED | ((hash ^ (hash >> 16)) & 0x7fff) as u16,
+            CIDR_SET_TRUSTED
+        );
+        assert_ne!(managed_set_id(PRESET_NONE, "trusted"), CIDR_SET_TRUSTED);
+        assert_ne!(managed_set_id(PRESET_NONE, UNBANNED_SET), CIDR_SET_TRUSTED);
     }
 
     #[test]

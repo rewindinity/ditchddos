@@ -9,7 +9,7 @@ use ditchddos_l7::config::{
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::{L7Server, ServerError};
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, crypto_provider, load_certified_key_from_pem_bytes};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink, WafConfigError, WafEngine, WafRequest};
 use ditchddos_l7::{CliArgs, RuntimeContext, XdpControl};
 use http::header::{HOST, USER_AGENT};
@@ -87,6 +87,7 @@ impl Backend {
 
 fn domain_named(name: &str, backend: &Backend) -> DomainConfig {
     DomainConfig {
+        access: Default::default(),
         domain: name.to_string(),
         mode: DomainMode::proxy(format!("http://{}", backend.addr)),
         protocols: ProtocolConfig::default(),
@@ -101,6 +102,8 @@ fn domain_named(name: &str, backend: &Backend) -> DomainConfig {
         headers: HeadersConfig::default(),
         redirects: Vec::new(),
         waiting_room: Default::default(),
+        grpc: Default::default(),
+        rule_tests: Vec::new(),
     }
 }
 
@@ -683,6 +686,7 @@ async fn path_rules_can_allow_an_as_or_a_group() {
 #[test]
 fn an_asn_rule_must_name_an_as_or_a_group() {
     let backend_free = DomainConfig {
+        access: Default::default(),
         domain: HOST_NAME.to_string(),
         mode: DomainMode::proxy("http://127.0.0.1:1".to_string()),
         protocols: ProtocolConfig::default(),
@@ -700,6 +704,8 @@ fn an_asn_rule_must_name_an_as_or_a_group() {
         headers: HeadersConfig::default(),
         redirects: Vec::new(),
         waiting_room: Default::default(),
+        grpc: Default::default(),
+        rule_tests: Vec::new(),
     };
     let err = WafEngine::validate(&config_with(vec![backend_free])).expect_err("refused");
     assert!(
@@ -1238,6 +1244,7 @@ async fn path_rules_are_limited_separately_from_the_domain() {
     let backend = Backend::spawn().await;
     let mut domain = domain(&backend);
     domain.waf.rate_limit.path_rules = vec![PathRateLimitRule {
+        key: ditchddos_l7::config::RateLimitKey::ClientIp,
         id: "login".to_string(),
         match_type: PathMatchType::Exact,
         pattern: "/login".to_string(),
@@ -1270,6 +1277,7 @@ async fn disabling_rate_limiting_also_disables_path_limits() {
     limited(&mut domain, 1, WafAction::Drop, 1, 60);
     domain.waf.rate_limit.enabled = false;
     domain.waf.rate_limit.path_rules = vec![PathRateLimitRule {
+        key: ditchddos_l7::config::RateLimitKey::ClientIp,
         id: "all".to_string(),
         match_type: PathMatchType::Prefix,
         pattern: "/".to_string(),

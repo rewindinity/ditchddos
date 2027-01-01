@@ -1,3 +1,4 @@
+use super::h2_fingerprint::{Http2Fingerprint, Recorder};
 use super::handler::{BodyError, RespBody, guard_body};
 use super::limits::ConnectionSlot;
 use crate::config::{DomainLimits, Http1Limits, Http2Limits};
@@ -75,18 +76,19 @@ pub(crate) struct SendLimits {
     pub(crate) pace: Option<SendPace>,
 }
 
-/// The slowest a client may take a response once `grace` has passed.
+/// The slowest a client may take a response once `grace` has passed, measured over each `window`
+/// spent waiting on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SendPace {
     pub(crate) min_rate_bytes: u64,
     pub(crate) grace: Duration,
+    pub(crate) window: Duration,
 }
 
 impl SendPace {
     /// What a client must take in one window spent waiting on it.
     pub(crate) fn per_window(self) -> u64 {
-        self.min_rate_bytes
-            .saturating_mul(SEND_RATE_WINDOW.as_secs())
+        self.min_rate_bytes.saturating_mul(self.window.as_secs())
     }
 }
 
@@ -114,7 +116,7 @@ impl PaceMeter {
         let now = Instant::now();
         self.waited += now.saturating_duration_since(started.max(self.from));
         self.taken = self.taken.saturating_add(bytes);
-        if self.waited < SEND_RATE_WINDOW {
+        if self.waited < self.pace.window {
             return true;
         }
         let kept_up = self.taken >= self.pace.per_window();
@@ -129,7 +131,7 @@ impl PaceMeter {
 }
 
 impl SendLimits {
-    pub(crate) fn of(limits: &DomainLimits) -> Self {
+    pub(crate) fn of(limits: &DomainLimits, rate_window: Duration) -> Self {
         Self {
             stall: (limits.write_timeout_ms > 0)
                 .then(|| Duration::from_millis(limits.write_timeout_ms)),
@@ -138,6 +140,7 @@ impl SendLimits {
             pace: (limits.send_min_rate_bytes > 0).then(|| SendPace {
                 min_rate_bytes: limits.send_min_rate_bytes,
                 grace: Duration::from_secs(limits.body_grace_secs),
+                window: rate_window,
             }),
         }
     }
@@ -145,7 +148,7 @@ impl SendLimits {
 
 impl Default for SendLimits {
     fn default() -> Self {
-        Self::of(&DomainLimits::default())
+        Self::of(&DomainLimits::default(), SEND_RATE_WINDOW)
     }
 }
 
@@ -335,11 +338,11 @@ impl Activity {
             window.written = self.written.load(Ordering::Acquire);
         }
         if waiting == 0 {
-            let left = SEND_RATE_WINDOW.saturating_sub(window.waited);
+            let left = pace.window.saturating_sub(window.waited);
             return Some((now.max(window.from) + left, TOO_SLOW));
         }
         let origin = self.instant_of(waiting).max(window.from);
-        let full = origin + SEND_RATE_WINDOW.saturating_sub(window.waited);
+        let full = origin + pace.window.saturating_sub(window.waited);
         if full > now {
             return Some((full, TOO_SLOW));
         }
@@ -353,7 +356,7 @@ impl Activity {
             written,
             anchored: true,
         };
-        Some((now + SEND_RATE_WINDOW, TOO_SLOW))
+        Some((now + pace.window, TOO_SLOW))
     }
 
     /// Adds a finished wait on the client to its window.
@@ -511,18 +514,15 @@ pub(crate) fn track(
     if limits.stall.is_none() && limits.lifetime.is_none() && limits.pace.is_none() {
         return response.map(|body| guard_body(body, in_flight));
     }
-    let activity = Arc::clone(&in_flight.0);
-    let sending = activity.start_sending(limits);
+    let sending = in_flight.0.start_sending(limits);
     response.map(|body| {
         WatchedBody {
             body,
             rest: Bytes::new(),
             sending,
-            budget: Arc::clone(&activity.send_budget),
             held: None,
             acquiring: None,
-            activity,
-            _in_flight: in_flight,
+            in_flight,
         }
         .boxed()
     })
@@ -536,21 +536,20 @@ struct WatchedBody {
     /// What is left of a frame larger than [`MAX_SEND_PIECE`].
     rest: Bytes,
     sending: Arc<Sending>,
-    activity: Arc<Activity>,
-    budget: Arc<Semaphore>,
     /// Held from a pull until the client's side asks for more, which means it took the piece.
     held: Option<OwnedSemaphorePermit>,
     acquiring: Option<Acquiring>,
-    _in_flight: InFlight,
+    in_flight: InFlight,
 }
 
 impl WatchedBody {
     fn poll_budget(&mut self, cx: &mut Context<'_>) -> Poll<OwnedSemaphorePermit> {
         if self.acquiring.is_none() {
-            if let Ok(permit) = Arc::clone(&self.budget).try_acquire_owned() {
+            let budget = &self.in_flight.0.send_budget;
+            if let Ok(permit) = Arc::clone(budget).try_acquire_owned() {
                 return Poll::Ready(permit);
             }
-            self.acquiring = Some(Box::pin(Arc::clone(&self.budget).acquire_owned()));
+            self.acquiring = Some(Box::pin(Arc::clone(budget).acquire_owned()));
         }
         let acquiring = self.acquiring.as_mut().expect("set above");
         let permit = ready!(acquiring.as_mut().poll(cx));
@@ -568,7 +567,7 @@ impl Body for WatchedBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
         let waited = self.sending.waiting_since.swap(0, Ordering::AcqRel);
-        self.activity.waited(&self.sending, waited);
+        self.in_flight.0.waited(&self.sending, waited);
         let this = &mut *self;
         let frame = if this.rest.is_empty() {
             this.held = None;
@@ -592,7 +591,7 @@ impl Body for WatchedBody {
             Frame::data(this.rest.split_to(take))
         };
         if !this.is_end_stream() {
-            let mark = this.activity.mark();
+            let mark = this.in_flight.0.mark();
             this.sending.waiting_since.store(mark, Ordering::Release);
         }
         Poll::Ready(Some(Ok(frame)))
@@ -609,14 +608,19 @@ impl Body for WatchedBody {
 
 impl Drop for WatchedBody {
     fn drop(&mut self) {
-        self.activity.stop_sending(&self.sending);
+        self.in_flight.0.stop_sending(&self.sending);
     }
 }
 
 enum Scan {
     Preface(usize),
     Header([u8; FRAME_HEADER_LEN], usize),
-    Payload(usize),
+    Payload {
+        left: usize,
+        kind: u8,
+        flags: u8,
+        stream: u32,
+    },
     Off,
 }
 
@@ -669,6 +673,7 @@ pub(crate) struct ConnIo<IO> {
     activity: Arc<Activity>,
     scan: Scan,
     budget: FrameBudget,
+    fingerprint: Option<(Recorder, Arc<Http2Fingerprint>)>,
     open: OpenConnection,
     _slot: ConnectionSlot,
 }
@@ -709,7 +714,23 @@ impl<IO> ConnIo<IO> {
                 Scan::Off
             },
             budget: FrameBudget::new(limits),
+            fingerprint: None,
             _slot: slot,
+        }
+    }
+
+    /// Fills `slot` from the frames ahead of the first request.
+    pub(crate) fn fingerprinting(mut self, slot: Arc<Http2Fingerprint>) -> Self {
+        self.fingerprint = Some((Recorder::default(), slot));
+        self
+    }
+
+    fn end_frame(&mut self, kind: u8, flags: u8, stream: u32) {
+        if let Some((recorder, slot)) = &mut self.fingerprint
+            && let Some(found) = recorder.frame(kind, flags, stream)
+        {
+            let _ = slot.set(found);
+            self.fingerprint = None;
         }
     }
 
@@ -740,20 +761,40 @@ impl<IO> ConnIo<IO> {
                         let length = usize::from(header[0]) << 16
                             | usize::from(header[1]) << 8
                             | usize::from(header[2]);
-                        self.budget.admit(header[3], header[4])?;
-                        self.scan = if length == 0 {
-                            Scan::Header([0; FRAME_HEADER_LEN], 0)
+                        let (kind, flags) = (header[3], header[4]);
+                        let stream =
+                            u32::from_be_bytes([header[5], header[6], header[7], header[8]])
+                                & 0x7fff_ffff;
+                        self.budget.admit(kind, flags)?;
+                        if length == 0 {
+                            self.scan = Scan::Header([0; FRAME_HEADER_LEN], 0);
+                            self.end_frame(kind, flags, stream);
                         } else {
-                            Scan::Payload(length)
-                        };
+                            self.scan = Scan::Payload {
+                                left: length,
+                                kind,
+                                flags,
+                                stream,
+                            };
+                        }
                     }
                 }
-                Scan::Payload(left) => {
+                Scan::Payload {
+                    left,
+                    kind,
+                    flags,
+                    stream,
+                } => {
                     let take = (*left).min(data.len());
                     *left -= take;
+                    if let Some((recorder, _)) = &mut self.fingerprint {
+                        recorder.payload(*kind, &data[..take]);
+                    }
                     data = &data[take..];
                     if *left == 0 {
+                        let (kind, flags, stream) = (*kind, *flags, *stream);
                         self.scan = Scan::Header([0; FRAME_HEADER_LEN], 0);
+                        self.end_frame(kind, flags, stream);
                     }
                 }
             }
@@ -1099,6 +1140,7 @@ mod tests {
         pace: Some(SendPace {
             min_rate_bytes: 1024,
             grace: Duration::from_secs(10),
+            window: SEND_RATE_WINDOW,
         }),
     };
 

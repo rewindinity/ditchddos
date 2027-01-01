@@ -2,6 +2,7 @@ import { api } from "../../api.js";
 import { clear, el } from "../../dom.js";
 import {
   CHALLENGE_TYPES,
+  durationInput,
   editor,
   empty,
   field,
@@ -17,6 +18,7 @@ import {
 } from "../../ui.js";
 import { domainHref, loadDomain, missing } from "./common.js";
 import { t } from "../../i18n.js";
+import { previewButton, saveDomain } from "./impact.js";
 
 const TYPES = CHALLENGE_TYPES;
 
@@ -35,11 +37,11 @@ export async function render(root, { domain: name }) {
   const current = name;
   const body = el("div");
   const form = editor(async () => {
-    view = await api.updateDomain(current, view.domain, view.revision);
+    view = await saveDomain(current, view);
     toast(t("Changes saved"));
     // The controls hold the previous object, so a later edit would never reach this one.
     draw();
-  });
+  }, previewButton(current, () => view));
 
   function draw() {
     const { challenge } = view.domain;
@@ -48,9 +50,11 @@ export async function render(root, { domain: name }) {
       form.touch();
     };
 
+    const usesTurnstile = (type) =>
+      type === "turnstile" || (type === "managed" && challenge.managed_fallback === "turnstile");
     const turnstile = el(
       "div.section-body",
-      { hidden: challenge.active_type !== "turnstile" },
+      { hidden: !usesTurnstile(challenge.active_type) },
       field(t("Site key"), input(challenge.turnstile_site_key, (value) => set("turnstile_site_key")(value || null))),
       field(
         t("Secret key"),
@@ -77,13 +81,18 @@ export async function render(root, { domain: name }) {
         t("Challenge"),
         null,
         field(t("Show visitors"), select(challenge.active_type, TYPES, (value) => {
-          turnstile.hidden = value !== "turnstile" && !(value === "managed" && challenge.managed_fallback === "turnstile");
+          turnstile.hidden = !usesTurnstile(value);
           fallback.hidden = value !== "managed";
           set("active_type")(value);
         })),
         fallback,
         toggle(challenge.pow_first_tier, set("pow_first_tier"), t("Require proof of work before the Captcha")),
         turnstile,
+      ),
+      section(
+        t("Clearance"),
+        t("How long a solved challenge lets a visitor through."),
+        field(t("Ask again after"), durationInput(challenge.clearance_cookie_ttl_secs, set("clearance_cookie_ttl_secs"))),
       ),
       section(
         t("Difficulty"),
@@ -93,11 +102,6 @@ export async function render(root, { domain: name }) {
           field(t("Proof-of-work zeros"), numberInput(challenge.pow_difficulty_zeros, set("pow_difficulty_zeros"), { min: 1, max: 8 })),
           field(t("Fastest allowed answer (ms)"), numberInput(challenge.min_solve_time_ms, set("min_solve_time_ms"))),
         ),
-      ),
-      section(
-        t("Clearance"),
-        t("How long a solved challenge lets a visitor through."),
-        field(t("Cookie lifetime (seconds)"), numberInput(challenge.clearance_cookie_ttl_secs, set("clearance_cookie_ttl_secs"))),
         toggle(
           challenge.clearance_strict_transport,
           set("clearance_strict_transport"),

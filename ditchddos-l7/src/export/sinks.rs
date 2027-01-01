@@ -26,6 +26,7 @@ const BATCH: usize = 500;
 const LINGER: Duration = Duration::from_millis(500);
 const HTTP_ATTEMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) fn spawn(
     config: &ExportSinkConfig,
@@ -353,7 +354,11 @@ impl FileSink {
         for index in (1..self.keep).rev() {
             let _ = std::fs::rename(numbered(index), numbered(index + 1));
         }
-        std::fs::rename(&self.path, numbered(1))
+        match std::fs::rename(&self.path, numbered(1)) {
+            // Moved or deleted by someone else: there is nothing to keep, and a new file follows.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            done => done,
+        }
     }
 
     fn write(&mut self, lines: &[u8]) -> std::io::Result<()> {
@@ -403,17 +408,23 @@ impl Writer {
                 path,
                 max_bytes,
                 keep,
-            } => Self::File(Some(FileSink {
-                path: if path.is_absolute() {
-                    path.clone()
-                } else {
-                    layout.base_dir().join(path)
-                },
-                max_bytes: *max_bytes,
-                keep: *keep,
-                file: None,
-                size: 0,
-            })),
+            } => {
+                let path = layout.base_dir().join(path);
+                // It would append to that file and, when it is large enough, rotate it away.
+                if crate::static_host::guard::holds_what_is_loaded(&path) {
+                    return Err(format!(
+                        "`{}` is among the files DitchDDoS itself loads",
+                        path.display()
+                    ));
+                }
+                Self::File(Some(FileSink {
+                    path,
+                    max_bytes: *max_bytes,
+                    keep: *keep,
+                    file: None,
+                    size: 0,
+                }))
+            }
             ExportTarget::Syslog {
                 address,
                 transport,
@@ -613,6 +624,12 @@ async fn connect_syslog(address: &str, transport: SyslogTransport) -> Result<Sys
 
 /// One datagram per event over UDP; octet counting (RFC 6587) over TCP and TLS.
 async fn send_syslog(stream: &mut SyslogStream, lines: &[String]) -> Result<(), String> {
+    tokio::time::timeout(SEND_TIMEOUT, write_syslog(stream, lines))
+        .await
+        .map_err(|_| "the syslog server stopped reading".to_string())?
+}
+
+async fn write_syslog(stream: &mut SyslogStream, lines: &[String]) -> Result<(), String> {
     match stream {
         SyslogStream::Udp(socket) => {
             for line in lines {
@@ -867,5 +884,9 @@ mod tests {
         assert_eq!(read("events.jsonl.1"), "cccccc\n");
         assert_eq!(read("events.jsonl.2"), "bbbbbb\n");
         assert!(!dir.path().join("events.jsonl.3").exists());
+
+        std::fs::remove_file(&sink.path).unwrap();
+        sink.write(b"eeeeee\n").expect("a deleted file is replaced");
+        assert_eq!(read("events.jsonl"), "eeeeee\n");
     }
 }

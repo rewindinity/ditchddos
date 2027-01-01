@@ -68,7 +68,7 @@ $(LIBBPF_DIR)/libbpf.a: | $(BUILD)
 $(BPF_STUBS): | $(BUILD)
 	mkdir -p $(dir $@) && : >$@
 
-$(BUILD)/ditchddos_kern.o: src/ditchddos_kern.bpf.c $(HEADER) include/ditchddos_siphash.h $(LIBBPF_DEP) \
+$(BUILD)/ditchddos_kern.o: src/ditchddos_kern.bpf.c src/stage_maps.bpf.h src/stages.bpf.h $(HEADER) include/ditchddos_siphash.h $(LIBBPF_DEP) \
 		| $(BUILD) $(BPF_STUBS)
 	@major=$$($(CLANG) -dumpversion 2>/dev/null | cut -d. -f1); \
 	if [ -z "$(ALLOW_OLD_CLANG)" ] && ! [ "$${major:-0}" -ge $(CLANG_MIN) ] 2>/dev/null; then \
@@ -87,12 +87,12 @@ $(BUILD)/libbpf-choice: FORCE | $(BUILD)
 $(BUILD)/object-path: FORCE | $(BUILD)
 	@echo '$(LIBDIR)/ditchddos_kern.o' | cmp -s - $@ || echo '$(LIBDIR)/ditchddos_kern.o' >$@
 
-$(BUILD)/ditchddos-xdp: src/ditchddos_xdp.c $(HEADER) $(BUILD)/object-path $(BUILD)/libbpf-choice \
+$(BUILD)/ditchddos-xdp: src/ditchddos_xdp.c src/ditchddos_xdp_stages.h $(HEADER) $(BUILD)/object-path $(BUILD)/libbpf-choice \
 		$(LIBBPF_DEP) | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude $(LIBBPF_CFLAGS) -DDEFAULT_OBJECT='"$(LIBDIR)/ditchddos_kern.o"' $< \
 		-o $@ $(LIBBPF_LIBS)
 
-$(BUILD)/datapath_test: tests/datapath_test.c $(HEADER) include/ditchddos_siphash.h $(LIBBPF_DEP) | $(BUILD)
+$(BUILD)/datapath_test: tests/datapath_test.c tests/stages_test.h $(HEADER) include/ditchddos_siphash.h $(LIBBPF_DEP) | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude $(LIBBPF_CFLAGS) $< -o $@ $(LIBBPF_LIBS)
 
 $(BUILD)/synproxy_peer: tests/synproxy_peer.c | $(BUILD)

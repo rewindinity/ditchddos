@@ -219,6 +219,7 @@ async fn spawn_echo_ws_backend() -> SocketAddr {
 
 fn domain(name: &str, backend: SocketAddr) -> DomainConfig {
     DomainConfig {
+        access: Default::default(),
         domain: name.to_string(),
         mode: DomainMode::proxy(format!("http://{backend}")),
         protocols: ProtocolConfig::default(),
@@ -236,6 +237,8 @@ fn domain(name: &str, backend: SocketAddr) -> DomainConfig {
         headers: HeadersConfig::default(),
         redirects: Vec::new(),
         waiting_room: Default::default(),
+        grpc: Default::default(),
+        rule_tests: Vec::new(),
     }
 }
 

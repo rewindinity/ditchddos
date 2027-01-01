@@ -2,6 +2,7 @@ import { api } from "../../api.js";
 import { addBanDialog } from "../../bans.js";
 import { el } from "../../dom.js";
 import { bytes, count, duration } from "../../format.js";
+import { later } from "../../poll.js";
 import { button, empty, header, notice, panel, searchInput, skeleton, table, toggle } from "../../ui.js";
 import { t, tn } from "../../i18n.js";
 
@@ -58,7 +59,15 @@ function connectionsTable(rows) {
             row.other_domains?.length ? el("span.hint", t("Also carries {domains}", { domains: row.other_domains.join(", ") })) : null,
           ),
       },
-      { title: "JA4", mono: true, cell: (row) => row.ja4 ?? "" },
+      {
+        title: t("Fingerprints"),
+        mono: true,
+        cell: (row) => el(
+          "div.domain-cell",
+          el("span", { title: "JA4" }, row.ja4 ?? ""),
+          row.http2_fingerprint ? el("span.hint", { title: "HTTP/2" }, row.http2_fingerprint) : null,
+        ),
+      },
       { title: "", cell: (row) => banButton(row.client) },
     ],
     rows,
@@ -110,13 +119,21 @@ export async function render(root, { domain: name }) {
   const body = el("div");
   let filter = "";
   let searchTimer = null;
-  let refreshTimer = null;
+  let cancelRefresh = null;
+  let refreshing = false;
+  let left = false;
   let loading = false;
+  let again = false;
   let shown = false;
 
   async function load() {
-    if (loading) return;
+    if (loading) {
+      // The filter may have changed since the running request was sent.
+      again = true;
+      return;
+    }
     loading = true;
+    again = false;
     if (!shown) body.replaceChildren(skeleton(3));
     try {
       const data = await api.domainConnections(name, filter);
@@ -131,11 +148,19 @@ export async function render(root, { domain: name }) {
     } finally {
       loading = false;
     }
+    if (left) return;
+    if (again) await load();
+    else schedule();
+  }
+
+  function schedule() {
+    cancelRefresh?.();
+    cancelRefresh = refreshing ? later(load, REFRESH_MS) : null;
   }
 
   function autoRefresh(on) {
-    clearInterval(refreshTimer);
-    refreshTimer = on ? setInterval(load, REFRESH_MS) : null;
+    refreshing = on;
+    schedule();
   }
 
   root.append(
@@ -165,6 +190,7 @@ export async function render(root, { domain: name }) {
   await load();
   return () => {
     clearTimeout(searchTimer);
-    clearInterval(refreshTimer);
+    left = true;
+    cancelRefresh?.();
   };
 }

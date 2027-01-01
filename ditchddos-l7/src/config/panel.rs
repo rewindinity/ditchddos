@@ -54,12 +54,13 @@ pub enum ApiArea {
     Backup,
     /// Packet captures, which hold the first bytes of other people's packets.
     Captures,
-    /// Starting attack simulations against this node or a peer.
+    /// The self-test of releases before 0.0.6. It grants nothing now, and stays so that stored tokens
+    /// and users with it still load.
     Simulation,
 }
 
 impl ApiArea {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 16] = [
         Self::Stats,
         Self::Reports,
         Self::Activity,
@@ -76,7 +77,6 @@ impl ApiArea {
         Self::System,
         Self::Backup,
         Self::Captures,
-        Self::Simulation,
     ];
 
     pub fn as_str(self) -> &'static str {

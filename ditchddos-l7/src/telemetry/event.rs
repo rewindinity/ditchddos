@@ -4,6 +4,7 @@ use crate::config::{TelemetryMode, WafAction};
 use crate::proxy::is_ws_upgrade_request;
 use crate::server::handler::{BodyError, ReqBody, RespBody};
 use crate::server::metadata::{ConnectionMetadata, RequestContext};
+use crate::server::runtime::Held;
 use crate::waf::WafDecision;
 use bytes::Bytes;
 use http::header::USER_AGENT;
@@ -66,7 +67,7 @@ fn bounded_lossy(value: &[u8], limit: usize) -> String {
 /// Follows one request to its end. Dropping it unfinished means the client left while the request
 /// was in progress, which is also what HTTP/2 rapid reset looks like, so that still counts.
 pub struct RequestProbe {
-    tally: Arc<DomainTally>,
+    tally: Held<super::Shared, DomainTally>,
     transport: super::aggregate::Transport,
     /// In `full` mode, where a described request is queued for a log row.
     logging: Option<Telemetry>,
@@ -81,15 +82,13 @@ impl RequestProbe {
         if mode == TelemetryMode::Off || !telemetry.is_running() {
             return None;
         }
-        let slot = &ctx.domain_runtime()?.telemetry;
-        let tally = match slot.get(&telemetry.shared) {
-            Some(tally) => Arc::clone(tally),
-            None => {
-                let tally = telemetry.shared.tallies.domain(&ctx.domain()?.domain);
-                slot.set(&telemetry.shared, Arc::clone(&tally));
-                tally
-            }
-        };
+        let tally = Held::new(
+            ctx.runtime(),
+            ctx.domain_index()?,
+            &telemetry.shared,
+            |runtime| &runtime.telemetry,
+            |domain| telemetry.shared.tallies.domain(&domain.domain),
+        )?;
 
         Some(Self {
             tally,
@@ -153,7 +152,7 @@ impl RequestProbe {
 
     fn meter(&self) -> ByteMeter {
         ByteMeter {
-            tally: Arc::clone(&self.tally),
+            tally: Arc::clone(self.tally.arc()),
             pending: 0,
         }
     }
@@ -170,7 +169,7 @@ impl RequestProbe {
         if let (Some(mut detail), Some(telemetry)) = (self.detail.take(), self.logging.take()) {
             detail.matched_rule_id = matched_rule_id;
             telemetry.send(RequestEvent {
-                domain: Arc::clone(&self.tally),
+                domain: Arc::clone(self.tally.arc()),
                 action,
                 status,
                 detail,

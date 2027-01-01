@@ -9,10 +9,14 @@ per area, so a bot that only reports statistics can hold a token that can do not
 
 | Document | What it covers |
 |---|---|
+| [openapi.yaml](openapi.yaml) | The full OpenAPI 3.1 description of every route (panel, cluster workers, setup), generated from the code and these pages |
 | [authentication.md](authentication.md) | Creating, sending, limiting, editing and revoking API tokens |
+| [account.md](account.md) | Sign-in, password, two-factor, passkeys and sessions (browser session only) |
 | [permissions.md](permissions.md) | The 15 permission areas and every route each one opens |
 | [users.md](users.md) | Panel users: other people who sign in with their own password and limited permissions |
 | [examples.md](examples.md) | curl, Python and a Discord bot, end to end |
+| [cluster.md](cluster.md) | The worker API (`/cluster/v1/`) the panel uses to drive its nodes |
+| [setup.md](setup.md) | The first-run setup API (`/api/setup/`) |
 | **General** | |
 | [general/statistics.md](general/statistics.md) | Overview, analytics, request logs, traffic per domain, metrics guide |
 | [general/reports.md](general/reports.md) | DDoS attack reports and their retention |
@@ -23,15 +27,18 @@ per area, so a bot that only reports statistics can hold a token that can do not
 | [general/bans.md](general/bans.md) | XDP ban lists, manual bans, flushing presets |
 | [general/threats.md](general/threats.md) | Recorded offenders, promotion to a block list, reporting |
 | [general/xdp.md](general/xdp.md) | XDP presets, limits, SYN proxy, QUIC, trusted networks, drops |
+| [general/streams.md](general/streams.md) | TCP and UDP services passed on to a backend |
 | [general/under-attack.md](general/under-attack.md) | Under Attack mode for every domain and its global settings |
+| [general/attack-response.md](general/attack-response.md) | The link, escalation, requests to the provider, shared bans |
 | [general/notifications.md](general/notifications.md) | Discord, ntfy and email channels, attack detection |
 | [general/certificates.md](general/certificates.md) | Certificate and TLS overviews across nodes |
 | [general/backup.md](general/backup.md) | Exports, restore points, imports and the backup schedule |
-| [general/simulation.md](general/simulation.md) | Protection checks: the L3 self-test and short L7 attacks |
+| [general/rule-test.md](general/rule-test.md) | What the rules would do with a request you describe |
 | **Domains** | |
 | [domain/domains.md](domain/domains.md) | Listing, reading, creating, changing and deleting domains; proxy, limits, protocols |
 | [domain/WAF.md](domain/WAF.md) | The WAF of one domain: IP, country, ASN, bot, path, injection and rate rules |
 | [domain/challenge.md](domain/challenge.md) | Challenge types, tiers, proof of work, Turnstile |
+| [domain/access.md](domain/access.md) | Letting only known people in: OpenID Connect or client certificates |
 | [domain/api-protection.md](domain/api-protection.md) | API paths, OpenAPI contract, API keys, JWT and limits per caller |
 | [domain/cache.md](domain/cache.md) | Cache rules, compression, cache listing, rule tests and purges |
 | [domain/connections.md](domain/connections.md) | Client connections open right now for one domain, per node |

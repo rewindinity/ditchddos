@@ -42,7 +42,7 @@ fn is_local_path(path: &str) -> bool {
             .all(|byte| byte.is_ascii_graphic() && byte != b'\\')
 }
 
-pub(super) fn return_path(req: &Request<ReqBody>) -> &str {
+pub(crate) fn return_path(req: &Request<ReqBody>) -> &str {
     req.uri()
         .path_and_query()
         .map(PathAndQuery::as_str)

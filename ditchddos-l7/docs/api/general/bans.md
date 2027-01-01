@@ -56,9 +56,9 @@ The XDP ban maps of every node.
 
 | Field | Meaning |
 |---|---|
-| `enforced` | `false` when the bans live only in memory (no XDP on the node), or XDP misses an interface in `uncovered`; L7 then refuses their requests itself |
-| `interfaces` | Where XDP is attached and drops these bans, whatever `enforced` says. Absent from older nodes |
-| `uncovered` | Interfaces with an address and no XDP, apart from `xdp.internal_interfaces` |
+| `enforced` | `true` while XDP drops these bans on any interface; `false` when they live only in memory (no XDP on the node) and L7 refuses their requests itself |
+| `interfaces` | Where XDP is attached and drops these bans. Absent from older nodes |
+| `uncovered` | Interfaces with an address and no XDP, apart from `xdp.internal_interfaces`; L7 refuses banned clients itself there |
 | `stale_maps` | `ditchddos-xdp` was reloaded after L7 started, so L7 writes into maps the filter no longer reads; restart `ditchddos` |
 | `dropped_total` | Every packet XDP dropped on the node, including presets that keep no ban |
 | `preset` | `ditchddos` (WAF `full-drop`), `ratelimit` (rate and connection limits), `manual` |
@@ -86,7 +86,8 @@ The XDP ban maps of every node.
 }
 ```
 
-`scope` is `"all"` or a list of node IDs; `nodes` lists the IDs a scope can name.
+`scope` is `"all"` or a list of node IDs; `nodes` lists the IDs a scope can name. `created_by` is the
+administrator's name, `user <name>`, `API token <name>`, or `cli`.
 
 ## `POST /api/bans`
 

@@ -35,6 +35,8 @@ other files in this folder cover each section:
   "domain": { "domain": "shop.example", "mode": { "type": "proxy", "backend_url": "http://10.0.1.5:8080" }, "…": "the domain object" },
   "revision": "4f1c…",
   "turnstile_secret_set": false,
+  "oidc_secret_set": false,
+  "observed": { "expr:office only": 12 },
   "cache_stats": [ { "rule": "static", "hits": 91022, "misses": 1203, "stale": 12, "collapsed": 88, "bytes_served": 9182733 } ],
   "lfi_counts": { "…": "LFI filter hits by target kind" }
 }
@@ -45,6 +47,8 @@ other files in this folder cover each section:
 | `domain` | The domain object, with every default filled in. `challenge.turnstile_secret_key` is always `null` here |
 | `revision` | SHA-256 of the stored object. Send it back with a `PUT` to refuse the write if someone changed the domain in between |
 | `turnstile_secret_set` | Whether a Turnstile secret is stored |
+| `oidc_secret_set` | Whether an OpenID Connect client secret is stored ([access.md](access.md)) |
+| `observed` | Requests each rule in observe mode would have stopped, by rule ID |
 | `cache_stats` | Per cache rule, summed over every node that reported |
 | `lfi_counts` | LFI filter hits, summed the same way |
 
@@ -107,9 +111,22 @@ Replaces the whole domain object.
 - `domain.domain` may differ from `{name}`, which renames the domain.
 - `challenge.turnstile_secret_key`: left out or `null` keeps the stored secret, `""` removes it, any
   other value replaces it.
+- `ignore_rule_tests` (`false`): saves although a test in `domain.rule_tests` that holds now would fail.
 
 Reply: the new domain view. Errors: `404` no such domain; `409` the revision does not match, or the
-new name is taken; `422` as for `POST`.
+new name is taken; `412` the change breaks a saved rule test, and `error` names it; `422` as for `POST`.
+
+## `POST /api/domains/{name}/preview`
+
+What a change would do, without saving it. The body is that of `PUT`. The reply holds:
+
+- `tests`: the domain's [rule tests](../general/rule-test.md#saved-tests) with the changed settings: `name`,
+  `expect`, `got`, `rule`, `error`, `holds`, and `broken` when it holds now and would not.
+- `traffic`: the [sample](../general/rule-test.md#the-traffic-sample) of every node run through both settings: `enabled`, `since`,
+  `requests` (an estimate), `checked`, and `shifts`, one for each pair of different answers (`from`, `to`:
+  `pass`, `challenge` or `block`) with `requests`, `signed_in`, `clients`, `rules` and up to 8 `examples`.
+  Examples name visitors, so a token gets them only with `stats: read`.
+- `nodes`: nodes that could not answer, with the `error`.
 
 ### Changing one setting
 
@@ -153,6 +170,9 @@ Removes the domain from every node. Reply: `{}`.
 ### `mode`
 
 `{ "type": "static", "root_dir": "/srv/www/shop" }` serves files from an absolute directory.
+Setting or changing `root_dir` takes access to every domain: a user or token limited to some domains
+gets `403`. A directory that is, holds or lies in DitchDDoS' own files, `/proc`, `/sys` or `/dev` is
+refused with `422`. A directory set before stays as it is.
 `{ "type": "proxy", … }` forwards to backends:
 
 | Field | Default | Meaning |
@@ -276,6 +296,12 @@ on a page that reloads itself. A visitor holds their place by a signed cookie (`
 the queue survives a reload but not a cleared cookie jar. Bans, the WAF, challenges and redirects
 come first; admins of the panel and requests a WAF rule lets through without checks (`pass`) never
 wait.
+
+One client (an IPv4 address or an IPv6 `/64`) always gets up to a quarter of the places, and more
+only while over half of the room is free, so that nobody keeps the others out by asking without the
+cookie. Its other visitors wait, and those behind them in line go in first. A network that sends
+more visitors than that through one address, such as an office the site is made for, needs a WAF
+rule that lets it `pass`.
 
 ```json
 "waiting_room": { "enabled": true, "max_active": 500, "session_secs": 300, "refresh_secs": 15,

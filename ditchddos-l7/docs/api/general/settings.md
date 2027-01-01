@@ -19,6 +19,7 @@ sections in [system.md](system.md).
 | `PUT /api/settings/telemetry` | `settings: write`; a new `postgres_url` also needs `system: write` |
 | `PUT /api/settings/ja4` | `settings: write` |
 | `PUT /api/settings/scan` | `settings: write` |
+| `PUT /api/settings/adaptive` | `settings: write` |
 | `PUT /api/settings/pages` | `settings: write` |
 | `PUT /api/settings/listeners` | `settings: write` |
 | `PUT /api/settings/acme` | `settings: write` |
@@ -37,6 +38,9 @@ sections in [system.md](system.md).
   "ja4_tool_fingerprints": ["t13d1516h2_8daaf6152771_e5627efa2ab1"],
   "threats": { "report_enabled": false, "report_threshold": 5, "report_cooldown_secs": 86400, "abuseipdb_key_set": false, "sniffcat_key_set": false },
   "scan_protection": { "enabled": true, "threshold": 50, "window_secs": 60, "ban_secs": 3600 },
+  "adaptive": { "mode": "observe", "protect_backend": true, "client_backend_secs": 30, "behaviour_score": 100 },
+  "repeat_bans": { "enabled": false, "factor": 4, "memory_secs": 86400, "max_ban_secs": 604800 },
+  "pentest_guard": { "mode": "observe", "score": 100, "window_secs": 1800, "ban_secs": 3600 },
   "pages": { "language": "en" }
 }
 ```
@@ -82,6 +86,39 @@ override each field in `waf.scan_protection` ([WAF.md](../domain/WAF.md#scan-pro
 | `ban_secs` | `3600` | |
 
 Reply: the new object. Errors: `422` a zero value while enabled.
+
+## `PUT /api/settings/adaptive`
+
+Limits that follow what requests cost and how a client behaves
+([waf.md](../../waf.md#adaptive-protection)). Domains can override each field of `adaptive` in
+`waf.adaptive` ([WAF.md](../domain/WAF.md#adaptive-protection)). `adaptive` and `repeat_bans` are required, and a
+field left out of one takes its default. `pentest_guard` ([waf.md](../../waf.md#pentest-guard),
+overrides in `waf.pentest_guard`) is optional: without it the stored settings stay.
+
+```json
+{
+  "adaptive": { "mode": "enforce", "protect_backend": true, "client_backend_secs": 30, "behaviour_score": 100 },
+  "repeat_bans": { "enabled": true, "factor": 4, "memory_secs": 86400, "max_ban_secs": 604800 },
+  "pentest_guard": { "mode": "enforce", "score": 100, "window_secs": 1800, "ban_secs": 3600 }
+}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `adaptive.mode` | `observe` | `off`, `observe` (only counts) or `enforce` |
+| `adaptive.protect_backend` | `true` | Fewer requests at once for a strained backend |
+| `adaptive.client_backend_secs` | `30` | Backend seconds a client may use per minute, up to `3600`; `0` is off |
+| `adaptive.behaviour_score` | `100` | Points within a minute that get a client challenged, up to `1000`; `0` is off |
+| `repeat_bans.enabled` | `false` | Each further ban of a client lasts longer |
+| `repeat_bans.factor` | `4` | How many times longer, `2` to `100` |
+| `repeat_bans.memory_secs` | `86400` | How long after a ban the next one counts as a repeat, up to 30 days |
+| `repeat_bans.max_ban_secs` | `604800` | Longest ban this leads to, up to 30 days |
+| `pentest_guard.mode` | `observe` | `off`, `observe` (only counts) or `enforce` |
+| `pentest_guard.score` | `100` | Points of evidence that get a client banned, `1` to `1000` |
+| `pentest_guard.window_secs` | `1800` | How long evidence counts, up to a day |
+| `pentest_guard.ban_secs` | `3600` | Ban, up to 30 days; `0` refuses until the window ends |
+
+Reply: the new object. Errors: `422` a value out of range.
 
 ## `PUT /api/settings/pages`
 
@@ -135,7 +172,7 @@ The `listeners` object as `GET /api/settings/node` returns it. `panel_bind`, `ac
 |---|---|---|
 | `http_bind` | `0.0.0.0:80` | Restart needed |
 | `https_bind` | `0.0.0.0:443` | TCP and QUIC. Restart needed |
-| `max_connections` | `null` | Across both listeners; `null` derives it from the open-file limit and memory, and the reply's `max_connections_effective` shows the number in force |
+| `max_connections` | `null` | Across both TCP listeners, and as many again for HTTP/3; `null` derives it from the open-file limit and memory, and the reply's `max_connections_effective` shows the number in force |
 | `max_connections_per_ip` | `256` | Per address or IPv6 client prefix; `0` unlimited |
 | `connection_flood_ban` | `{ "factor": 0, "ban_secs": 600 }` | Bans an address under the `ratelimit` preset once its refused connections reach `factor` times `max_connections_per_ip`; `factor: 0` is off |
 | `http1` | | `header_read_timeout_secs`, `keep_alive_timeout_secs`, `max_requests_per_connection` |

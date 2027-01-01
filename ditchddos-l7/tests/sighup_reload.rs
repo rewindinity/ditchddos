@@ -103,7 +103,7 @@ fn sighup_reloads_ip_sets_and_failure_keeps_the_node_running() {
     )
     .expect("write set");
     node.signal("HUP");
-    let reloaded = node.wait_for_log("Reloaded IP sets on SIGHUP");
+    let reloaded = node.wait_for_log("Reloaded IP sets");
     assert!(reloaded.contains("generation: 2"), "{reloaded}");
     assert!(reloaded.contains("ipv4_prefixes: 2"), "{reloaded}");
     assert!(reloaded.contains("ipv6_prefixes: 1"), "{reloaded}");
@@ -116,7 +116,7 @@ fn sighup_reloads_ip_sets_and_failure_keeps_the_node_running() {
 
     fs::remove_file(geoip_dir.join("FR.cidr")).expect("remove set");
     node.signal("HUP");
-    let recovered = node.wait_for_log("Reloaded IP sets on SIGHUP");
+    let recovered = node.wait_for_log("Reloaded IP sets");
     assert!(recovered.contains("generation: 3"), "{recovered}");
 
     node.signal("TERM");
@@ -189,13 +189,13 @@ fn sighup_reloads_custom_error_pages_configured_in_config_json() {
     assert!(fetch_rejection(addr).ends_with("version one, status 403"));
 
     node.signal("HUP");
-    let reloaded = node.wait_for_log("Reloaded custom error pages on SIGHUP");
+    let reloaded = node.wait_for_log("Reloaded custom error pages");
     assert!(reloaded.contains("loaded: 1, failed: 0"), "{reloaded}");
     assert!(fetch_rejection(addr).ends_with("version two, status 403"));
 
     fs::remove_file(&page).expect("remove page");
     node.signal("HUP");
-    let reloaded = node.wait_for_log("Reloaded custom error pages on SIGHUP");
+    let reloaded = node.wait_for_log("Reloaded custom error pages");
     assert!(reloaded.contains("loaded: 0, failed: 1"), "{reloaded}");
     assert!(fetch_rejection(addr).contains("Ray ID: "));
     assert!(node.is_running(), "a lost page must not stop the node");
@@ -236,7 +236,7 @@ fn sighup_rereads_config_json_on_a_waf_node_and_keeps_it_when_the_file_is_bad() 
         config["domains"][0]["waf"]["ip_blacklist"] = serde_json::json!([]);
     });
     node.signal("HUP");
-    node.wait_for_log("Reloaded the configuration on SIGHUP");
+    node.wait_for_log("Reloaded the configuration");
     assert_eq!(fetch_status(addr), "HTTP/1.1 502 Bad Gateway");
 
     edit_config(&base_dir, |config| {

@@ -9,7 +9,7 @@ use crate::cluster::wire::{
 };
 use crate::config::{DitchConfig, PeerOptions, SyncScope, normalize_domain};
 use bytes::Bytes;
-use futures_util::future::join_all;
+use futures_util::future::{BoxFuture, join_all};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,14 +30,10 @@ struct RoundTarget {
     own_feeds: HashSet<(FileKind, String)>,
     /// Every feed file, which a node that fetches feeds for itself never gets.
     feed_files: HashSet<(FileKind, String)>,
-    config_json: Bytes,
-    fingerprint: String,
+    payload: Payload,
+    /// For nodes that would ignore an access gate, and the domains left out for it.
+    ungated: Option<(Payload, Vec<String>)>,
     domains: usize,
-    /// The domains a node that takes the whole configuration gets.
-    shared_domains: Vec<String>,
-    /// What a scoped push sends: the shared config, with the alert channels it otherwise leaves out.
-    scoped_config: Arc<DitchConfig>,
-    scoped_json: Bytes,
     peer_scopes: BTreeMap<String, BTreeSet<SyncScope>>,
     peers: BTreeMap<String, PeerOptions>,
     /// Custom certificate files of domains with `sync_to_workers`, the only ones a node that takes
@@ -46,7 +42,70 @@ struct RoundTarget {
     node_id: String,
 }
 
+/// The configuration a round sends.
+struct Payload {
+    config_json: Bytes,
+    fingerprint: String,
+    /// The domains a node that takes the whole configuration gets.
+    shared_domains: Vec<String>,
+    /// What a scoped push sends: the shared config, with the alert channels it otherwise leaves out.
+    scoped_config: Arc<DitchConfig>,
+}
+
+impl Payload {
+    fn new(shared: DitchConfig, config: &DitchConfig) -> Result<Self, ClusterError> {
+        let config_json = serde_json::to_vec(&shared)
+            .map_err(ClusterError::Serialize)?
+            .into();
+        let fingerprint = shared_fingerprint(&shared).map_err(ClusterError::Serialize)?;
+        let shared_domains = domain_names(&shared);
+        let mut scoped = shared;
+        scoped.notifications.clone_from(&config.notifications);
+        scoped.reports.clone_from(&config.reports);
+        scoped.event_export.clone_from(&config.event_export);
+        Ok(Self {
+            config_json,
+            fingerprint,
+            shared_domains,
+            scoped_config: Arc::new(scoped),
+        })
+    }
+}
+
+/// `shared` without the domains behind an access gate, and their names, if there are any.
+fn without_gated_domains(shared: &DitchConfig) -> Option<(DitchConfig, Vec<String>)> {
+    let gated =
+        |domain: &crate::config::DomainConfig| domain.access.mode != crate::config::AccessMode::Off;
+    let names: Vec<String> = shared
+        .domains
+        .iter()
+        .filter(|domain| gated(domain))
+        .map(|domain| normalize_domain(&domain.domain).into_owned())
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let mut open = shared.clone();
+    open.domains.retain(|domain| !gated(domain));
+    Some((open, names))
+}
+
 impl RoundTarget {
+    /// What `state` may be sent, with a warning about domains held back from it.
+    fn payload_for(&self, state: &NodeState) -> (&Payload, Option<String>) {
+        match &self.ungated {
+            Some((payload, names)) if !state.has(crate::cluster::wire::FEATURE_ACCESS_GATE) => (
+                payload,
+                Some(format!(
+                    "held back {}: the node runs an older release without the access gate and \
+                     would serve them to everyone; update it",
+                    names.join(", ")
+                )),
+            ),
+            _ => (&self.payload, None),
+        }
+    }
+
     const fn skipped_feeds(&self, fetched_there: bool) -> &HashSet<(FileKind, String)> {
         if fetched_there {
             &self.feed_files
@@ -59,7 +118,6 @@ impl RoundTarget {
 /// What a scoped push to one node carries: the domains chosen for it and their own scopes.
 pub(super) struct PeerPush {
     pub(super) config: Arc<DitchConfig>,
-    pub(super) json: Bytes,
     pub(super) overrides: scopes::DomainScopes,
 }
 
@@ -68,10 +126,9 @@ impl PeerPush {
     /// sides must fingerprint the same overrides.
     pub(super) fn new(
         shared: &Arc<DitchConfig>,
-        shared_json: &Bytes,
         peer: Option<&PeerOptions>,
         accepted: &BTreeSet<SyncScope>,
-    ) -> Result<Self, ClusterError> {
+    ) -> Self {
         let chosen: Option<HashSet<String>> = peer.and_then(|peer| {
             peer.domains.as_ref().map(|list| {
                 list.iter()
@@ -79,18 +136,15 @@ impl PeerPush {
                     .collect()
             })
         });
-        let (config, json) = match &chosen {
+        let config = match &chosen {
             Some(chosen) => {
                 let mut narrowed = (**shared).clone();
                 narrowed
                     .domains
                     .retain(|domain| chosen.contains(normalize_domain(&domain.domain).as_ref()));
-                let json = serde_json::to_vec(&narrowed)
-                    .map_err(ClusterError::Serialize)?
-                    .into();
-                (Arc::new(narrowed), json)
+                Arc::new(narrowed)
             }
-            None => (Arc::clone(shared), shared_json.clone()),
+            None => Arc::clone(shared),
         };
         let present: HashSet<String> = config
             .domains
@@ -114,11 +168,17 @@ impl PeerPush {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(Self {
-            config,
-            json,
-            overrides,
-        })
+        Self { config, overrides }
+    }
+
+    /// Leaves out every setting the node does not take: the receiver would ignore it, but it may
+    /// be a secret that node has no business with.
+    fn reduced_to(mut self, effective: &BTreeSet<SyncScope>) -> Result<Self, ClusterError> {
+        self.config = Arc::new(
+            scopes::offered_config(&self.config, effective, &self.overrides)
+                .map_err(ClusterError::Serialize)?,
+        );
+        Ok(self)
     }
 
     /// The certificate and key files of the domains that take `certificates`, custom and ACME.
@@ -258,8 +318,10 @@ impl ClusterManager {
     }
 
     /// Runs one round against every configured worker and returns where they ended up.
-    pub async fn sync_now(&self) -> Vec<NodeStatus> {
-        self.round(None).await
+    ///
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn sync_now(&self) -> BoxFuture<'_, Vec<NodeStatus>> {
+        Box::pin(self.round(None))
     }
 
     /// Runs a round against `url` alone and returns where it ended up, or `None` when it is no
@@ -355,27 +417,17 @@ impl ClusterManager {
             .collect();
 
         let shared = without_local_domains(shared_config(config), config);
-        let config_json = serde_json::to_vec(&shared)
-            .map_err(ClusterError::Serialize)?
-            .into();
-        let fingerprint = shared_fingerprint(&shared).map_err(ClusterError::Serialize)?;
-        let shared_domains = domain_names(&shared);
-        let mut scoped = shared;
-        scoped.notifications.clone_from(&config.notifications);
-        scoped.reports.clone_from(&config.reports);
-        scoped.event_export.clone_from(&config.event_export);
+        let ungated = without_gated_domains(&shared)
+            .map(|(open, names)| Ok::<_, ClusterError>((Payload::new(open, config)?, names)))
+            .transpose()?;
+        let payload = Payload::new(shared, config)?;
         Ok(RoundTarget {
             manifest,
             own_feeds,
             feed_files,
-            config_json,
-            fingerprint,
+            payload,
+            ungated,
             domains: config.domains.len(),
-            shared_domains,
-            scoped_json: serde_json::to_vec(&scoped)
-                .map_err(ClusterError::Serialize)?
-                .into(),
-            scoped_config: Arc::new(scoped),
             peer_scopes: config
                 .cluster
                 .peer_scopes
@@ -402,6 +454,9 @@ impl ClusterManager {
         let outcome = match (outcome, NodeAddress::parse(url)) {
             (Ok(mut synced), Ok(node)) => {
                 if let Some(warning) = self.renew_node_tls(client, &node, &synced.state).await {
+                    synced.warnings.push(warning);
+                }
+                if let Some(warning) = self.replace_join_key(url, &synced.state).await {
                     synced.warnings.push(warning);
                 }
                 Ok(synced)
@@ -441,6 +496,35 @@ impl ClusterManager {
                 false
             }
         }
+    }
+
+    /// Gives a node that joined a key that was never in a join command. Returns a warning for its
+    /// status when that failed, and tries again with the next round.
+    async fn replace_join_key(&self, url: &str, state: &NodeState) -> Option<String> {
+        let joins = &self.inner.joins;
+        let config = self.inner.engine.snapshot();
+        let key = config.cluster.key_for(url)?;
+        let now = unix_secs(SystemTime::now());
+        if !joins.is_due(url, key, state.tls_expires_unix, now) {
+            return None;
+        }
+        let failed = |err: String| Some(format!("key: the join command's key still works: {err}"));
+        let Some(fresh) = crate::panel::auth::random_hex(32) else {
+            return failed("no randomness available".to_string());
+        };
+        let keys = BTreeMap::from([(url.to_owned(), fresh)]);
+        let (replies, switched) = self.rotate_api_keys(keys, None).await;
+        if !switched {
+            let reason = replies.into_iter().find_map(|reply| reply.result.err());
+            return failed(reason.unwrap_or_else(|| "it could not be saved".to_string()));
+        }
+        info!(url, "Replaced the key of the join command");
+        let (joins, url) = (Arc::clone(joins), url.to_owned());
+        let forgotten = tokio::task::spawn_blocking(move || joins.done(&url)).await;
+        if !matches!(forgotten, Ok(Ok(()))) {
+            warn!("Cannot update the list of open join commands");
+        }
+        None
     }
 
     async fn renew_own_certificate(&self, config: &DitchConfig) {
@@ -612,6 +696,7 @@ impl ClusterManager {
             .cloned()
             .collect();
         let before = client.state(node).await?;
+        let (payload, held_back) = target.payload_for(&before);
         let skip = target.skipped_feeds(self.fetch_feeds_there(client, node, &before).await);
         let manifest: Vec<FileDigest> = manifest
             .into_iter()
@@ -640,7 +725,7 @@ impl ClusterManager {
             refused.note("reload", client.reload(node).await)?;
         }
 
-        let config_differs = before.config_sha256 != target.fingerprint;
+        let config_differs = before.config_sha256 != payload.fingerprint;
         if config_differs {
             // A panel that has not been set up yet would otherwise take every site offline.
             if target.domains == 0 && before.domains > 0 {
@@ -652,7 +737,7 @@ impl ClusterManager {
                 );
             } else {
                 let pushed = client
-                    .put_config(node, target.config_json.clone(), None)
+                    .put_config(node, payload.config_json.clone(), None)
                     .await;
                 refused.note("config", pushed.map(drop))?;
             }
@@ -664,16 +749,13 @@ impl ClusterManager {
             before
         };
 
-        let mut warnings: Vec<String> = plan
-            .kept_kinds
-            .iter()
-            .map(|kind| {
-                format!(
-                    "kept the node's {} files: the panel has none",
-                    kind.as_str()
-                )
-            })
-            .collect();
+        let mut warnings: Vec<String> = held_back.into_iter().collect();
+        warnings.extend(plan.kept_kinds.iter().map(|kind| {
+            format!(
+                "kept the node's {} files: the panel has none",
+                kind.as_str()
+            )
+        }));
         warnings.extend(
             state
                 .missing_certificates
@@ -682,12 +764,12 @@ impl ClusterManager {
         );
 
         let in_sync = refused.0.is_empty()
-            && state.config_sha256 == target.fingerprint
+            && state.config_sha256 == payload.fingerprint
             && !state.reload_pending
             && plan_for(&state.files).is_applied();
         Ok(Synced {
             state,
-            domains: target.shared_domains.clone(),
+            domains: payload.shared_domains.clone(),
             in_sync,
             warnings,
             refused: refused.0,
@@ -707,12 +789,13 @@ impl ClusterManager {
         peer: Option<&PeerOptions>,
     ) -> Result<Synced, ClusterError> {
         let before = client.state(node).await?;
+        let (payload, held_back) = target.payload_for(&before);
         let accepted: BTreeSet<SyncScope> = before.accept.as_ref().map_or_else(
             || SyncScope::ALL.into_iter().collect(),
             |list| list.iter().copied().collect(),
         );
         let effective: BTreeSet<SyncScope> = offered.intersection(&accepted).copied().collect();
-        let push = PeerPush::new(&target.scoped_config, &target.scoped_json, peer, &accepted)?;
+        let push = PeerPush::new(&payload.scoped_config, peer, &accepted).reduced_to(&effective)?;
         let mut carried = effective.clone();
         carried.extend(push.overrides.values().flatten().copied());
         let kinds = scopes::file_kinds(&carried);
@@ -740,7 +823,12 @@ impl ClusterManager {
                 .retain(|file| !skip.contains(&(file.kind, file.name.clone())));
             plan
         };
-        let plan = plan_for(&before.files);
+        // A promoted node keeps its files, and an older release would let this round replace them.
+        let plan = if before.promoted {
+            FilePlan::default()
+        } else {
+            plan_for(&before.files)
+        };
         let mut refused = Refusals::default();
         for file in &plan.upload {
             let (files, kind, name) = (self.inner.files.clone(), file.kind, file.name.clone());
@@ -774,12 +862,15 @@ impl ClusterManager {
                     .to_string(),
             );
         } else if differs(&before) && !effective.is_empty() {
-            let offer = scopes::join_scopes(offered);
+            // Not `offered`: a node that starts to accept more meanwhile would apply the defaults
+            // this push has in place of the rest.
+            let offer = scopes::join_scopes(&effective);
+            let json = serde_json::to_vec(&*push.config).map_err(ClusterError::Serialize)?;
             let domain_scopes = scopes::encode_domain_scopes(&push.overrides);
             let reply = client
                 .put_config(
                     node,
-                    push.json.clone(),
+                    json.into(),
                     Some((&offer, &target.node_id, &domain_scopes)),
                 )
                 .await;
@@ -808,7 +899,7 @@ impl ClusterManager {
                 },
             })
             .collect();
-        let mut warnings = Vec::new();
+        let mut warnings: Vec<String> = held_back.into_iter().collect();
         if state.promoted {
             warnings.push("the node was promoted: its operator must accept each push".to_string());
         } else if !held.is_empty() {
@@ -847,13 +938,7 @@ impl ClusterManager {
         shared.reports.clone_from(&config.reports);
         shared.event_export.clone_from(&config.event_export);
         let all: BTreeSet<SyncScope> = SyncScope::ALL.into_iter().collect();
-        let push = PeerPush::new(
-            &Arc::new(shared),
-            &Bytes::new(),
-            config.cluster.peers.get(url),
-            &all,
-        )
-        .ok()?;
+        let push = PeerPush::new(&Arc::new(shared), config.cluster.peers.get(url), &all);
         Some(
             offered
                 .iter()
@@ -919,19 +1004,52 @@ mod tests {
         let shared = shared_config(&config);
         assert_eq!(shared.telemetry.postgres_url, None);
         assert_ne!(shared.notifications.language, "pl");
-        assert_eq!(json(&target.config_json), value(&shared));
+        assert_eq!(json(&target.payload.config_json), value(&shared));
         assert_eq!(
-            target.fingerprint,
+            target.payload.fingerprint,
             crate::cluster::wire::config_fingerprint(&config).expect("fingerprint")
         );
         let mut scoped = shared;
         scoped.notifications.clone_from(&config.notifications);
         scoped.reports.clone_from(&config.reports);
         scoped.event_export.clone_from(&config.event_export);
-        assert_eq!(json(&target.scoped_json), value(&scoped));
-        assert_eq!(value(&target.scoped_config), value(&scoped));
-        assert_eq!(target.scoped_config.notifications.language, "pl");
+        assert_eq!(value(&target.payload.scoped_config), value(&scoped));
+        assert_eq!(target.payload.scoped_config.notifications.language, "pl");
         assert_eq!((target.domains, target.node_id.as_str()), (0, "panel-1"));
+    }
+
+    #[tokio::test]
+    async fn a_gated_domain_stays_away_from_nodes_without_the_gate() {
+        let base = tempfile::TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(base.path());
+        layout.ensure_directories().expect("directories");
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+        let manager = ClusterManager::new(engine, layout);
+        let config: DitchConfig = serde_json::from_value(serde_json::json!({"domains": [
+            {"domain": "open.example", "mode": {"type": "proxy", "backend_url": "http://10.0.0.1"}},
+            {"domain": "gated.example", "mode": {"type": "proxy", "backend_url": "http://10.0.0.1"},
+             "access": {"mode": "oidc"}},
+        ]}))
+        .expect("config");
+        let target = manager.round_target(&config).await.expect("target");
+
+        let state = |features: &[&str]| {
+            let mut state: NodeState = serde_json::from_value(
+                serde_json::json!({"node_id": "edge", "config_sha256": "", "domains": 0, "files": [],
+                    "reload_pending": false, "missing_certificates": [], "xdp_active": false}),
+            )
+            .expect("state");
+            state.features = features.iter().map(|name| (*name).to_string()).collect();
+            state
+        };
+        let (old, warning) = target.payload_for(&state(&[]));
+        assert_eq!(old.shared_domains, ["open.example"]);
+        assert!(old.scoped_config.find_domain("gated.example").is_none());
+        assert!(warning.is_some_and(|text| text.contains("gated.example")));
+        let (new, warning) =
+            target.payload_for(&state(&[crate::cluster::wire::FEATURE_ACCESS_GATE]));
+        assert_eq!(new.shared_domains.len(), 2);
+        assert_eq!(warning, None);
     }
 
     #[test]
@@ -981,7 +1099,6 @@ mod tests {
             ],
             ..DitchConfig::default()
         });
-        let json = Bytes::from(serde_json::to_vec(&*shared).expect("json"));
         let all: BTreeSet<SyncScope> = SyncScope::ALL.into_iter().collect();
         let peer = PeerOptions {
             name: None,
@@ -994,7 +1111,7 @@ mod tests {
             .into(),
         };
 
-        let push = PeerPush::new(&shared, &json, Some(&peer), &all).expect("push");
+        let push = PeerPush::new(&shared, Some(&peer), &all);
 
         let names: Vec<&str> = push
             .config
@@ -1022,10 +1139,9 @@ mod tests {
             "a custom certificate without sync_to_workers goes; b takes only waf"
         );
 
-        let whole = PeerPush::new(&shared, &json, None, &all).expect("push");
+        let whole = PeerPush::new(&shared, None, &all);
         assert_eq!(whole.config.domains.len(), 3);
         assert!(whole.overrides.is_empty());
-        assert_eq!(whole.json, json);
     }
 
     fn digest(kind: FileKind, name: &str, sha256: &str) -> FileDigest {

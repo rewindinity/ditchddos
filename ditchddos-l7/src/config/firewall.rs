@@ -839,6 +839,24 @@ impl ProtocolsConfig {
             && self.ssh.is_none()
     }
 
+    /// The TCP and UDP ports whose packets a filter of these services reads.
+    #[must_use]
+    pub fn filtered_ports(&self) -> (Vec<u16>, Vec<u16>) {
+        let tcp = self
+            .ftp
+            .iter()
+            .map(|service| service.control_port)
+            .chain(self.ssh.iter().map(|ssh| ssh.port))
+            .collect();
+        let udp = self
+            .wireguard
+            .iter()
+            .map(|service| service.port)
+            .chain(self.dns.iter().map(|service| service.port))
+            .collect();
+        (tcp, udp)
+    }
+
     /// The TCP and UDP ports the services listen on, which the firewall keeps open.
     #[must_use]
     pub fn open_ports(&self) -> (Vec<u16>, Vec<u16>) {

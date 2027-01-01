@@ -2,6 +2,7 @@ import { api } from "../../api.js";
 import { clear, el } from "../../dom.js";
 import {
   button,
+  durationInput,
   editor,
   empty,
   field,
@@ -9,7 +10,6 @@ import {
   input,
   linesInput,
   notice,
-  numberInput,
   section,
   segmented,
   select,
@@ -19,6 +19,7 @@ import {
 } from "../../ui.js";
 import { loadDomain, missing } from "./common.js";
 import { t } from "../../i18n.js";
+import { previewButton, saveDomain } from "./impact.js";
 
 const MATCH_TYPES = [["exact", t("Exact")], ["prefix", t("Prefix")], ["regex", t("Regex")]];
 const OPS = [["set", t("Set")], ["append", t("Append")], ["set_if_absent", t("Set if absent")], ["remove", t("Remove")]];
@@ -126,7 +127,7 @@ function corsSection(cors, touch, errors, preview) {
       field(t("Methods"), input(commaList(cors.allowed_methods), (value) => set("allowed_methods")(parseList(value)))),
       field(t("Request headers"), input(commaList(cors.allowed_headers), (value) => set("allowed_headers")(parseList(value)), { placeholder: "Content-Type, Authorization" })),
       field(t("Exposed headers"), input(commaList(cors.expose_headers), (value) => set("expose_headers")(parseList(value)))),
-      field(t("Cache preflights for (seconds)"), numberInput(cors.max_age_secs, set("max_age_secs"))),
+      field(t("Cache preflights for"), durationInput(cors.max_age_secs, set("max_age_secs"))),
       field(t("Other origins"), select(cors.rejected_origin, [["omit_headers", t("Answer without CORS headers")], ["forbid", t("Refuse with 403")]], set("rejected_origin"))),
     ),
     toggle(cors.allow_credentials, set("allow_credentials"), t("Allow cookies and credentials")),
@@ -345,11 +346,11 @@ export async function render(root, { domain: name }) {
   };
 
   const form = editor(async () => {
-    view = await api.updateDomain(current, view.domain, view.revision);
+    view = await saveDomain(current, view);
     toast(t("CORS and header rules saved"));
     // The controls hold the previous object, so a later edit would never reach this one.
     draw();
-  });
+  }, previewButton(current, () => view));
   const touch = () => {
     form.touch();
     scheduleCheck();

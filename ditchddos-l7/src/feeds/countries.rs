@@ -4,7 +4,7 @@ use super::fetch::{FeedUrl, Fetched, Validators};
 use super::guards::{self, ListParser};
 use super::iso::country_code;
 use super::job;
-use super::presets::{ResolvedSource, resolve, resolved_sources};
+use super::presets::{ResolvedSource, resolve};
 use super::schedule::Schedule;
 use super::state::{HeldResult, Outcome, Removed, RunRecord, SourceState, Trigger};
 use super::{Attempt, Feeds, Header, StateKey, Target, initial_run, unix_now};
@@ -409,7 +409,7 @@ impl Feeds {
                 ripe.into_iter()
                     .filter(|iso| {
                         states.countries.get(iso).is_none_or(|state| {
-                            state.last_error.is_some() || state.digest.is_none()
+                            state.last_error.is_some() || state.last_success.is_none()
                         })
                     })
                     .collect()
@@ -466,6 +466,19 @@ impl Feeds {
             let iso_clock = Instant::now();
             let mut attempt = match self.inner.ripe.country(iso).await {
                 Err(err) => Attempt::failed(err),
+                // Some territories, such as Bouvet Island, have no address of their own. Refusing them
+                // would fail the whole job, and retry it, for as long as they are configured.
+                Ok(resources)
+                    if resources.ipv4.is_empty()
+                        && resources.ipv6.is_empty()
+                        && before.entries == 0
+                        && resolved.min_entries == 1 =>
+                {
+                    Attempt {
+                        bytes: resources.bytes,
+                        ..Attempt::pending()
+                    }
+                }
                 Ok(resources) => {
                     let floors = DEFAULT_MIN_PREFIX;
                     let protected = Arc::clone(&protected);
@@ -990,19 +1003,20 @@ impl Feeds {
                 .filter(|set| set.category == IpSetCategory::GeoIp)
                 .filter_map(|set| country_code(&set.name)),
         );
-        let secret: BTreeSet<String> = resolved_sources(&config.feeds)
-            .into_iter()
-            .filter(ResolvedSource::secret_url)
-            .map(|source| source.url)
-            .collect();
         let countries = codes
             .into_iter()
             .map(|iso| {
                 let mut state = states.countries.get(&iso).cloned().unwrap_or_default();
                 state.history.clear();
-                if state.url.as_ref().is_some_and(|url| secret.contains(url)) {
-                    state.url = state.url.as_deref().map(super::presets::redacted_url);
-                }
+                // Anything else came from a country database, whose URL holds a licence key, also
+                // after the feed was given another URL or removed.
+                state.url = state.url.map(|url| {
+                    if url == PROVIDER_UPLOAD || url == self.inner.ripe.country_url(&iso) {
+                        url
+                    } else {
+                        super::presets::redacted_url(&url)
+                    }
+                });
                 CountryView {
                     provider: resolved
                         .as_ref()
@@ -1045,10 +1059,11 @@ impl Feeds {
     /// The next run of the RIPEstat job, worked out again whenever its definition changes.
     /// RIPEstat countries added since the last plan that were never fetched here, so that a
     /// country picked in the panel gets its set now and not at the next scheduled run. Empty on
-    /// the first plan, which keeps the boot delay, and for a manual schedule.
+    /// the first plan after a start, which keeps the boot delay, and for a manual schedule.
     pub(super) fn added_countries(&self, resolved: &ResolvedCountries) -> Vec<String> {
+        let booting = unix_now() < self.inner.started_at + self.inner.boot_delay.as_secs();
         let planned = self.inner.planned_countries.lock().expect("plan lock");
-        if planned.is_none()
+        if (planned.is_none() && booting)
             || planned.as_ref() == Some(resolved)
             || resolved.schedule == Schedule::Manual
         {

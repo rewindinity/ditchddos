@@ -4,9 +4,9 @@ use crate::config::{ConfigEngine, DitchConfig, MIN_METRICS_TOKEN_BYTES, normaliz
 use crate::panel::single_cert_acceptor;
 use crate::server::admin::{AdminLimits, ApiResponse, run_admin_listener};
 use crate::tls::{CertRegistry, CertSource};
-use crate::waf::BanLookup;
 use crate::xdp::{BanBackend, DROP_SLOTS as XDP_DROP_SLOTS, PASSED_SLOTS as XDP_PASSED_SLOTS};
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
@@ -60,6 +60,7 @@ pub struct MetricsSources {
     pub certs: Option<Arc<CertRegistry>>,
     pub cluster: Option<ClusterManager>,
     pub under_attack: Option<crate::under_attack::UnderAttack>,
+    pub defense: Option<crate::defense::Defense>,
 }
 
 pub struct MetricsServer {
@@ -70,7 +71,15 @@ pub struct MetricsServer {
 
 impl MetricsServer {
     /// `None` while `metrics.enabled` is off.
-    pub async fn start(sources: MetricsSources) -> Result<Option<Self>, MetricsError> {
+    ///
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn start(
+        sources: MetricsSources,
+    ) -> BoxFuture<'static, Result<Option<Self>, MetricsError>> {
+        Box::pin(Self::bind_and_spawn(sources))
+    }
+
+    async fn bind_and_spawn(sources: MetricsSources) -> Result<Option<Self>, MetricsError> {
         let config = sources.engine.snapshot();
         if !config.metrics.enabled {
             return Ok(None);
@@ -247,6 +256,7 @@ pub(crate) fn render(sources: &MetricsSources, config: &DitchConfig) -> String {
         feeds.push(crate::feeds::COUNTRIES_JOB);
     }
     metrics().render_feeds(&mut out, &feeds);
+    super::Metrics::render_streams(&mut out, config);
 
     if let Some(certs) = &sources.certs {
         render_certificates(&mut out, config, certs);
@@ -260,7 +270,117 @@ pub(crate) fn render(sources: &MetricsSources, config: &DitchConfig) -> String {
     if let Some(under_attack) = &sources.under_attack {
         render_under_attack(&mut out, config, under_attack);
     }
+    if let Some(defense) = &sources.defense {
+        render_defense(&mut out, config, &defense.report());
+    }
     out.finish()
+}
+
+fn render_defense(
+    out: &mut Exposition,
+    config: &DitchConfig,
+    report: &crate::defense::DefenseReport,
+) {
+    use crate::config::UpstreamMethod;
+    use crate::defense::bgp::PeerState;
+    use crate::defense::mitigation::MitigationState;
+
+    out.family(&catalog::LINK_BITS_PER_SECOND);
+    for link in &report.links {
+        for (direction, bits) in [("in", link.rx_bps), ("out", link.tx_bps)] {
+            out.sample(
+                catalog::LINK_BITS_PER_SECOND.name,
+                &[("interface", &link.interface), ("direction", direction)],
+                bits,
+            );
+        }
+    }
+    out.family(&catalog::LINK_LOST_PACKETS_PER_SECOND);
+    for link in &report.links {
+        out.sample(
+            catalog::LINK_LOST_PACKETS_PER_SECOND.name,
+            &[("interface", &link.interface)],
+            link.rx_lost_pps,
+        );
+    }
+    out.family(&catalog::LINK_USED_PERCENT);
+    for link in &report.links {
+        if let Some(percent) = link.percent {
+            out.sample(
+                catalog::LINK_USED_PERCENT.name,
+                &[("interface", &link.interface)],
+                percent,
+            );
+        }
+    }
+    out.family(&catalog::CARPET_NETWORKS);
+    out.sample(catalog::CARPET_NETWORKS.name, &[], report.floods.len());
+
+    out.family(&catalog::ESCALATION_STEP);
+    let step_of = |domain: Option<&str>| {
+        report
+            .steps
+            .iter()
+            .find(|rung| rung.domain.as_deref() == domain)
+            .map_or(0, |rung| rung.step as u8)
+    };
+    out.sample(
+        catalog::ESCALATION_STEP.name,
+        &[("domain", "")],
+        step_of(None),
+    );
+    for domain in &config.domains {
+        out.sample(
+            catalog::ESCALATION_STEP.name,
+            &[("domain", &domain.domain)],
+            step_of(Some(&domain.domain)),
+        );
+    }
+
+    out.family(&catalog::UPSTREAM_REQUESTS);
+    for (method, name) in [
+        (UpstreamMethod::Flowspec, "flowspec"),
+        (UpstreamMethod::Http, "http"),
+        (UpstreamMethod::Blackhole, "blackhole"),
+    ] {
+        for (state, label) in [
+            (MitigationState::Suggested, "suggested"),
+            (MitigationState::Active, "active"),
+        ] {
+            let count = report
+                .mitigations
+                .iter()
+                .filter(|entry| entry.method == method && entry.state == state)
+                .count();
+            out.sample(
+                catalog::UPSTREAM_REQUESTS.name,
+                &[("method", name), ("state", label)],
+                count,
+            );
+        }
+    }
+    out.family(&catalog::BGP_SESSION_UP);
+    for peer in &report.peers {
+        out.sample(
+            catalog::BGP_SESSION_UP.name,
+            &[("peer", &peer.address)],
+            u8::from(peer.state == PeerState::Established),
+        );
+    }
+    out.family(&catalog::SHARED_BANS_TOTAL);
+    let shared = &report.shared_bans;
+    for (outcome, count) in [
+        ("offered", shared.offered),
+        ("accepted", shared.accepted),
+        ("refused_protected", shared.refused_protected),
+        ("refused_over_limit", shared.refused_over_limit),
+    ] {
+        out.sample(
+            catalog::SHARED_BANS_TOTAL.name,
+            &[("outcome", outcome)],
+            count,
+        );
+    }
 }
 
 /// One series per configured domain and source, so the label set stays bounded.
@@ -336,7 +456,7 @@ fn render_bans(out: &mut Exposition, bans: &BanBackend) {
     out.sample(
         catalog::XDP_ENFORCED.name,
         &[],
-        u8::from(bans.enforced_at_l3()),
+        u8::from(bans.filters_at_l3()),
     );
 
     let BanBackend::Xdp(maps) = bans else {
@@ -366,6 +486,60 @@ fn render_bans(out: &mut Exposition, bans: &BanBackend) {
         );
     }
     render_synproxy(out, maps);
+    render_shield(out, maps);
+}
+
+fn render_shield(out: &mut Exposition, maps: &crate::xdp::XdpMaps) {
+    let shield = match maps.shield_status() {
+        Ok(Some(shield)) => shield,
+        Ok(None) => return,
+        Err(err) => {
+            warn!(%err, "Failed to read the XDP target maps for the metrics");
+            return;
+        }
+    };
+    out.family(&catalog::XDP_OBSERVED_PACKETS_TOTAL);
+    for observed in &shield.observed {
+        out.sample(
+            catalog::XDP_OBSERVED_PACKETS_TOTAL.name,
+            &[("preset", &observed.preset)],
+            observed.packets,
+        );
+    }
+    out.family(&catalog::XDP_TARGET_PACKETS_TOTAL);
+    for target in &shield.targets {
+        for (verdict, packets) in [
+            ("passed", target.passed_packets),
+            ("dropped", target.dropped_packets),
+        ] {
+            out.sample(
+                catalog::XDP_TARGET_PACKETS_TOTAL.name,
+                &[("target", &target.name), ("verdict", verdict)],
+                packets,
+            );
+        }
+    }
+    out.family(&catalog::XDP_TARGET_BYTES_TOTAL);
+    for target in &shield.targets {
+        for (verdict, total) in [
+            ("passed", target.passed_bytes),
+            ("dropped", target.dropped_bytes),
+        ] {
+            out.sample(
+                catalog::XDP_TARGET_BYTES_TOTAL.name,
+                &[("target", &target.name), ("verdict", verdict)],
+                total,
+            );
+        }
+    }
+    out.family(&catalog::XDP_SERVICE_DROPPED_PACKETS_TOTAL);
+    for drop in &shield.service_drops {
+        out.sample(
+            catalog::XDP_SERVICE_DROPPED_PACKETS_TOTAL.name,
+            &[("service", &drop.service), ("reason", &drop.reason)],
+            drop.packets,
+        );
+    }
 }
 
 const SYNPROXY_EVENTS: [(usize, &str); 10] = [
@@ -494,6 +668,7 @@ mod tests {
             certs: None,
             cluster: None,
             under_attack: None,
+            defense: None,
         };
 
         let text = render(&sources, &engine.snapshot());

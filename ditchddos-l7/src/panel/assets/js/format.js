@@ -1,4 +1,4 @@
-import { numberLocale, t, timeLocale, tn } from "./i18n.js";
+import { language, numberLocale, t, timeLocale, tn } from "./i18n.js";
 
 const whole = new Intl.NumberFormat(numberLocale);
 const short = new Intl.NumberFormat(numberLocale, { notation: "compact", maximumFractionDigits: 1 });
@@ -48,6 +48,19 @@ export function clock(unixSeconds) {
   return new Date(unixSeconds * 1000).toLocaleTimeString(timeLocale);
 }
 
+export const dayName = (date) => date.toLocaleDateString(timeLocale, { weekday: "short", day: "numeric" });
+
+export const hourName = (hour) => `${String(hour).padStart(2, "0")}:00`;
+
+const regions = new Intl.DisplayNames([language], { type: "region" });
+export function countryName(code) {
+  try {
+    return regions.of(code);
+  } catch {
+    return code;
+  }
+}
+
 export function dateTime(unixSeconds) {
   const date = new Date(unixSeconds * 1000);
   // The year shows only when it is not this one, so an expiry a year ahead does not read as past.
@@ -84,6 +97,7 @@ const LAYERS = {
   "path rules": t("path rules"),
   challenges: t("challenges"),
   "Under Attack": t("Under Attack"),
+  "adaptive protection": t("adaptive protection"),
   "protocol checks": t("protocol checks"),
   "WAF rules": t("WAF rules"),
   "none: requests reached the backend": t("none: requests reached the backend"),

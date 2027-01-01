@@ -80,10 +80,17 @@ export const api = {
   logs: (filters) => request("GET", `logs?${new URLSearchParams(filters)}`),
 
   domains: () => request("GET", "domains"),
+  domain: (name) => request("GET", `domains/${segment(name)}`),
   createDomain: (domain, certificate) =>
     request("POST", "domains", { json: certificate ? { domain, certificate } : { domain } }),
-  updateDomain: (name, domain, revision) =>
-    request("PUT", `domains/${segment(name)}`, { json: { domain, revision } }),
+  updateDomain: (name, domain, revision, ignoreRuleTests = false) =>
+    request("PUT", `domains/${segment(name)}`, { json: { domain, revision, ignore_rule_tests: ignoreRuleTests } }),
+  previewDomain: (name, domain, revision) =>
+    request("POST", `domains/${segment(name)}/preview`, { json: { domain, revision } }),
+  ruleTests: () => request("GET", "rules/tests"),
+  saveRuleTests: (name, tests) => request("PUT", `rules/tests/${segment(name)}`, { json: tests }),
+  trafficSample: () => request("GET", "rules/sample"),
+  saveTrafficSample: (settings) => request("PUT", "rules/sample", { json: settings }),
   deleteDomain: (name) => request("DELETE", `domains/${segment(name)}`),
   purgeCache: (name, target) =>
     request("POST", `domains/${segment(name)}/purge`, target ? { json: target } : {}),
@@ -93,6 +100,9 @@ export const api = {
     request("GET", `domains/${segment(name)}/connections${filter ? `?${new URLSearchParams({ filter })}` : ""}`),
   testCacheRule: (name, test) =>
     request("POST", `domains/${segment(name)}/cache/test`, { json: test }),
+  defense: () => request("GET", "defense"),
+  actOnDefense: (command) => request("POST", "defense/upstream", { json: command }),
+  saveDefense: (settings) => request("PUT", "defense/settings", { json: settings }),
   underAttack: () => request("GET", "under-attack"),
   switchUnderAttack: (switchReq) => request("POST", "under-attack", { json: switchReq }),
   switchDomainUnderAttack: (name, switchReq) =>
@@ -140,6 +150,7 @@ export const api = {
   threats: (limit = 1000) => request("GET", `threats?limit=${limit}`),
   promoteThreats: (selection) => request("POST", "threats/promote", { json: selection }),
   forgetThreats: (selection) => request("POST", "threats/forget", { json: selection }),
+  saveAdaptive: (settings) => request("PUT", "settings/adaptive", { json: settings }),
   saveScanProtection: (settings) => request("PUT", "settings/scan", { json: settings }),
   savePages: (pages) => request("PUT", "settings/pages", { json: pages }),
   saveThreatSettings: (settings) => request("PUT", "settings/threats", { json: settings }),
@@ -174,9 +185,7 @@ export const api = {
   firewall: () => request("GET", "xdp/firewall"),
   captures: () => request("GET", "xdp/captures"),
   signatures: () => request("GET", "signatures"),
-  simulation: (node) => request("GET", node ? `simulation?node=${encodeURIComponent(node)}` : "simulation"),
-  startSimulation: (start) => request("POST", "simulation", { json: start }),
-  abortSimulation: (from) => request("POST", "simulation/abort", { json: from ? { from } : {} }),
+  testRules: (query) => request("POST", "rules/test", { json: query }),
   importOpenApi: (domain, document) => request("POST", `domains/${segment(domain)}/api/openapi`, { json: document }),
   createApiKey: (domain, name) => request("POST", `domains/${segment(domain)}/api/keys`, { json: { name } }),
   enforceSignature: (domain, id) => request("POST", `signatures/${segment(domain)}/${segment(id)}/enforce`),
@@ -186,6 +195,13 @@ export const api = {
   updateFirewall: (firewall, confirmNoListener = false) =>
     request("PUT", "xdp/firewall", { json: { firewall, confirm_no_listener: confirmNoListener } }),
   confirmFirewall: () => request("POST", "xdp/firewall/confirm"),
+  streams: () => request("GET", "streams"),
+  updateStreams: (streams) => request("PUT", "streams", { json: { streams } }),
+  shield: () => request("GET", "xdp/shield"),
+  updateShield: (change) => request("PUT", "xdp/shield", { json: change }),
+  dropPacketSignature: (id) => request("POST", `xdp/signatures/${encodeURIComponent(id)}/drop`),
+  observePacketSignature: (id) => request("POST", `xdp/signatures/${encodeURIComponent(id)}/observe`),
+  removePacketSignature: (id) => request("DELETE", `xdp/signatures/${encodeURIComponent(id)}`),
   updateProtocols: (protocols) => request("PUT", "xdp/protocols", { json: { protocols } }),
 
   upstreams: () => request("GET", "upstreams"),

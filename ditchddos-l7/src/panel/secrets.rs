@@ -114,6 +114,9 @@ fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
             redact_header_values(target.get_mut("headers"), marker);
         }
     }
+    if let Some(upstream) = value.pointer_mut("/defense/upstream") {
+        redact_upstream(upstream, marker);
+    }
     for token in value
         .pointer_mut("/panel/api_tokens")
         .and_then(Value::as_array_mut)
@@ -138,6 +141,7 @@ fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
     {
         redact_at(domain, &["challenge", "turnstile_secret_key"], marker);
         redact_at(domain, &["waf", "api", "auth", "hs256_secret"], marker);
+        redact_at(domain, &["access", "oidc", "client_secret"], marker);
     }
     for source in value
         .pointer_mut("/feeds/sources")
@@ -151,6 +155,75 @@ fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
         );
         if database {
             redact_at(source, &["url"], marker);
+        }
+    }
+}
+
+/// The BGP passwords and the headers of the provider's API, which carry its key.
+fn redact_upstream(upstream: &mut Value, marker: &dyn Fn(&Value) -> String) {
+    for peer in upstream
+        .pointer_mut("/bgp/peers")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        redact_at(peer, &["password"], marker);
+    }
+    for http in upstream
+        .get_mut("http")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for call in ["/start/headers", "/stop/headers"] {
+            redact_header_values(http.pointer_mut(call), marker);
+        }
+    }
+}
+
+/// Every setting, defaults included, without the credentials.
+pub(super) fn redacted_defense(
+    defense: &crate::config::DefenseConfig,
+) -> Result<Value, serde_json::Error> {
+    let mut upstream = serde_json::to_value(&defense.upstream)?;
+    redact_upstream(&mut upstream, &|_| REDACTED.to_owned());
+    Ok(serde_json::json!({
+        "link": defense.link,
+        "carpet": defense.carpet,
+        "escalation": defense.escalation,
+        "upstream": upstream,
+        "shared_bans": defense.shared_bans,
+    }))
+}
+
+/// A credential returns only to the peer or host it was given for.
+pub(super) fn restore_upstream(
+    imported: &mut crate::config::UpstreamConfig,
+    current: &crate::config::UpstreamConfig,
+) {
+    for peer in imported.bgp.iter_mut().flat_map(|bgp| &mut bgp.peers) {
+        if is_redacted(peer.password.as_deref()) {
+            peer.password = current
+                .bgp
+                .iter()
+                .flat_map(|bgp| &bgp.peers)
+                .find(|old| (old.address, old.port) == (peer.address, peer.port))
+                .and_then(|old| old.password.clone());
+        }
+    }
+    let origin = |url: &str| {
+        let url: http::Uri = url.parse().ok()?;
+        Some((url.scheme()?.clone(), url.authority()?.clone()))
+    };
+    for http in &mut imported.http {
+        let old = current.http.iter().find(|old| old.name == http.name);
+        for (call, old) in [
+            (&mut http.start, old.map(|old| &old.start)),
+            (&mut http.stop, old.map(|old| &old.stop)),
+        ] {
+            let same = origin(&call.url);
+            let old = old.filter(|old| same.is_some() && origin(&old.url) == same);
+            restore_headers(&mut call.headers, old.map(|old| &old.headers));
         }
     }
 }
@@ -317,6 +390,7 @@ pub(super) fn restore(imported: &mut DitchConfig, current: &DitchConfig) {
         }
         restore_headers(&mut hook.headers, old.map(|old| &old.headers));
     }
+    restore_upstream(&mut imported.defense.upstream, &current.defense.upstream);
     for sink in &mut imported.event_export.sinks {
         let old = current
             .event_export
@@ -400,6 +474,15 @@ pub(super) fn restore(imported: &mut DitchConfig, current: &DitchConfig) {
                     _ => None,
                 });
         }
+        let oidc = &mut domain.access.oidc;
+        if is_redacted(oidc.client_secret.as_deref()) {
+            oidc.client_secret = current
+                .domains
+                .iter()
+                .find(|old| normalize_domain(&old.domain) == name)
+                .filter(|old| old.access.oidc.issuer == oidc.issuer)
+                .and_then(|old| old.access.oidc.client_secret.clone());
+        }
         let secret = &mut domain.challenge.turnstile_secret_key;
         if is_redacted(secret.as_deref()) {
             let name = normalize_domain(&domain.domain);
@@ -476,6 +559,24 @@ mod tests {
             }))
             .expect("domain"),
         ];
+        config.defense.upstream = serde_json::from_value(serde_json::json!({
+            "bgp": {
+                "local_as": 64512, "router_id": "192.0.2.1",
+                "peers": [{ "address": "192.0.2.2", "remote_as": 64513, "password": "bgp-password" }],
+            },
+            "http": [{
+                "name": "provider",
+                "start": {
+                    "url": "https://api.provider.example/start",
+                    "headers": { "authorization": "Bearer start-key" },
+                },
+                "stop": {
+                    "url": "https://api.provider.example/stop",
+                    "headers": { "authorization": "Bearer stop-key" },
+                },
+            }],
+        }))
+        .expect("upstream");
         config
     }
 
@@ -500,6 +601,9 @@ mod tests {
             "tk_ntfy-secret",
             "ntfy-password",
             "smtp-password",
+            "bgp-password",
+            "start-key",
+            "stop-key",
         ] {
             assert!(!text.contains(secret), "{secret} leaked");
         }

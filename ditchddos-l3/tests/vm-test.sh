@@ -2,7 +2,8 @@
 # Boots the host kernel in a throwaway KVM guest: bpf() and XDP need no sudo there, and nothing can
 # touch this machine's interfaces or /sys/fs/bpf. Needs /dev/kvm and a readable kernel image.
 # VM_ONLY=name,... runs only those scenarios of vm-guest.sh (scenario_ left out). OBJECT=path tests
-# that BPF object instead of the one this checkout builds.
+# that BPF object instead of the one this checkout builds. FUZZ_FRAMES and FUZZ_SEED send more, or
+# other, random packets in the datapath scenario.
 set -euo pipefail
 
 tests=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -12,10 +13,11 @@ kernel=${KERNEL:-/boot/vmlinuz-linux}
 modules=${MODULES:-/usr/lib/modules/$(uname -r)}
 
 make -s -C "$l3" all build/datapath_test build/synproxy_peer build/xdp_pass.o
+target=${CARGO_TARGET_DIR:-$l7/target}
 cargo build --quiet --manifest-path "$l7/Cargo.toml" --bin ditchddos
 test_binary() {
 	cargo test --manifest-path "$l7/Cargo.toml" --test "$1" --no-run 2>&1 |
-		grep -o "target/debug/[^ )]*/$1-[0-9a-f]*" | head -n 1
+		grep -o "debug/[^ )]*/$1-[0-9a-f]*" | head -n 1
 }
 pinned_test=$(test_binary xdp_pinned)
 quic_test=$(test_binary quic_xdp)
@@ -37,14 +39,15 @@ install_with_libraries() {
 }
 
 for tool in bash ip mount ping curl sleep cat grep rm seq insmod mkdir sed env sysctl tc ls cp head tail stat chmod \
-	setpriv ln sh awk sort basename date id mv timeout tr readlink; do
-	install_with_libraries "$(command -v "$tool")" "$root/usr/bin/$tool"
+	setpriv nsenter ln sh awk sort basename date id mv timeout tr readlink cut; do
+	# From the system directories: a wrapper earlier in PATH is a script that the guest cannot run.
+	install_with_libraries "$(PATH=/usr/bin:/usr/sbin:/bin:/sbin type -P "$tool")" "$root/usr/bin/$tool"
 done
 install_with_libraries "$l3/build/ditchddos-xdp" "$root/ditchddos/ditchddos-xdp"
 install_with_libraries "$l3/build/datapath_test" "$root/ditchddos/datapath_test"
-install_with_libraries "$l7/target/debug/ditchddos" "$root/ditchddos/ditchddos"
-install_with_libraries "$l7/$pinned_test" "$root/ditchddos/xdp_pinned"
-install_with_libraries "$l7/$quic_test" "$root/ditchddos/quic_xdp"
+install_with_libraries "$target/debug/ditchddos" "$root/ditchddos/ditchddos"
+install_with_libraries "$target/$pinned_test" "$root/ditchddos/xdp_pinned"
+install_with_libraries "$target/$quic_test" "$root/ditchddos/quic_xdp"
 install_with_libraries "$l3/build/synproxy_peer" "$root/ditchddos/synproxy_peer"
 cp "$l3/build/xdp_pass.o" "$root/ditchddos/"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 7 -subj /CN=e2e.test \
@@ -107,6 +110,6 @@ timeout "${VM_TIMEOUT:-600}" qemu-system-x86_64 -enable-kvm -cpu host -smp "${VM
 	-nographic -kernel "$kernel" -initrd "$work/initramfs.zst" \
 	-netdev user,id=n0,restrict=on -device virtio-net-pci,netdev=n0 \
 	-netdev user,id=n1,restrict=on -device virtio-net-pci,netdev=n1,ctrl_guest_offloads=off \
-	-append "console=ttyS0 quiet panic=-1 rdinit=/init ditchddos.only=${VM_ONLY:-all}" | tr -d '\r' | tee "$work/console.log"
+	-append "console=ttyS0 quiet panic=-1 rdinit=/init ditchddos.only=${VM_ONLY:-all} DATAPATH_FUZZ_FRAMES=${FUZZ_FRAMES:-100000} DATAPATH_FUZZ_SEED=${FUZZ_SEED:-0}" | tr -d '\r' | tee "$work/console.log"
 
 grep -q '^VM_RESULT=0$' "$work/console.log"

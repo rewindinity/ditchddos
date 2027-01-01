@@ -163,6 +163,13 @@ impl Panel {
                     ));
                 };
                 source.url = Some(stored);
+                // The marker only ever stands for a licence URL, which another format would show.
+                if crate::feeds::resolve(source).is_ok_and(|resolved| !resolved.secret_url()) {
+                    return Err(Refusal::unprocessable(format!(
+                        "feed {} needs its URL",
+                        source.name
+                    )));
+                }
             }
             config.feeds.sources = sources;
             Ok(())

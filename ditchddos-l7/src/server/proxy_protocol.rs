@@ -30,9 +30,9 @@ pub(crate) enum ProxyHeaderError {
 }
 
 /// `Some` once the header is complete: the client it names, if any, and its length.
-type Parsed = Option<(Option<SocketAddr>, usize)>;
+pub(crate) type Parsed = Option<(Option<SocketAddr>, usize)>;
 
-fn parse(buf: &[u8], mode: ProxyProtocolMode) -> Result<Parsed, ProxyHeaderError> {
+pub(crate) fn parse(buf: &[u8], mode: ProxyProtocolMode) -> Result<Parsed, ProxyHeaderError> {
     let v1 = matches!(mode, ProxyProtocolMode::V1 | ProxyProtocolMode::Any);
     let v2 = matches!(mode, ProxyProtocolMode::V2 | ProxyProtocolMode::Any);
     let prefix_of = |signature: &[u8]| {

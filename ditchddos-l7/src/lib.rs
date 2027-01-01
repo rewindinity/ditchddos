@@ -1,5 +1,7 @@
 //! DitchDDoS L7 WAF, Reverse Proxy, XDP Integration, and Control Plane.
 
+pub mod access;
+pub mod adaptive;
 pub mod agents;
 pub mod apiguard;
 pub mod bans;
@@ -10,25 +12,33 @@ pub mod config;
 pub mod config_check;
 #[cfg(unix)]
 pub mod control;
+pub mod defense;
 pub mod edge;
 pub mod emergency;
 pub mod error_pages;
 pub mod export;
 pub mod feeds;
+#[cfg(any(test, fuzzing))]
+pub mod fuzzing;
+pub mod graphql;
 pub mod i18n;
 pub mod ipset;
 pub mod layout;
 pub mod metrics;
 pub mod net;
 pub mod notify;
+#[cfg(unix)]
+pub mod operate;
 pub mod optimization;
 pub mod panel;
 pub mod postgres_tls;
 pub mod proxy;
+pub mod replay;
+pub(crate) mod rule_test;
 pub mod server;
 pub mod setup;
-pub mod simulation;
 pub mod static_host;
+pub mod streams;
 pub(crate) mod striped;
 pub mod supervise;
 pub mod telemetry;
@@ -40,6 +50,7 @@ pub mod waf;
 pub mod waiting_room;
 pub mod xdp;
 
+use futures_util::future::BoxFuture;
 use std::sync::Arc;
 use thiserror::Error;
 use tracing::{error, info, warn};
@@ -121,6 +132,7 @@ pub struct RuntimeContext {
     pub manual_bans: bans::ManualBans,
     pub threats: threats::ThreatStore,
     pub under_attack: under_attack::UnderAttack,
+    pub defense: defense::Defense,
     /// The panel's ACME certificate, kept apart from those of protected domains.
     pub panel_certs: Arc<tls::CertRegistry>,
     /// Written to XDP before the QUIC listener issues its first connection ID.
@@ -130,12 +142,19 @@ pub struct RuntimeContext {
 
 impl RuntimeContext {
     /// Initializes directory layout, loads lock-free configuration, and verifies eBPF maps when XDP is required.
-    pub async fn bootstrap(args: &CliArgs) -> Result<Self, BootstrapError> {
+    ///
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn bootstrap(args: &CliArgs) -> BoxFuture<'_, Result<Self, BootstrapError>> {
+        Box::pin(Self::prepare(args))
+    }
+
+    async fn prepare(args: &CliArgs) -> Result<Self, BootstrapError> {
         let mode = args.operating_mode();
         let xdp_active = args.requires_xdp();
 
         let layout = DirectoryLayout::with_config_path(args.base_dir(), args.config_path());
         layout.ensure_directories()?;
+        static_host::guard::protect(&layout);
 
         let config_engine = ConfigEngine::load_or_init(layout.config_file()).await?;
         let post_quantum = config_engine.load().listeners.post_quantum;
@@ -179,6 +198,10 @@ impl RuntimeContext {
         .await?;
         restore_ban_snapshot(&layout, &bans).await;
         let error_pages = ErrorPages::new(layout.templates_errors_dir());
+        let defense = defense::Defense::load(
+            config_engine.clone(),
+            mode.runs_waf().then(|| layout.defense_file()),
+        );
 
         info!(
             ?mode,
@@ -199,6 +222,7 @@ impl RuntimeContext {
             manual_bans,
             threats,
             under_attack,
+            defense,
             panel_certs: Arc::default(),
             quic_cids,
             feeds,
@@ -357,6 +381,13 @@ async fn start_ban_backend(
                 .with_under_attack(under_attack.clone())
                 .start();
             xdp::FirewallController::new(Arc::clone(&maps), config_engine.clone(), mode).start();
+            xdp::StageController::new(
+                Arc::clone(&maps),
+                config_engine.clone(),
+                ip_sets.clone(),
+                under_attack.clone(),
+            )
+            .start();
             xdp::spawn_offload(Arc::clone(&maps), config_engine.clone(), ip_sets.clone());
             BanBackend::Xdp(maps)
         }
@@ -375,7 +406,9 @@ fn open_xdp_maps(
 fn note_xdp_unavailable(layout: &DirectoryLayout, err: Option<&BootstrapError>) {
     let path = layout.xdp_unavailable_file();
     let written = match err {
-        Some(err) => std::fs::write(&path, format!("{err}\n")),
+        // Replaced rather than written into, which would follow a link in its place.
+        Some(err) => layout::write_atomic(&path, format!("{err}\n").as_bytes(), false)
+            .map_err(|err| err.source),
         None => match std::fs::remove_file(&path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             other => other,
@@ -456,6 +489,30 @@ mod tests {
         assert!(matches!(ctx.bans, BanBackend::Memory(_)));
         assert!(!ctx.bans.enforced_at_l3());
         assert!(ctx.layout.xdp_unavailable_file().is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_xdp_note_and_the_templates_never_follow_a_link() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(tmp.path().join("base"));
+        let victim = tmp.path().join("victim");
+        let absent = tmp.path().join("absent");
+        std::fs::write(&victim, "kept").expect("write");
+        std::fs::create_dir_all(layout.templates_errors_dir()).expect("templates");
+        symlink(&absent, layout.templates_errors_dir().join("403.html")).expect("link");
+        layout.ensure_directories().expect("dirs");
+        assert!(!absent.exists());
+
+        symlink(&victim, layout.xdp_unavailable_file()).expect("link");
+        let err = layout
+            .verify_xdp_environment(std::path::Path::new("/none\nssh-ed25519 AAAA\n"))
+            .expect_err("no such directory");
+        note_xdp_unavailable(&layout, Some(&err.into()));
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "kept");
+        let note = std::fs::read_to_string(layout.xdp_unavailable_file()).expect("read");
+        assert_eq!(note.lines().count(), 1, "{note}");
     }
 
     fn no_xdp_args(tmp: &TempDir) -> CliArgs {

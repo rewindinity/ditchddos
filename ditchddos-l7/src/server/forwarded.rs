@@ -221,7 +221,7 @@ fn header_hops(
 }
 
 /// The `for` parameter of one `Forwarded` element (RFC 7239).
-fn forwarded_for(element: &str) -> Option<&str> {
+pub(crate) fn forwarded_for(element: &str) -> Option<&str> {
     element.split(';').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
         name.trim()
@@ -231,7 +231,7 @@ fn forwarded_for(element: &str) -> Option<&str> {
 }
 
 /// An address with an optional port, IPv6 in brackets when it has one, and optionally quoted.
-fn parse_node(raw: &str) -> Option<IpAddr> {
+pub(crate) fn parse_node(raw: &str) -> Option<IpAddr> {
     let raw = raw.trim();
     let raw = raw
         .strip_prefix('"')

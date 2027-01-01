@@ -64,6 +64,14 @@ static const struct preset presets[] = {
 	{ "asn", PRESET_ASN, 1 },
 };
 
+/* What has a command of its own to switch it, and can observe like a preset. */
+static const struct preset observable[] = {
+	{ "firewall", PRESET_FIREWALL, 1 },
+	{ "protocol", PRESET_PROTOCOL, 1 },
+	{ "target", PRESET_TARGET, 1 },
+	{ "signature", PRESET_SIGNATURE, 1 },
+};
+
 struct limit {
 	const char *name;
 	size_t offset;
@@ -160,6 +168,9 @@ static const struct stat_name stat_names[] = {
 	{ "drop_synproxy", PRESET_SYNPROXY },
 	{ "drop_firewall", PRESET_FIREWALL },
 	{ "drop_protocol", PRESET_PROTOCOL },
+	{ "drop_tcp_state", PRESET_TCP_STATE },
+	{ "drop_target", PRESET_TARGET },
+	{ "drop_signature", PRESET_SIGNATURE },
 };
 
 static const struct stat_name synproxy_stat_names[] = {
@@ -213,17 +224,24 @@ static const char *const legacy_local_networks[] = {
 	"169.254.0.0/16", "0.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7",
 };
 
-static const char *const local_networks[] = { "127.0.0.0/8", "169.254.0.0/16", "::1/128",
-					       "fe80::/10" };
+/* No router passes fe80::/10 on, so a sender there shares the segment, as DHCPv6 servers do. */
+static const char *const link_networks[] = { "fe80::/10" };
+/* Upstreams that do not filter bogons let these through with a forged source. */
+static const char *const local_networks[] = { "127.0.0.0/8", "169.254.0.0/16", "::1/128" };
 
 /*
  * An interface prefix inside these is this host's own infrastructure. A public prefix is not trusted,
  * because a hosting subnet holds other tenants, and none of these is trusted where no interface
- * uses it, because upstreams that do not filter bogons let them be spoofed from anywhere.
+ * uses it, because upstreams that do not filter bogons let them be spoofed from anywhere. For the
+ * same reason the prefix of an interface no filtered one leads to, such as docker0's, only keeps its
+ * sources out of lists and bans.
  */
 static const char *const private_networks[] = {
 	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7",
 };
+
+/* A VLAN on a bond in a bridge has three; the bound only ends a loop. */
+#define INTERFACE_LAYERS 6
 
 static const char *pin_dir = DITCHDDOS_PIN_DIR;
 
@@ -239,47 +257,128 @@ static void fail(const char *format, ...)
 	exit(1);
 }
 
+static const char short_help[] =
+	"ditchddos-xdp: drops attack packets before they reach this server\n"
+	"\n"
+	"Everyday commands:\n"
+	"  status                    what is attached, and what it dropped\n"
+	"  bans                      who is banned\n"
+	"  ban IP [SECONDS]          ban an address; without SECONDS until unbanned\n"
+	"  unban IP                  let an address back in\n"
+	"  firewall status           which ports are open\n"
+	"  attach IFACE              start filtering a network card, such as eth0\n"
+	"  detach                    stop filtering\n"
+	"\n"
+	"More: limits, SYN proxy, QUIC, protected services, captures\n"
+	"  ditchddos-xdp help all    every command and option\n"
+	"  ditchddos-xdp help NAME   one command, such as firewall\n"
+	"\n"
+	"Locked out of this server? ditchddos-off turns all filtering off.\n";
+
+static const char full_help[] =
+	"usage: ditchddos-xdp [-d pin_dir] COMMAND\n"
+	"  attach [-o object] [-P preset,...|none] [-B] [-L] [-g group] [-m 1|2|4|8|16] IFACE...\n"
+	"  detach [IFACE...]\n"
+	"  status\n"
+	"  limit [NAME VALUE]...\n"
+	"  guard [pps|pps_burst|ban_after|ban_window_secs|ban_secs VALUE]...   (0 = off)\n"
+	"  amp add|del PORT\n"
+	"  preset NAME on|off|observe    (observe counts what it would drop)\n"
+	"  ban IP [SECONDS] [ditchddos|ratelimit|manual]   (0 or no SECONDS = permanent)\n"
+	"  unban IP|IPV6_PREFIX\n"
+	"  bans\n"
+	"  flush ditchddos|ratelimit|manual\n"
+	"  cidr add pass|trust|geoblock|malicious|asn|manual PREFIX [SET_ID]\n"
+	"  cidr del PREFIX\n"
+	"  cidr load pass|trust|geoblock|malicious|asn|manual SET_ID FILE\n"
+	"  synproxy on|off|auto|status\n"
+	"  synproxy budget PPS [BURST]   (0 = unlimited)\n"
+	"  synproxy validated PPS [BURST]  (SYNs per validated address that skip it)\n"
+	"  synproxy port add|del PORT\n"
+	"  quic on|off|status\n"
+	"  quic ports PORT...\n"
+	"  quic initial PPS [BURST]\n"
+	"  quic unknown PPS [BURST]      (0 drops versions other than 1 and 2)\n"
+	"  quic cid PPS [BURST]          (packets per connection ID we issued)\n"
+	"  firewall status|list|confirm\n"
+	"  firewall mode no_block|allow_selected|deny_selected\n"
+	"  firewall ssh PORT [-f]        (enforces; -f without a listener on PORT)\n"
+	"  firewall icmp allow|limit|deny\n"
+	"  firewall allow|deny tcp|udp|tcp_udp PORT[-PORT] [SOURCE]\n"
+	"  firewall del tcp|udp|tcp_udp PORT[-PORT] [SOURCE]\n"
+	"  firewall admin add|del PREFIX (passes every rule)\n"
+	"  target list\n"
+	"  target add PROFILE PREFIX [tcp|udp|tcp_udp [PORT[-PORT]]]\n"
+	"  target del PREFIX\n"
+	"  target profile PROFILE [SETTING VALUE]...  (limits, guard, presets on|off|host,\n"
+	"          observe|ignore_lists|allow_only|syn_reset|no_tcp_state on|off)\n"
+	"  target allow|deny|unlist PROFILE PREFIX    (sources, for this target alone)\n"
+	"  service list\n"
+	"  service port add NAME PORT[-PORT]\n"
+	"  service port del tcp|udp PORT[-PORT]\n"
+	"  service NAME rate|packets|total PER_SECOND [BURST]   (0 = off)\n"
+	"  tcpstate on|off|observe|status\n"
+	"  tcpstate budget PPS [BURST]   (segments of no connection that still pass)\n"
+	"  signature list|clear\n"
+	"  capture -w FILE|- [-s SECONDS] [-d drop|pass|both] [-P preset] [-p port] [-r proto]\n"
+	"          [-n one_in] [-m max_pps]   (pcap, the first 128 bytes of each packet)\n"
+	"  -B: do not trust local address space, for untrusted private segments\n"
+	"  -L: attach the TC programs through clsact even where tcx exists\n"
+	"  -g: group that may open the pins (default: " SERVICE_GROUP " if it exists)\n"
+	"  -m: divide the ban and rate tables, about 360 MB whole (default: by the RAM size)\n";
+
+/* The command being parsed, so that a mistake in it shows its own lines and not everyone's. */
+static const char *current_command;
+
+/* Prints the lines of one command, each with its continuation lines, or returns 0 without any. */
+static int command_help(FILE *out, const char *command)
+{
+	size_t length = strlen(command);
+	const char *line = full_help;
+	int found = 0, inside = 0;
+
+	while (length && *line) {
+		const char *end = strchr(line, '\n') + 1;
+		int continues = !strncmp(line, "   ", 3);
+
+		if (!continues)
+			inside = !strncmp(line, "  ", 2) && !strncmp(line + 2, command, length) &&
+				 (line[2 + length] == ' ' || line[2 + length] == '\n');
+		/* The options at the end of the list are all of `attach`. */
+		if (!strncmp(line, "  -", 3))
+			inside = !strcmp(command, "attach");
+		if (inside) {
+			if (!found++)
+				fputs("usage: ditchddos-xdp [-d pin_dir] COMMAND\n", out);
+			fwrite(line, 1, (size_t)(end - line), out);
+		}
+		line = end;
+	}
+	return found;
+}
+
 static void usage(void)
 {
-	fputs("usage: ditchddos-xdp [-d pin_dir] COMMAND\n"
-	      "  attach [-o object] [-P preset,...|none] [-B] [-L] [-g group] [-m 1|2|4|8|16] IFACE...\n"
-	      "  detach [IFACE...]\n"
-	      "  status\n"
-	      "  limit [NAME VALUE]...\n"
-	      "  guard [pps|pps_burst|ban_after|ban_window_secs|ban_secs VALUE]...   (0 = off)\n"
-	      "  amp add|del PORT\n"
-	      "  preset NAME on|off\n"
-	      "  ban IP [SECONDS] [ditchddos|ratelimit|manual]   (0 or no SECONDS = permanent)\n"
-	      "  unban IP\n"
-	      "  bans\n"
-	      "  flush ditchddos|ratelimit|manual\n"
-	      "  cidr add pass|trust|geoblock|malicious|asn|manual PREFIX [SET_ID]\n"
-	      "  cidr del PREFIX\n"
-	      "  cidr load pass|trust|geoblock|malicious|asn|manual SET_ID FILE\n"
-	      "  synproxy on|off|auto|status\n"
-	      "  synproxy budget PPS [BURST]   (0 = unlimited)\n"
-	      "  synproxy validated PPS [BURST]  (SYNs per validated address that skip it)\n"
-	      "  synproxy port add|del PORT\n"
-	      "  quic on|off|status\n"
-	      "  quic ports PORT...\n"
-	      "  quic initial PPS [BURST]\n"
-	      "  quic unknown PPS [BURST]      (0 drops versions other than 1 and 2)\n"
-	      "  quic cid PPS [BURST]          (packets per connection ID we issued)\n"
-	      "  firewall status|list|confirm\n"
-	      "  firewall mode no_block|allow_selected|deny_selected\n"
-	      "  firewall ssh PORT [-f]        (enforces; -f without a listener on PORT)\n"
-	      "  firewall icmp allow|limit|deny\n"
-	      "  firewall allow|deny tcp|udp|tcp_udp PORT[-PORT] [SOURCE]\n"
-	      "  firewall del tcp|udp|tcp_udp PORT[-PORT] [SOURCE]\n"
-	      "  firewall admin add|del PREFIX (passes every rule)\n"
-	      "  capture -w FILE|- [-s SECONDS] [-d drop|pass|both] [-P preset] [-p port] [-r proto]\n"
-	      "          [-n one_in] [-m max_pps]   (pcap, the first 128 bytes of each packet)\n"
-	      "  -B: do not trust local address space, for untrusted private segments\n"
-	      "  -L: attach the TC programs through clsact even where tcx exists\n"
-	      "  -g: group that may open the pins (default: " SERVICE_GROUP " if it exists)\n"
-	      "  -m: divide the ban and rate tables, about 310 MB whole (default: by the RAM size)\n",
-	      stderr);
+	if (!current_command) {
+		fputs(short_help, stderr);
+	} else if (!command_help(stderr, current_command)) {
+		fprintf(stderr, "unknown command: %s\n\n", current_command);
+		fputs(short_help, stderr);
+	}
 	exit(2);
+}
+
+static int cmd_help(int argc, char **argv)
+{
+	if (argc < 2) {
+		fputs(short_help, stdout);
+	} else if (!strcmp(argv[1], "all")) {
+		fputs(full_help, stdout);
+	} else if (!command_help(stdout, argv[1])) {
+		fprintf(stderr, "unknown command: %s\n", argv[1]);
+		return 2;
+	}
+	return 0;
 }
 
 static void pin_path(char *path, size_t size, const char *name)
@@ -676,15 +775,26 @@ static int same_network(const struct network *a, const struct network *b)
 	       !memcmp(a->addr, b->addr, sizeof(a->addr));
 }
 
-static size_t add_network(struct network *list, size_t count, const struct network *network)
+struct local_network {
+	struct network network;
+	__u16 set_id; /* CIDR_SET_LOCAL or CIDR_SET_LOCAL_LISTS */
+};
+
+static size_t add_network(struct local_network *list, size_t count, const struct network *network,
+			  __u16 set_id)
 {
 	char text[INET6_ADDRSTRLEN + 4];
 
-	for (size_t i = 0; i < count; i++)
-		if (same_network(&list[i], network))
-			return count;
+	for (size_t i = 0; i < count; i++) {
+		if (!same_network(&list[i].network, network))
+			continue;
+		if (set_id == CIDR_SET_LOCAL)
+			list[i].set_id = set_id;
+		return count;
+	}
 	if (count < CIDR_LOCAL_MAX_ENTRIES) {
-		list[count] = *network;
+		list[count].network = *network;
+		list[count].set_id = set_id;
 		return count + 1;
 	}
 	format_network(network, text, sizeof(text));
@@ -703,15 +813,61 @@ static __u32 mask_length(const void *mask, size_t bytes)
 	return bits;
 }
 
-static size_t local_address_space(struct network *list)
+static int pin_exists(const char *name)
+{
+	char path[PATH_MAX];
+
+	pin_path(path, sizeof(path), name);
+	return !access(path, F_OK);
+}
+
+static int link_pinned(const char *name)
+{
+	char pin[NAME_MAX + 1];
+
+	snprintf(pin, sizeof(pin), DITCHDDOS_LINK_PREFIX "%s", name);
+	return pin_exists(pin);
+}
+
+/*
+ * Whether what arrives on a filtered interface, one of `names` or one attached before, can come from
+ * the network of `name`: its own, or that of a bridge, bond or VLAN on top of it.
+ */
+static int leads_to(const char *name, char *const *names, int count, int depth)
+{
+	char path[PATH_MAX];
+	struct dirent *entry;
+	int found = link_pinned(name);
+	DIR *dir;
+
+	for (int i = 0; i < count && !found; i++)
+		found = !strcmp(names[i], name);
+	if (found || depth == 0)
+		return found;
+	snprintf(path, sizeof(path), "/sys/class/net/%s", name);
+	dir = opendir(path);
+	if (!dir)
+		return 0;
+	while (!found && (entry = readdir(dir)))
+		if (!strncmp(entry->d_name, "lower_", 6))
+			found = leads_to(entry->d_name + 6, names, count, depth - 1);
+	closedir(dir);
+	return found;
+}
+
+static size_t local_address_space(struct local_network *list, char *const *names, int name_count)
 {
 	struct network privates[ARRAY_SIZE(private_networks)], network;
 	struct ifaddrs *addresses, *at;
 	size_t count = 0;
 
+	for (size_t i = 0; i < ARRAY_SIZE(link_networks); i++) {
+		parse_builtin(link_networks[i], &network);
+		count = add_network(list, count, &network, CIDR_SET_LOCAL);
+	}
 	for (size_t i = 0; i < ARRAY_SIZE(local_networks); i++) {
 		parse_builtin(local_networks[i], &network);
-		count = add_network(list, count, &network);
+		count = add_network(list, count, &network, CIDR_SET_LOCAL_LISTS);
 	}
 	for (size_t i = 0; i < ARRAY_SIZE(private_networks); i++)
 		parse_builtin(private_networks[i], &privates[i]);
@@ -744,7 +900,11 @@ static size_t local_address_space(struct network *list)
 		mask_addr(network.addr, network.prefixlen);
 		for (size_t i = 0; i < ARRAY_SIZE(privates); i++)
 			if (network_contains(&privates[i], &network)) {
-				count = add_network(list, count, &network);
+				count = add_network(list, count, &network,
+						    leads_to(at->ifa_name, names, name_count,
+							     INTERFACE_LAYERS) ?
+							    CIDR_SET_LOCAL :
+							    CIDR_SET_LOCAL_LISTS);
 				break;
 			}
 	}
@@ -765,13 +925,15 @@ static struct cidr_local_key local_key(const struct network *network)
  * Trusted entries are recorded, so that a prefix an interface no longer has, or all of them under
  * -B, can be removed again. An entry an operator put at the same prefix is left as it is.
  */
-static void seed_local_networks(int trust_local)
+static void seed_local_networks(int trust_local, char *const *names, int name_count)
 {
 	const struct cidr_rule local = { .action = CIDR_ACTION_TRUST, .set_id = CIDR_SET_LOCAL };
+	const struct cidr_rule lists = { .action = CIDR_ACTION_TRUST, .set_id = CIDR_SET_LOCAL_LISTS };
 	const struct cidr_rule legacy = { .action = CIDR_ACTION_PASS };
-	struct network wanted[CIDR_LOCAL_MAX_ENTRIES], network;
+	struct local_network wanted[CIDR_LOCAL_MAX_ENTRIES];
+	struct network network;
 	struct cidr_local_key key, next;
-	size_t count = trust_local ? local_address_space(wanted) : 0;
+	size_t count = trust_local ? local_address_space(wanted, names, name_count) : 0;
 	int fd_v4 = open_cidr("xdp_cidr_v4"), fd_v6 = open_cidr("xdp_cidr_v6");
 	int record = open_map("xdp_cidr_local"), have_key;
 	char text[INET6_ADDRSTRLEN + 4];
@@ -793,29 +955,37 @@ static void seed_local_networks(int trust_local)
 		network.family = (int)key.family;
 		network.prefixlen = key.prefixlen;
 		memcpy(network.addr, key.addr, sizeof(network.addr));
-		while (i < count && !same_network(&wanted[i], &network))
+		while (i < count && !same_network(&wanted[i].network, &network))
 			i++;
 		if (i == count) {
 			remove_if_rule(fd_v4, fd_v6, &network, &local);
+			remove_if_rule(fd_v4, fd_v6, &network, &lists);
 			bpf_map_delete_elem(record, &key);
 		}
 		key = next;
 	}
 
 	for (size_t i = 0; i < count; i++) {
-		format_network(&wanted[i], text, sizeof(text));
-		key = local_key(&wanted[i]);
+		const struct network *at = &wanted[i].network;
+		const struct cidr_rule *want = wanted[i].set_id == CIDR_SET_LOCAL ? &local : &lists;
+		const char *extent = want == &local ? "" : " (lists and bans only)";
+
+		format_network(at, text, sizeof(text));
+		key = local_key(at);
 		if (bpf_map_update_elem(record, &key, &one, BPF_ANY))
 			fail("recording %s: %s", text, strerror(errno));
-		if (!cidr_update(fd_v4, fd_v6, &wanted[i], &local, BPF_NOEXIST)) {
-			printf("trusted: %s\n", text);
+		if (!cidr_update(fd_v4, fd_v6, at, want, BPF_NOEXIST)) {
+			printf("trusted: %s%s\n", text, extent);
 			continue;
 		}
 		if (errno != EEXIST)
 			fail("trusting %s: %s", text, strerror(errno));
-		if (!cidr_covering(fd_v4, fd_v6, &wanted[i], &rule) &&
-		    !memcmp(&rule, &local, sizeof(rule))) {
-			printf("trusted: %s\n", text);
+		if (!cidr_covering(fd_v4, fd_v6, at, &rule) &&
+		    (!memcmp(&rule, &local, sizeof(rule)) || !memcmp(&rule, &lists, sizeof(rule)))) {
+			if (memcmp(&rule, want, sizeof(rule)) &&
+			    cidr_update(fd_v4, fd_v6, at, want, BPF_ANY))
+				fail("trusting %s: %s", text, strerror(errno));
+			printf("trusted: %s%s\n", text, extent);
 			continue;
 		}
 		bpf_map_delete_elem(record, &key);
@@ -862,14 +1032,6 @@ static void seed_filters(void)
 	close(fd);
 }
 
-static int pin_exists(const char *name)
-{
-	char path[PATH_MAX];
-
-	pin_path(path, sizeof(path), name);
-	return !access(path, F_OK);
-}
-
 /*
  * Preallocated whole when created, which is most of the memory the object takes. The operator ban
  * lists keep their size, so that L7's manual list fits on any host.
@@ -880,6 +1042,8 @@ static const char *const sized_maps[] = {
 	"xdp_bucket_quic",	"xdp_bucket_quic_vn",	"xdp_bucket_validated", "xdp_bucket_quic_cid",
 	"xdp_bucket_synproxy",	"xdp_syn_validated",	"xdp_syn_validated_v4", "xdp_syn_validated_nets",
 	"xdp_strikes",		"xdp_bucket_proto",
+	"xdp_tcp_flows",	"xdp_tcp_half",		"xdp_service_pending",
+	"xdp_destinations",
 };
 
 /*
@@ -1446,6 +1610,12 @@ static int is_program_pin(const char *name)
 	       !strncmp(name, TC_EGRESS_PREFIX, strlen(TC_EGRESS_PREFIX));
 }
 
+/* Whoever can write this map can take the filter out of the path. */
+static int is_root_pin(const char *name)
+{
+	return is_program_pin(name) || !strcmp(name, "xdp_programs");
+}
+
 /*
  * Pins are created 0600 for their creator, and BPF_OBJ_GET checks read and write permission on the
  * pin itself, so the group needs both on every map pin and search permission on the way there.
@@ -1473,7 +1643,7 @@ static void grant_group_access(gid_t gid)
 			fail("checking %s/%s: %s", pin_dir, entry->d_name, strerror(errno));
 		if (!S_ISREG(st.st_mode))
 			continue;
-		if (is_program_pin(entry->d_name)) {
+		if (is_root_pin(entry->d_name)) {
 			if (fchmodat(dir_fd, entry->d_name, 0600, 0))
 				fail("restricting %s/%s: %s", pin_dir, entry->d_name, strerror(errno));
 			continue;
@@ -1499,6 +1669,8 @@ static void grant_group_access(gid_t gid)
 }
 
 static void refresh_firewall_kernel(int flows_ready);
+static void seed_stages(void);
+static void refresh_local_addresses(void);
 
 static void pin_program(struct bpf_program *program)
 {
@@ -1508,8 +1680,23 @@ static void pin_program(struct bpf_program *program)
 	if (unlink(path) && errno != ENOENT)
 		fprintf(stderr, "ditchddos-xdp: replacing %s: %s\n", path, strerror(errno));
 	if (bpf_program__pin(program, path))
-		fprintf(stderr, "ditchddos-xdp: pinning %s (the self-test needs it): %s\n", path,
+		fprintf(stderr, "ditchddos-xdp: pinning %s (the rule test needs it): %s\n", path,
 			strerror(errno));
+}
+
+/*
+ * No seeded or edited limits have both bucket prefixes at 0. Attach writes the limits last, so an
+ * attach that stopped before then left maps nothing has filled yet.
+ */
+static int limits_unseeded(void)
+{
+	struct xdp_limits limits = {};
+	__u32 zero = 0;
+	int fd = open_map("xdp_limits"), unseeded;
+
+	unseeded = !bpf_map_lookup_elem(fd, &zero, &limits) && !limits.v4_prefix && !limits.v6_prefix;
+	close(fd);
+	return unseeded;
 }
 
 static int cmd_attach(int argc, char **argv)
@@ -1519,7 +1706,8 @@ static int cmd_attach(int argc, char **argv)
 	struct bpf_program *program, *ingress, *egress;
 	struct group *group;
 	char config_path[PATH_MAX];
-	int opt, fresh, fresh_synproxy, fresh_quic, fresh_guard, failed = 0, trust_local = 1, grant = 0;
+	int opt, fresh, fresh_synproxy, fresh_quic, fresh_guard, fresh_stages, failed = 0;
+	int trust_local = 1, grant = 0;
 	int legacy_tc = 0, tc_ready = 1, divisor_chosen = 0, attached = 0;
 	unsigned int divisor = 0;
 	gid_t gid = 0;
@@ -1565,6 +1753,7 @@ static int cmd_attach(int argc, char **argv)
 	fresh_synproxy = !pin_exists("xdp_synproxy_config");
 	fresh_quic = !pin_exists("xdp_quic_config");
 	fresh_guard = !pin_exists("xdp_source_guard");
+	fresh_stages = !pin_exists("xdp_stage_config");
 
 	LIBBPF_OPTS(bpf_object_open_opts, open_opts, .pin_root_path = pin_dir);
 	object = bpf_object__open_file(object_path, &open_opts);
@@ -1586,8 +1775,7 @@ static int cmd_attach(int argc, char **argv)
 		     "which discards live bans and loaded CIDR sets",
 		     object_path, pin_dir);
 
-	if (fresh)
-		seed_filters();
+	fresh = fresh || limits_unseeded();
 	if (fresh || preset_list) {
 		seed_presets(preset_list);
 	} else {
@@ -1597,13 +1785,18 @@ static int cmd_attach(int argc, char **argv)
 		seed_manual_block(fd);
 		close(fd);
 	}
-	seed_local_networks(trust_local);
-	if (fresh_synproxy)
+	seed_local_networks(trust_local, argv + optind, argc - optind);
+	if (fresh || fresh_synproxy)
 		seed_synproxy();
-	if (fresh_quic)
+	if (fresh || fresh_quic)
 		seed_quic();
-	if (fresh_guard)
+	if (fresh || fresh_guard)
 		seed_guard();
+	if (fresh || fresh_stages)
+		seed_stages();
+	if (fresh)
+		seed_filters();
+	refresh_local_addresses();
 	seed_synproxy_key();
 
 	program = bpf_object__find_program_by_name(object, "xdp_filter");
@@ -1751,7 +1944,15 @@ static void print_presets(void)
 		__u32 id = presets[i].id, enabled = 0;
 
 		bpf_map_lookup_elem(fd, &id, &enabled);
-		printf("preset %-13s %s\n", presets[i].name, enabled ? "on" : "off");
+		printf("preset %-13s %s\n", presets[i].name,
+		       enabled == PRESET_OBSERVE ? "observe" : enabled ? "on" : "off");
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(observable); i++) {
+		__u32 id = observable[i].id, state = 0;
+
+		bpf_map_lookup_elem(fd, &id, &state);
+		if (state == PRESET_OBSERVE)
+			printf("preset %-13s observe\n", observable[i].name);
 	}
 	close(fd);
 }
@@ -1968,6 +2169,7 @@ static void print_cidr_hint(void)
 }
 
 static void print_firewall(void);
+static void print_stages(void);
 
 static int cmd_status(void)
 {
@@ -1981,6 +2183,7 @@ static int cmd_status(void)
 	print_synproxy();
 	print_quic();
 	print_firewall();
+	print_stages();
 	return 0;
 }
 
@@ -2069,6 +2272,9 @@ static int cmd_synproxy(int argc, char **argv)
 	}
 	write_synproxy(fd, &config);
 	close(fd);
+	/* Attach may have run before the network came up, and the proxy leaves other addresses alone. */
+	if ((!strcmp(argv[1], "on") || !strcmp(argv[1], "auto")) && pin_exists("xdp_local_addrs"))
+		refresh_local_addresses();
 	if (config.mode == SYNPROXY_AUTO)
 		puts("auto: ditchddos switches the proxy on and off; without it the state stays as is");
 	if (config.active && !config.handshake_ready)
@@ -2472,6 +2678,8 @@ static void print_firewall(void)
 		printf("firewall: a change waits for `ditchddos-xdp firewall confirm`\n");
 }
 
+static const char *service_name(__u32 kind);
+
 static void list_firewall(void)
 {
 	struct fw_src_key key, next;
@@ -2491,9 +2699,9 @@ static void list_firewall(void)
 		       cell & FW_PORT_TCP_ALWAYS ? " tcp-always" : "",
 		       cell & FW_PORT_UDP_ALWAYS ? " udp-always" : "");
 		if ((cell >> FW_PORT_TCP_KIND_SHIFT) & 0xff)
-			printf(" tcp-service %u", (cell >> FW_PORT_TCP_KIND_SHIFT) & 0xff);
+			printf(" tcp-service %s", service_name((cell >> FW_PORT_TCP_KIND_SHIFT) & 0xff));
 		if ((cell >> FW_PORT_UDP_KIND_SHIFT) & 0xff)
-			printf(" udp-service %u", (cell >> FW_PORT_UDP_KIND_SHIFT) & 0xff);
+			printf(" udp-service %s", service_name((cell >> FW_PORT_UDP_KIND_SHIFT) & 0xff));
 		putchar('\n');
 	}
 	while (!bpf_map_get_next_key(rules_fd, previous, &next)) {
@@ -2684,6 +2892,8 @@ static int cmd_firewall(int argc, char **argv)
 	print_firewall();
 	return 0;
 }
+
+#include "ditchddos_xdp_stages.h"
 
 struct capture_session {
 	FILE *out;
@@ -2922,13 +3132,23 @@ static int cmd_preset(int argc, char **argv)
 	__u32 enabled;
 	int fd;
 
-	if (argc != 3 || (strcmp(argv[2], "on") && strcmp(argv[2], "off")))
+	if (argc != 3)
 		usage();
 	preset = find_preset(argv[1]);
+	for (size_t i = 0; !preset && i < ARRAY_SIZE(observable); i++)
+		if (!strcmp(observable[i].name, argv[1]))
+			preset = &observable[i];
 	if (!preset)
 		fail("unknown preset: %s", argv[1]);
 
-	enabled = !strcmp(argv[2], "on");
+	enabled = parse_state(argv[2]);
+	if (!enabled && preset->id >= PRESET_FIREWALL)
+		fail("%s is switched off by its own command; here it takes on or observe", preset->name);
+	/* Lists of bans drop in either state: a ban is a decision that was made already. */
+	if (enabled == PRESET_OBSERVE && preset->id < PRESET_GEOBLOCK)
+		fail("%s is a ban list, which cannot only observe", preset->name);
+	if (enabled == PRESET_OBSERVE && !pin_exists("xdp_observed"))
+		fail("the attached filter is older and would drop; attach again first");
 	fd = open_map("xdp_presets_config");
 	if (bpf_map_update_elem(fd, &preset->id, &enabled, BPF_ANY))
 		fail("writing preset %s: %s", preset->name, strerror(errno));
@@ -3001,27 +3221,61 @@ static int cmd_ban(int argc, char **argv)
 	return 0;
 }
 
+/* Removes the ban stored for exactly this network, or for one address when it is one. */
+static int remove_ban(const struct network *network, int fd)
+{
+	int whole = network->prefixlen == (network->family == AF_INET ? 32 : 128);
+	char text[INET6_ADDRSTRLEN + 4];
+	struct ban_entry ban;
+
+	if (fd < 0)
+		return 0;
+	if (!whole && (bpf_map_lookup_elem(fd, network->addr, &ban) ||
+		       !(ban.flags & BAN_FLAG_PREFIX) || ban.prefixlen != network->prefixlen))
+		return 0;
+	if (!bpf_map_delete_elem(fd, network->addr))
+		return 1;
+	if (errno != ENOENT) {
+		format_network(network, text, sizeof(text));
+		fail("unbanning %s: %s", text, strerror(errno));
+	}
+	return 0;
+}
+
 static int cmd_unban(int argc, char **argv)
 {
-	struct network address;
-	int fd, removed;
+	struct network target;
+	struct xdp_limits limits;
+	char text[INET6_ADDRSTRLEN + 4];
+	__u32 zero = 0;
+	int bans, autobans, limits_fd, removed;
 
 	if (argc != 2)
 		usage();
-	parse_address(argv[1], &address);
-	fd = open_banlist(address.family);
-	removed = !bpf_map_delete_elem(fd, address.addr);
-	if (!removed && errno != ENOENT)
-		fail("unbanning %s: %s", argv[1], strerror(errno));
-	close(fd);
-	fd = open_autobans(address.family);
-	if (fd >= 0) {
-		if (!bpf_map_delete_elem(fd, address.addr))
-			removed = 1;
-		else if (errno != ENOENT)
-			fail("unbanning %s: %s", argv[1], strerror(errno));
-		close(fd);
+	if (parse_network(argv[1], &target) || (target.family == AF_INET && target.prefixlen != 32))
+		fail("not an IP address or a banned IPv6 network: %s", argv[1]);
+	bans = open_banlist(target.family);
+	autobans = open_autobans(target.family);
+	removed = remove_ban(&target, bans);
+	removed |= remove_ban(&target, autobans);
+	/* The filter bans the network of an IPv6 source, which keeps every address of it out. */
+	if (target.family == AF_INET6 && target.prefixlen == 128) {
+		limits_fd = open_map("xdp_limits");
+		if (!bpf_map_lookup_elem(limits_fd, &zero, &limits) && limits.v6_ban_prefix &&
+		    limits.v6_ban_prefix < 128) {
+			target.prefixlen = (__u32)limits.v6_ban_prefix;
+			mask_addr(target.addr, target.prefixlen);
+			if (remove_ban(&target, bans) | remove_ban(&target, autobans)) {
+				format_network(&target, text, sizeof(text));
+				printf("unbanned its network %s\n", text);
+				removed = 1;
+			}
+		}
+		close(limits_fd);
 	}
+	close(bans);
+	if (autobans >= 0)
+		close(autobans);
 	if (!removed) {
 		fprintf(stderr, "%s is not banned\n", argv[1]);
 		return 1;
@@ -3166,7 +3420,7 @@ static __u16 parse_set_id(const char *text)
 
 	if (end == text || *end || id >= CIDR_SET_MANAGED)
 		fail("invalid set id: %s (ids from %d belong to the L7 sync)", text, CIDR_SET_MANAGED);
-	if (id == CIDR_SET_LOCAL)
+	if (id == CIDR_SET_LOCAL || id == CIDR_SET_LOCAL_LISTS)
 		fail("invalid set id: %s (it marks the local address space that attach trusts)", text);
 	return (__u16)id;
 }
@@ -3187,19 +3441,20 @@ static char *trim_line(char *line)
 static int cidr_load(int fd_v4, int fd_v6, const struct cidr_rule *rule, const char *path)
 {
 	FILE *file = fopen(path, "r");
-	char line[256];
+	char *line = NULL;
+	size_t capacity = 0;
 	unsigned long loaded = 0, invalid = 0;
 	int full = 0;
 
 	if (!file)
 		fail("opening %s: %s", path, strerror(errno));
-	while (fgets(line, sizeof(line), file)) {
+	while (getline(&line, &capacity, file) != -1) {
 		char *entry = trim_line(line);
 		struct network network;
 
 		if (!*entry)
 			continue;
-		if (parse_network(entry, &network)) {
+		if (parse_network(entry, &network) || !network.prefixlen) {
 			invalid++;
 			continue;
 		}
@@ -3211,6 +3466,7 @@ static int cidr_load(int fd_v4, int fd_v6, const struct cidr_rule *rule, const c
 		}
 		loaded++;
 	}
+	free(line);
 	fclose(file);
 
 	printf("loaded %lu prefixes from %s (%lu invalid lines skipped)\n", loaded, path, invalid);
@@ -3235,6 +3491,9 @@ static int cmd_cidr(int argc, char **argv)
 	if (!strcmp(argv[1], "add") && (argc == 4 || argc == 5)) {
 		if (parse_network(argv[3], &network))
 			fail("not a prefix: %s", argv[3]);
+		if (!network.prefixlen)
+			fail("%s is every address; add its two halves (/1) if that is what you want",
+			     argv[3]);
 		rule = cidr_rule_for(argv[2], argc == 5 ? parse_set_id(argv[4]) : 0);
 		if (cidr_update(fd_v4, fd_v6, &network, &rule, BPF_ANY))
 			fail("adding %s: %s", argv[3], strerror(errno));
@@ -3260,6 +3519,8 @@ int main(int argc, char **argv)
 	const char *command;
 	int opt;
 
+	if (argc > 1 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")))
+		return cmd_help(1, argv);
 	while ((opt = getopt(argc, argv, "+d:")) != -1) {
 		if (opt == 'd')
 			pin_dir = optarg;
@@ -3272,6 +3533,9 @@ int main(int argc, char **argv)
 	command = argv[optind];
 	argc -= optind;
 	argv += optind;
+	if (!strcmp(command, "help"))
+		return cmd_help(argc, argv);
+	current_command = command;
 
 	if (!strcmp(command, "attach"))
 		return cmd_attach(argc, argv);
@@ -3303,6 +3567,14 @@ int main(int argc, char **argv)
 		return cmd_quic(argc, argv);
 	if (!strcmp(command, "firewall"))
 		return cmd_firewall(argc, argv);
+	if (!strcmp(command, "target"))
+		return cmd_target(argc, argv);
+	if (!strcmp(command, "service"))
+		return cmd_service(argc, argv);
+	if (!strcmp(command, "tcpstate"))
+		return cmd_tcpstate(argc, argv);
+	if (!strcmp(command, "signature"))
+		return cmd_signature(argc, argv);
 	if (!strcmp(command, "capture"))
 		return cmd_capture(argc, argv);
 	usage();

@@ -841,9 +841,8 @@ async fn the_control_socket_runs_every_feed_and_reports_each() {
     let control = ControlServer::start_with(
         &socket,
         ControlTargets {
-            acme: None,
             feeds: Some(node.feeds.clone()),
-            under_attack: None,
+            ..ControlTargets::default()
         },
     )
     .await
@@ -1029,6 +1028,76 @@ async fn a_country_added_later_is_fetched_at_once_and_alone() {
         1,
         "PL is not fetched again"
     );
+}
+
+#[tokio::test]
+async fn countries_configured_again_are_fetched_at_once() {
+    let ripe = ListServer::start(None).await;
+    ripe.serve(&ripe_path("PL"), ripe_answer(&["45.10.0.0/16"], &[]));
+    ripe.serve(&ripe_path("DE"), ripe_answer(&["45.20.0.0/16"], &[]));
+    let node = Node::start_ripe(json!({ "countries": { "codes": ["PL"] } }), &ripe).await;
+    let service = node.feeds.spawn();
+    let filled = async |iso: &str| {
+        for _ in 0..100 {
+            if node.has_country_file(iso) && !node.feeds.countries_running() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    };
+    assert!(filled("PL").await);
+
+    let mut config = (*node.engine.snapshot()).clone();
+    let mut countries = config.feeds.countries.take().expect("countries");
+    node.engine.save_local(config.clone()).expect("save");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    countries.codes = vec!["DE".into()];
+    config.feeds.countries = Some(countries);
+    node.engine.save_local(config).expect("save");
+
+    let again = filled("DE").await;
+    service.shutdown().await;
+    assert!(again, "DE does not wait for the next scheduled run");
+}
+
+#[tokio::test]
+async fn a_territory_without_addresses_does_not_fail_the_job() {
+    let ripe = ListServer::start(None).await;
+    ripe.serve(&ripe_path("PL"), ripe_answer(&["45.10.0.0/16"], &[]));
+    ripe.serve(&ripe_path("BV"), ripe_answer(&[], &[]));
+    let node = Node::start_ripe(
+        json!({ "countries": { "codes": ["PL", "BV"], "schedule": "manual" } }),
+        &ripe,
+    )
+    .await;
+    let run = node
+        .feeds
+        .update_countries(None, Trigger::Manual)
+        .await
+        .expect("job");
+    assert_eq!((run.outcome, run.error), (Outcome::Updated, None));
+    assert!(!node.has_country_file("BV"));
+    assert!(
+        node.feeds
+            .update_countries(None, Trigger::Retry)
+            .await
+            .is_err(),
+        "nothing is left to retry"
+    );
+
+    ripe.serve(&ripe_path("PL"), ripe_answer(&[], &[]));
+    let run = node
+        .feeds
+        .update_countries(None, Trigger::Manual)
+        .await
+        .expect("job");
+    assert_eq!(
+        run.outcome,
+        Outcome::Failed,
+        "a country that had addresses is not emptied"
+    );
+    assert_eq!(node.country("45.10.1.1").as_deref(), Some("PL"));
 }
 
 #[tokio::test]
@@ -1713,6 +1782,15 @@ async fn a_country_database_feed_fills_only_its_countries_and_keeps_its_url_secr
     assert!(!shown.contains("vendor-secret"), "{shown}");
     let countries = serde_json::to_string(&node.feeds.countries_report()).expect("json");
     assert!(!countries.contains("vendor-secret"), "{countries}");
+
+    // The state still holds the old URL once the feed has another one.
+    let before = (*node.engine.snapshot()).clone();
+    let mut config = before.clone();
+    config.feeds.sources[0].url = Some(server.url("/other.csv.gz"));
+    node.engine.save_local(config).expect("save");
+    let countries = serde_json::to_string(&node.feeds.countries_report()).expect("json");
+    assert!(!countries.contains("vendor-secret"), "{countries}");
+    node.engine.save_local(before).expect("save");
 
     assert_eq!(node.update("dbip").await.outcome, Outcome::NotModified);
 

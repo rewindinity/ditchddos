@@ -8,7 +8,7 @@ use dashmap::DashMap;
 use http::StatusCode;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -23,9 +23,17 @@ const NORMAL_STRIDE: u64 = 16;
 const INCIDENT_STRIDE: u64 = 4;
 const MIN_COVERAGE: f64 = 0.8;
 const MAX_NORMAL_RATE: f64 = 0.01;
+/// Of normal traffic, the share that may run the software a signature names, whatever it asks for.
+const MAX_CLIENT_NORMAL_RATE: f64 = 0.25;
+/// A part of the attack large enough to be a botnet of its own, when several attack together.
+const MIN_FLEET_COVERAGE: f64 = 0.25;
+/// Such a part may also be new visitors, so normal traffic must have next to nothing like it.
+const MAX_FLEET_NORMAL_RATE: f64 = 0.001;
 const MAX_CLEARED_SHARE: f64 = 0.05;
 const MIN_CLEARED_FOR_REMOVAL: u64 = 20;
 const MAX_LABEL: usize = 160;
+/// Features in one signature.
+const MAX_COMBINED: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,70 +43,137 @@ pub enum Feature {
     HeaderOrder,
     Method,
     QueryShape,
+    Http2,
 }
 
-pub const FEATURES: [Feature; 5] = [
+pub const FEATURES: [Feature; 6] = [
     Feature::Ja4,
     Feature::UserAgent,
     Feature::HeaderOrder,
     Feature::Method,
     Feature::QueryShape,
+    Feature::Http2,
+];
+
+/// What a client's software decides, as opposed to what it asks for.
+const CLIENT_FEATURES: [Feature; 4] = [
+    Feature::Ja4,
+    Feature::UserAgent,
+    Feature::HeaderOrder,
+    Feature::Http2,
 ];
 
 type Vector = [u64; FEATURES.len()];
 
 fn hash(value: &str) -> u64 {
+    hash_pieces(std::iter::once(value))
+}
+
+/// The hash of the pieces joined together, so that no request pays for joining them.
+fn hash_pieces<'a>(pieces: impl Iterator<Item = &'a str>) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    value.hash(&mut hasher);
+    for piece in pieces {
+        hasher.write(piece.as_bytes());
+    }
     hasher.finish()
 }
 
-fn bounded(value: &str) -> String {
-    value[..value.floor_char_boundary(MAX_LABEL)].to_owned()
+fn bounded(value: &str) -> &str {
+    &value[..value.floor_char_boundary(MAX_LABEL)]
 }
 
-/// The features of one request as text, which only sampling and the panel keep.
-fn describe(request: &WafRequest<'_>) -> [String; FEATURES.len()] {
+/// Hands `use_pieces` the text of one feature of a request, in pieces.
+fn feature<R>(
+    request: &WafRequest<'_>,
+    feature: Feature,
+    use_pieces: impl FnOnce(&mut dyn Iterator<Item = &str>) -> R,
+) -> R {
     let req = request.req;
-    let ja4 = request
-        .ctx
-        .connection()
-        .ja4()
-        .map(|ja4| ja4.client_stack().to_owned())
-        .unwrap_or_default();
-    let agent = req
-        .headers()
-        .get(http::header::USER_AGENT)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    let mut order = String::new();
-    for name in req.headers().keys() {
-        if !order.is_empty() {
-            order.push(',');
+    let connection = request.ctx.connection();
+    match feature {
+        Feature::Ja4 => use_pieces(&mut connection.ja4().map(|ja4| ja4.client_stack()).into_iter()),
+        Feature::UserAgent => use_pieces(
+            &mut req
+                .headers()
+                .get(http::header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+                .map(bounded)
+                .into_iter(),
+        ),
+        Feature::HeaderOrder => use_pieces(&mut joined(
+            req.headers().keys().map(http::HeaderName::as_str),
+            ",",
+        )),
+        Feature::Method => use_pieces(&mut std::iter::once(req.method().as_str())),
+        Feature::QueryShape => {
+            let mut names: Vec<&str> = req
+                .uri()
+                .query()
+                .unwrap_or_default()
+                .split('&')
+                .filter_map(|pair| pair.split('=').next())
+                .filter(|name| !name.is_empty())
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            use_pieces(&mut joined(names.into_iter(), "&"))
         }
-        order.push_str(name.as_str());
+        Feature::Http2 => use_pieces(&mut connection.http2_fingerprint().into_iter()),
     }
-    let mut names: Vec<&str> = req
-        .uri()
-        .query()
-        .unwrap_or_default()
-        .split('&')
-        .filter_map(|pair| pair.split('=').next())
-        .filter(|name| !name.is_empty())
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    [
-        ja4,
-        bounded(agent),
-        order,
-        req.method().as_str().to_owned(),
-        names.join("&"),
-    ]
 }
 
-fn vector(texts: &[String; FEATURES.len()]) -> Vector {
-    std::array::from_fn(|index| hash(&texts[index]))
+fn joined<'a>(
+    parts: impl Iterator<Item = &'a str>,
+    separator: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    parts
+        .enumerate()
+        .flat_map(move |(index, part)| [if index == 0 { "" } else { separator }, part])
+}
+
+fn vector(request: &WafRequest<'_>) -> Vector {
+    FEATURES.map(|each| feature(request, each, |pieces| hash_pieces(pieces)))
+}
+
+/// The start of a feature's text, for showing it. The rest is the client's to choose, so keeping
+/// it would let a flood fill the memory.
+fn label(request: &WafRequest<'_>, each: Feature) -> String {
+    feature(request, each, |pieces| {
+        let mut text = String::new();
+        for piece in pieces {
+            text.push_str(bounded(piece));
+            if text.len() > MAX_LABEL {
+                text.truncate(text.floor_char_boundary(MAX_LABEL));
+                break;
+            }
+        }
+        text
+    })
+}
+
+/// The features of one request, each worked out only if a signature asks for it.
+struct Features<'a, 'r> {
+    request: &'a WafRequest<'r>,
+    known: [std::cell::Cell<Option<u64>>; FEATURES.len()],
+}
+
+impl<'a, 'r> Features<'a, 'r> {
+    fn new(request: &'a WafRequest<'r>, sampled: Option<Vector>) -> Self {
+        Self {
+            request,
+            known: std::array::from_fn(|index| {
+                std::cell::Cell::new(sampled.map(|vector| vector[index]))
+            }),
+        }
+    }
+
+    fn get(&self, index: usize) -> u64 {
+        self.known[index].get().unwrap_or_else(|| {
+            let value = feature(self.request, FEATURES[index], |pieces| hash_pieces(pieces));
+            self.known[index].set(Some(value));
+            value
+        })
+    }
 }
 
 /// Algorithm R over a fixed capacity, with a cheap generator: the sample needs no strength.
@@ -177,12 +252,12 @@ fn flag<S: serde::Serializer>(value: &AtomicBool, serializer: S) -> Result<S::Ok
 }
 
 impl Signature {
-    fn matches(&self, vector: &Vector) -> bool {
-        self.keys.iter().all(|(index, key)| vector[*index] == *key)
+    fn matches(&self, feature: impl Fn(usize) -> u64) -> bool {
+        self.keys.iter().all(|(index, key)| feature(*index) == *key)
     }
 }
 
-struct DomainState {
+pub(crate) struct DomainState {
     normal: Mutex<Reservoir>,
     incident: Mutex<Reservoir>,
     /// A few texts per feature value, for showing a signature.
@@ -226,14 +301,45 @@ pub fn global() -> &'static Signatures {
 pub type Found = (Vec<(usize, u64)>, f64, f64);
 
 /// The smallest combination of features whose most common value covers at least 80 % of the
-/// attack and at most 1 % of normal traffic.
+/// attack and at most 1 % of normal traffic. The part of it that the client's software decides must
+/// itself be uncommon: by method or query alone, an attacker could choose which visitors are
+/// stopped, such as everyone who sends a form. Without one, the attack may come from several
+/// botnets: then one that covers a quarter of it by the client's software alone and is all but
+/// absent from normal traffic. A crowd on one new page shares no such thing. The next search
+/// leaves out what it matches and finds the next.
 #[must_use]
 pub fn find(incident: &[Vector], normal: &[Vector]) -> Option<Found> {
+    search(incident, normal, MIN_COVERAGE, MAX_NORMAL_RATE, |combo| {
+        combo.iter().any(|index| is_client_feature(*index))
+    })
+    .or_else(|| {
+        search(
+            incident,
+            normal,
+            MIN_FLEET_COVERAGE,
+            MAX_FLEET_NORMAL_RATE,
+            |combo| combo.iter().all(|index| is_client_feature(*index)),
+        )
+    })
+}
+
+fn is_client_feature(index: usize) -> bool {
+    CLIENT_FEATURES.contains(&FEATURES[index])
+}
+
+fn search(
+    incident: &[Vector],
+    normal: &[Vector],
+    min_coverage: f64,
+    max_normal_rate: f64,
+    allowed: impl Fn(&[usize]) -> bool,
+) -> Option<Found> {
     if incident.len() < MIN_INCIDENT_SAMPLES || normal.len() < MIN_NORMAL_SAMPLES {
         return None;
     }
-    let combos: Vec<Vec<usize>> = (1..=3)
+    let combos: Vec<Vec<usize>> = (1..=MAX_COMBINED)
         .flat_map(|size| combinations(FEATURES.len(), size))
+        .filter(|combo| allowed(combo))
         .collect();
     let mut best: Option<Found> = None;
     for combo in combos {
@@ -243,18 +349,20 @@ pub fn find(incident: &[Vector], normal: &[Vector]) -> Option<Found> {
         {
             break;
         }
-        let mut counts: HashMap<Vec<u64>, usize> = HashMap::new();
+        let mut counts: HashMap<[u64; MAX_COMBINED], usize> = HashMap::new();
         for item in incident {
-            *counts
-                .entry(combo.iter().map(|index| item[*index]).collect())
-                .or_default() += 1;
+            let mut values = [0; MAX_COMBINED];
+            for (value, index) in values.iter_mut().zip(&combo) {
+                *value = item[*index];
+            }
+            *counts.entry(values).or_default() += 1;
         }
         let Some((values, count)) = counts.into_iter().max_by_key(|(_, count)| *count) else {
             continue;
         };
         #[allow(clippy::cast_precision_loss)]
         let coverage = count as f64 / incident.len() as f64;
-        if coverage < MIN_COVERAGE {
+        if coverage < min_coverage {
             continue;
         }
         let keys: Vec<(usize, u64)> = combo.iter().copied().zip(values).collect();
@@ -264,7 +372,19 @@ pub fn find(incident: &[Vector], normal: &[Vector]) -> Option<Found> {
             .count();
         #[allow(clippy::cast_precision_loss)]
         let normal_rate = in_normal as f64 / normal.len() as f64;
-        if normal_rate > MAX_NORMAL_RATE {
+        if normal_rate > max_normal_rate {
+            continue;
+        }
+        let same_client = normal
+            .iter()
+            .filter(|item| {
+                keys.iter()
+                    .filter(|(index, _)| is_client_feature(*index))
+                    .all(|(index, key)| item[*index] == *key)
+            })
+            .count();
+        #[allow(clippy::cast_precision_loss)]
+        if same_client as f64 / normal.len() as f64 > MAX_CLIENT_NORMAL_RATE {
             continue;
         }
         if best.as_ref().is_none_or(|(_, cover, _)| coverage > *cover) {
@@ -327,16 +447,17 @@ impl Signatures {
         let Ok(mut reservoir) = reservoir.try_lock() else {
             return None;
         };
-        let texts = describe(request);
-        let item = vector(&texts);
+        let item = vector(request);
         reservoir.add(item);
         drop(reservoir);
         if hot && let Ok(mut labels) = state.labels.try_lock() {
             if labels.len() > 4 * RESERVOIR {
                 labels.clear();
             }
-            for (index, text) in texts.into_iter().enumerate() {
-                labels.entry((index, item[index])).or_insert(text);
+            for (index, each) in FEATURES.into_iter().enumerate() {
+                labels
+                    .entry((index, item[index]))
+                    .or_insert_with(|| label(request, each));
             }
         }
         Some(item)
@@ -351,14 +472,29 @@ impl Signatures {
         {
             return None;
         }
-        let state = self.state(&domain.domain);
-        let sampled = Self::sample(&state, request);
+        let state = request
+            .ctx
+            .domain_runtime()?
+            .signatures(|| self.state(&domain.domain));
+        let counted = !request.ctx.is_dry_run();
+        let sampled = counted.then(|| Self::sample(state, request)).flatten();
+        // As with the other guards that act on a guess: these addresses stand for many clients or
+        // are vouched for.
+        if super::adaptive::is_exempt(request) {
+            return None;
+        }
         let signatures = state.signatures.load();
         let enforced = |signature: &&Arc<Signature>| signature.enforced.load(Ordering::Relaxed);
         if !signatures.iter().any(|signature| enforced(&signature)) {
             return None;
         }
-        let item = sampled.unwrap_or_else(|| vector(&describe(request)));
+        // An API client cannot solve a challenge, so none is asked of it.
+        let is_api = std::cell::LazyCell::new(|| {
+            request
+                .policy
+                .is_some_and(|policy| policy.under_attack.is_api_path(request))
+        });
+        let features = Features::new(request, sampled);
         let cleared = request.clearance.passes_since(
             request.req.headers(),
             request.ctx,
@@ -366,18 +502,23 @@ impl Signatures {
             &|_| false,
             None,
         );
-        if cleared {
+        if cleared && counted {
             state.cleared.fetch_add(1, Ordering::Relaxed);
         }
         let signature = signatures
             .iter()
             .filter(enforced)
-            .find(|signature| signature.matches(&item))?;
+            .filter(|signature| signature.matches(|index| features.get(index)))
+            .find(|signature| signature.action != SignatureAction::Challenge || !*is_api)?;
         if cleared {
-            signature.cleared_hits.fetch_add(1, Ordering::Relaxed);
+            if counted {
+                signature.cleared_hits.fetch_add(1, Ordering::Relaxed);
+            }
             return None;
         }
-        signature.hits.fetch_add(1, Ordering::Relaxed);
+        if counted {
+            signature.hits.fetch_add(1, Ordering::Relaxed);
+        }
         Some(WafDecision::new(
             &signature.rule,
             match signature.action {
@@ -408,6 +549,12 @@ impl Signatures {
                     incident.clear();
                 }
                 state.cleared.store(0, Ordering::Relaxed);
+            }
+            if was_hot
+                && !hot
+                && let Ok(mut labels) = state.labels.lock()
+            {
+                *labels = HashMap::new();
             }
             let current = state.signatures.load_full();
             let cleared = state.cleared.load(Ordering::Relaxed);
@@ -458,7 +605,11 @@ impl Signatures {
         // What a live signature already covers needs no second one.
         let incident: Vec<Vector> = incident
             .into_iter()
-            .filter(|item| !existing.iter().any(|signature| signature.matches(item)))
+            .filter(|item| {
+                !existing
+                    .iter()
+                    .any(|signature| signature.matches(|index| item[index]))
+            })
             .collect();
         let (keys, coverage, normal_rate) = find(&incident, &normal)?;
         let labels = state.labels.lock().ok()?;
@@ -558,7 +709,14 @@ pub fn spawn(
                 .filter_map(|incident| incident.domain)
                 .collect();
             let config = engine.snapshot();
-            for signature in global().tick(&config, &attacked, now) {
+            // The search goes through thousands of samples many times over.
+            let search =
+                tokio::task::spawn_blocking(move || global().tick(&config, &attacked, now));
+            let found = search.await.unwrap_or_else(|err| {
+                tracing::error!(%err, "The search for attack signatures failed");
+                Vec::new()
+            });
+            for signature in found {
                 let parts: Vec<String> = signature
                     .parts
                     .iter()
@@ -708,7 +866,7 @@ mod tests {
         for _ in 0..INCIDENT_STRIDE {
             assert!(run(&signatures, "GET", "/x?b=1&a=2&a=3").is_some());
         }
-        let expected = ["", "bot/1.0", "user-agent,accept", "GET", "a&b"];
+        let expected = ["", "bot/1.0", "user-agent,accept", "GET", "a&b", ""];
         let labels = state.labels.lock().expect("labels");
         for (index, text) in expected.iter().enumerate() {
             assert_eq!(
@@ -719,12 +877,49 @@ mod tests {
         assert_eq!(labels.len(), expected.len());
         assert_eq!(
             state.incident.lock().expect("incident").items,
-            [vector(&expected.map(String::from))]
+            [expected.map(hash)]
         );
     }
 
+    #[test]
+    fn labels_are_bounded_and_go_when_the_attack_ends() {
+        let signatures = Signatures::default();
+        let state = signatures.state("example.com");
+        state.hot.store(true, Ordering::Relaxed);
+        let names = "long_name_".repeat(2_500);
+        for n in 0..4 * INCIDENT_STRIDE {
+            run(&signatures, "GET", &format!("/?{names}{n}&{n}{names}"));
+        }
+        let labels = state.labels.lock().expect("labels");
+        assert_eq!(labels.len(), 5 + 4, "each query shape apart");
+        assert!(labels.values().all(|text| text.len() <= MAX_LABEL));
+        drop(labels);
+        let domain = serde_json::from_value(serde_json::json!({
+            "domain": "example.com",
+            "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" }
+        }))
+        .expect("domain");
+        let config = DitchConfig {
+            domains: vec![domain],
+            ..DitchConfig::default()
+        };
+        signatures.tick(&config, &[], 1);
+        assert!(state.labels.lock().expect("labels").is_empty());
+    }
+
+    #[test]
+    fn a_method_or_query_alone_is_no_signature() {
+        let normal: Vec<Vector> = (0..200)
+            .map(|n| item(n % 9, 100 + n % 40, n % 7, 0, n % 4))
+            .collect();
+        let incident: Vec<Vector> = (0..300)
+            .map(|n| item(n % 9, 100 + n % 40, n % 7, 1, 77))
+            .collect();
+        assert!(find(&incident, &normal).is_none());
+    }
+
     fn item(ja4: u64, agent: u64, order: u64, method: u64, query: u64) -> Vector {
-        [ja4, agent, order, method, query]
+        [ja4, agent, order, method, query, 0]
     }
 
     #[test]
@@ -754,6 +949,40 @@ mod tests {
         let incident: Vec<Vector> = (0..500).map(|n| item(1, 2, 3, 0, n % 2)).collect();
         assert!(find(&incident, &normal).is_none());
         assert!(find(&incident[..10], &normal).is_none(), "too few samples");
+    }
+
+    #[test]
+    fn botnets_attacking_together_are_found_one_after_the_other() {
+        let normal: Vec<Vector> = (0..1_000)
+            .map(|n| item(n % 3, 100 + n % 40, n % 5, 0, n % 4))
+            .collect();
+        let mut incident: Vec<Vector> = (0..1_000)
+            .map(|n| match n % 10 {
+                0..=4 => item(1, 100 + n % 40, 7, 0, n % 4),
+                5..=8 => item(2, 100 + n % 40, 8, 0, n % 4),
+                _ => item(n % 3, 100 + n % 40, n % 5, 0, n % 4),
+            })
+            .collect();
+        let mut found = Vec::new();
+        while let Some((keys, _, _)) = find(&incident, &normal) {
+            incident.retain(|item| !keys.iter().all(|(index, key)| item[*index] == *key));
+            found.push(keys);
+        }
+        assert_eq!(found, vec![vec![(2, 7)], vec![(2, 8)]]);
+    }
+
+    #[test]
+    fn a_crowd_on_one_page_is_not_a_botnet() {
+        let normal: Vec<Vector> = (0..1_000)
+            .map(|n| item(n % 3, 100 + n % 40, n % 5, 0, n % 4))
+            .collect();
+        let incident: Vec<Vector> = (0..1_000)
+            .map(|n| {
+                let page = if n % 2 == 0 { 99 } else { n % 4 };
+                item(n % 3, 100 + n % 40, n % 5, 0, page)
+            })
+            .collect();
+        assert!(find(&incident, &normal).is_none());
     }
 
     #[test]

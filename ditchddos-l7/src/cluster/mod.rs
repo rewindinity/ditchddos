@@ -2,6 +2,7 @@ mod client;
 pub(crate) mod files;
 pub mod join;
 mod manager;
+mod pending;
 pub mod scopes;
 pub(crate) mod tls;
 pub(crate) mod tunnel;
@@ -21,7 +22,7 @@ pub use wire::{
     config_fingerprint, shared_config,
 };
 pub(crate) use worker::key_matches;
-pub use worker::{NodeRefresh, WorkerApi, WorkerApiContext};
+pub use worker::{DefenseRequest, NodeRefresh, WorkerApi, WorkerApiContext};
 
 #[derive(Debug, Error)]
 pub enum ClusterError {

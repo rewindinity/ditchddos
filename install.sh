@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs, updates or removes DitchDDoS on this server, from a GitHub release or a local package.
 #
-#   curl -fsSL https://raw.githubusercontent.com/rewindinity/ditchddos/main/install.sh | sudo bash
+#   curl -fsSL https://sh.rewindinity.dev/ditchddos.sh | sudo bash
 #   sudo bash install.sh                      # a menu, when run in a terminal
 #   sudo bash install.sh update --yes         # the same steps without questions, for automation
 #
@@ -42,10 +42,11 @@ package_file=""
 interface=""
 
 bold() { printf '\033[1m%s\033[0m' "$*"; }
-say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
-warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2; }
+# Neither fails on a terminal that went away, which would end the script (see `hold_on`).
+say() { printf '\033[1m==>\033[0m %s\n' "$*" || :; }
+warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2 || :; }
 die() {
-	printf '\033[31merror:\033[0m %s\n' "$*" >&2
+	printf '\033[31merror:\033[0m %s\n' "$*" >&2 || :
 	exit 1
 }
 
@@ -63,7 +64,7 @@ Actions (without one, a terminal gets a menu; otherwise install, or update what 
 Options:
   --version TAG   use this release instead of the newest one (e.g. v1.2.0)
   --prerelease    take the newest release even when it is a pre-release (beta, rc)
-  --package FILE  install from a local package (ditchddos-<tag>-linux-x86_64.tar.gz) instead of
+  --package FILE  install from a local package (ditchddos-linux-x86_64.tar.gz) instead of
                   downloading; the SHA256SUMS beside it is checked
   --l7-only       on a new installation, install only the L7 backend, without the XDP filter
   --interface IF  on a new installation, attach the XDP filter to IF and start everything
@@ -175,12 +176,28 @@ choose() {
 
 # --- what is there ----------------------------------------------------------------------------------
 
+# fetch CURL-OPTION... URL
 fetch() {
-	local extra=(--proto '=https')
+	local url="${!#}" extra=(--proto '=https')
 	# A mirror may be plain HTTP or a local directory.
-	[ -n "${DITCHDDOS_DOWNLOAD_BASE:-}" ] && extra=()
-	[ -n "${GITHUB_TOKEN:-}" ] && extra+=(-H "Authorization: Bearer $GITHUB_TOKEN")
-	curl -fsSL --retry 3 --connect-timeout 15 "${extra[@]}" "$@"
+	if [ -n "${DITCHDDOS_DOWNLOAD_BASE:-}" ] && [[ "$url" == "$DITCHDDOS_DOWNLOAD_BASE"/* ]]; then
+		extra=()
+	fi
+	if [ -n "${GITHUB_TOKEN:-}" ] && [[ "$url" =~ ^https://(api\.)?github\.com/ ]]; then
+		# The token is for GitHub alone, never for a mirror. Not as an argument, which every account
+		# on the host can read in the process list.
+		curl -fsSL --retry 3 --connect-timeout 15 "${extra[@]}" \
+			-H @<(printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN") "$@"
+	else
+		curl -fsSL --retry 3 --connect-timeout 15 "${extra[@]}" "$@"
+	fi
+}
+
+# older_release A B: whether release A comes before B. A pre-release comes before its release, which
+# `sort -V` only knows with a tilde.
+older_release() {
+	[ "$1" != "$2" ] &&
+		[ "$(printf '%s\n%s\n' "${1/-/\~}" "${2/-/\~}" | sort -V | head -n1)" = "${1/-/\~}" ]
 }
 
 first_tag() {
@@ -271,7 +288,7 @@ show_status() {
 		echo "emergency bypass: ON (nothing is filtered; ditchddos-on ends it)"
 	fi
 	if [ -e "$CONFDIR/state/xdp-unavailable" ]; then
-		echo "L7 runs without XDP: $(head -n1 "$CONFDIR/state/xdp-unavailable")"
+		echo "L7 runs without XDP: $(head -n1 "$CONFDIR/state/xdp-unavailable" | tr -d '[:cntrl:]')"
 	fi
 }
 
@@ -389,13 +406,17 @@ fetch_package() {
 		local dir
 		dir="$(dirname "$package_file")"
 		[ -f "$dir/SHA256SUMS" ] && cp "$dir/SHA256SUMS" "$work/"
-		target="${pkg#ditchddos-}"
-		target="${target%-linux-x86_64}"
-		say "Using the local package $package_file ($target)"
+		target=""
+		say "Using the local package $package_file"
 	else
-		pkg="ditchddos-$target-linux-x86_64"
+		# Release assets are named <name>-<os>-<arch>; releases before that carried the tag in the
+		# name (ditchddos-<tag>-linux-x86_64.tar.gz), which --version can still ask for.
+		pkg="ditchddos-linux-x86_64"
 		say "Downloading DitchDDoS $target"
-		download "$target" "$pkg.tar.gz" || die "could not download $pkg.tar.gz of $target"
+		if ! download "$target" "$pkg.tar.gz"; then
+			pkg="ditchddos-$target-linux-x86_64"
+			download "$target" "$pkg.tar.gz" || die "could not download the package of $target"
+		fi
 		download "$target" SHA256SUMS || die "could not download the checksums of $target"
 	fi
 	verify_checksums "$pkg"
@@ -404,6 +425,17 @@ fetch_package() {
 	src="$(find "$work" -mindepth 1 -maxdepth 1 -type d -name 'ditchddos-*' | awk 'NR == 1')"
 	if [ -z "$src" ] || [ ! -f "$src/Makefile" ]; then
 		die "the package has no Makefile; is it a DitchDDoS package?"
+	fi
+	if [ -z "$target" ]; then
+		# A local package says its release in VERSION; older ones only in the directory name.
+		if [ -f "$src/VERSION" ]; then
+			target="$(cat "$src/VERSION")"
+		else
+			target="$(basename "$src")"
+			target="${target#ditchddos-}"
+			target="${target%-linux-x86_64}"
+		fi
+		say "The package is DitchDDoS $target"
 	fi
 }
 
@@ -429,14 +461,20 @@ backup_config() {
 	stamp="$(date -u +%Y%m%d-%H%M%S)"
 	install -d -m 700 "$BACKUP_DIR"
 	config_backup="$BACKUP_DIR/ditchddos-$current-$stamp.tar.gz"
+	# Status 1 means that a file changed or went away while it was read, which the state of a running
+	# node does; config.json is always replaced whole.
 	tar -czf "$config_backup" -C / --exclude="${CONFDIR#/}/ipsets" \
-		--exclude="${CONFDIR#/}/state/captures" --exclude='*.sock' "${CONFDIR#/}" ||
+		--exclude="${CONFDIR#/}/state/captures" --exclude='*.sock' "${CONFDIR#/}" || [ $? -eq 1 ] ||
 		die "could not save $CONFDIR to $config_backup; nothing was changed"
 	chmod 600 "$config_backup"
 	say "Saved $CONFDIR to $config_backup"
 	# shellcheck disable=SC2012 # the names are ours and have no spaces
 	ls -1t "$BACKUP_DIR"/ditchddos-*.tar.gz 2>/dev/null | tail -n +$((BACKUPS_KEPT + 1)) | xargs -r rm -f
 }
+
+# An SSH session through this very node can break while the filter or the proxy is replaced. The update
+# then still has to end, or be undone, rather than stop between the two.
+hold_on() { trap '' HUP PIPE; }
 
 restore_previous() {
 	warn "putting the previous release back"
@@ -454,9 +492,11 @@ restore_previous() {
 	if [ -n "$config_backup" ] && [ -f "$config_backup" ]; then
 		local saved="$work/saved-config"
 		mkdir -p "$saved"
+		# Moved rather than copied: the account that owns $CONFDIR could have left a link there,
+		# which a copy would write through as root.
 		tar -xzf "$config_backup" -C "$saved" "${CONFDIR#/}/config.json" 2>/dev/null &&
 			! cmp -s "$saved/${CONFDIR#/}/config.json" "$CONFDIR/config.json" &&
-			cp -p "$saved/${CONFDIR#/}/config.json" "$CONFDIR/config.json" &&
+			mv -fT "$saved/${CONFDIR#/}/config.json" "$CONFDIR/config.json" &&
 			warn "config.json was changed by the new release and is back as it was"
 	fi
 	systemctl daemon-reload
@@ -467,7 +507,7 @@ restore_previous() {
 
 run_make() {
 	if ! make -s -C "$src" "$@" PREFIX="$PREFIX" CONFDIR="$CONFDIR" >"$work/make.log" 2>&1; then
-		cat "$work/make.log" >&2
+		cat "$work/make.log" >&2 || :
 		return 1
 	fi
 	grep -E 'Relinked|relink|still installed' "$work/make.log" >&2 || true
@@ -498,6 +538,7 @@ show_setup_hint() {
 		say "Finish the setup in a browser:"
 		journalctl -u ditchddos -n 60 --no-pager -o cat 2>/dev/null | grep -iE 'setup|fingerprint' | tail -n 4 || true
 		echo "  setup token: $(cat "$token")"
+		echo "Afterwards: 'sudo ditchddos status' shows whether everything works, 'sudo ditchddos menu' the everyday tasks."
 	fi
 }
 
@@ -609,6 +650,8 @@ EOF
        systemctl enable --now ditchddos
        journalctl -u ditchddos     # the setup URL and its certificate fingerprint
        cat $CONFDIR/setup-token
+  3. Check that everything works:
+       ditchddos doctor
 EOF
 	fi
 }
@@ -623,6 +666,14 @@ do_update() {
 		[ -n "$target" ] || die "could not find a release of $REPO"
 		if [ "$current" = "$target" ] && [ "$force" = 0 ]; then
 			say "DitchDDoS $current is installed and up to date"
+			return
+		fi
+		# A node on a pre-release is ahead of the newest stable release, and an older binary may
+		# refuse what the newer one wrote.
+		if [ -z "$version" ] && [ "$force" = 0 ] && [[ "$current" == v[0-9]* ]] &&
+			older_release "$target" "$current"; then
+			say "DitchDDoS $current is newer than $target, the newest release; nothing to do"
+			say "For newer pre-releases add --prerelease; to go back anyway, --version $target"
 			return
 		fi
 	fi
@@ -653,6 +704,7 @@ do_update() {
 	backup_config "$current"
 	save_previous
 
+	hold_on
 	say "Installing DitchDDoS $target"
 	local relinked=0
 	if [ "$want_l3" = 1 ]; then
@@ -672,10 +724,12 @@ do_update() {
 	# its first-run setup has none yet.
 	if [ "$want_l7" = 1 ] && [ -f "$CONFDIR/config.json" ]; then
 		say "Checking the configuration with the new binary"
-		if ! "$BINDIR/ditchddos" --base-dir "$CONFDIR" check-config; then
+		if ! "$BINDIR/ditchddos" --base-dir "$CONFDIR" check-config >"$work/check.log" 2>&1; then
+			cat "$work/check.log" >&2 || :
 			restore_previous
 			die "the configuration does not pass the new release's checks; nothing was restarted"
 		fi
+		cat "$work/check.log" || :
 	fi
 
 	# Reload swaps the XDP program in place, without the gap a restart would leave.

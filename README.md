@@ -96,7 +96,7 @@ UDP and ICMP floods, reflection and scanning, as long as their volume fits the l
 On a server with systemd:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/rewindinity/ditchddos/main/install.sh | sudo bash
+curl -fsSL https://sh.rewindinity.dev/ditchddos.sh | sudo bash
 ```
 
 The installer asks which layers to install and which network interface the XDP filter goes on,
@@ -153,6 +153,18 @@ panel's access list stay. `ditchddos-emergency status` shows the state.
 ## Everyday operation
 
 ```sh
+sudo ditchddos status                        # is everything all right, and what to do if not
+sudo ditchddos doctor                        # check every part and say how to fix it
+sudo ditchddos menu                          # pick what to do from a list
+sudo ditchddos domain add shop.example.com 192.168.1.20:8080
+sudo ditchddos ban 203.0.113.7 --for 1h      # and `unban`, `bans`
+sudo ditchddos panel                         # the panel's address, and how to get back in
+```
+
+In the panel, `Ctrl K` finds any page, task, domain or address. Its **Simple** view folds rare
+settings away; **Expert** shows them all. New to this? Read [the homelab guide](docs/homelab.md).
+
+```sh
 sudo systemctl reload ditchddos              # reread config.json, sets, bans and error pages
 sudo systemctl reload ditchddos-xdp@eth0     # load a new BPF object without a gap
 ditchddos check-config                       # validate the configuration, write nothing
@@ -190,12 +202,16 @@ Ready-made configurations for each shape are in `ditchddos-l7/examples/configs/`
 
 ## Documentation
 
+Start at [`docs/`](docs/README.md): an index of every document, the architecture of the whole
+stack, getting started and development.
+
 - [`ditchddos-l7/README.md`](ditchddos-l7/README.md): the WAF, proxy and panel, their main settings
   and commands.
 - [`ditchddos-l3/README.md`](ditchddos-l3/README.md): the XDP filter, its presets and the
   `ditchddos-xdp` command.
 - [`ditchddos-l7/docs/`](ditchddos-l7/docs/) and [`ditchddos-l3/docs/`](ditchddos-l3/docs/): the full
-  reference for each part, the panel API, upgrade notes and test results.
+  reference for each part, the panel API ([by category](ditchddos-l7/docs/api/README.md) and as
+  [OpenAPI](ditchddos-l7/docs/api/openapi.yaml)), upgrade notes and test results.
 
 | Repository path | What it holds                                                             |
 | --------------- | ------------------------------------------------------------------------- |
@@ -203,6 +219,10 @@ Ready-made configurations for each shape are in `ditchddos-l7/examples/configs/`
 | `ditchddos-l7/` | Rust WAF, proxy, panel, cluster API, setup, systemd unit, examples, tests |
 | `scripts/`      | `ditchddos-emergency`, the console switch that turns all filtering off    |
 | `install.sh`    | installs, updates, repairs or removes a release on a server               |
+| `update.sh`     | shortcut for `install.sh update`                                          |
+| `docs/`         | documentation of the stack as a whole                                     |
+| `tools/`        | code map pin (`tools/codemap/`), OpenAPI generator (`tools/openapi/`)     |
+| `AGENTS.md`     | instructions for code agents                                              |
 
 ## License
 

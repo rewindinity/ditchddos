@@ -8,9 +8,15 @@ const METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 const MAX_REF_DEPTH: usize = 16;
+/// How deep a body schema is read, the next one when it grows past [`MAX_BODY_NODES`]: a schema
+/// that refers to itself a few times doubles or worse with every level.
+const BODY_DEPTHS: [usize; 4] = [MAX_REF_DEPTH, 8, 4, 2];
+const MAX_BODY_NODES: usize = 5_000;
+const MAX_NODES: usize = 100_000;
 
 /// # Errors
-/// Not an OpenAPI 3 JSON document, no paths, or more endpoints than a domain may hold.
+/// Not an OpenAPI 3 JSON document, no paths, or more endpoints or larger schemas than a domain
+/// may hold.
 pub fn import(document: &[u8]) -> Result<Vec<ApiEndpoint>, String> {
     let doc: Value = serde_json::from_slice(document)
         .map_err(|err| format!("not JSON: {err}; convert a YAML document to JSON first"))?;
@@ -32,6 +38,7 @@ pub fn import(document: &[u8]) -> Result<Vec<ApiEndpoint>, String> {
         .map(|uri| uri.path().trim_end_matches('/').to_owned())
         .unwrap_or_default();
     let mut endpoints = Vec::new();
+    let mut room = MAX_NODES;
     for (path, item) in paths {
         let Some(item) = item.as_object() else {
             continue;
@@ -49,7 +56,8 @@ pub fn import(document: &[u8]) -> Result<Vec<ApiEndpoint>, String> {
                 .get("requestBody")
                 .map(|body| resolve(&doc, body, 0))
                 .and_then(|body| body.pointer("/content/application~1json/schema").cloned())
-                .map(|schema| convert(&doc, &schema, 0));
+                .map(|schema| body_schema(&doc, &schema, &mut room))
+                .transpose()?;
             endpoints.push(ApiEndpoint {
                 path: format!("{prefix}{path}"),
                 methods: vec![method.to_ascii_uppercase()],
@@ -99,15 +107,31 @@ fn unsigned(object: &Map<String, Value>, key: &str) -> Option<u64> {
     object.get(key).and_then(Value::as_u64)
 }
 
-fn convert(doc: &Value, schema: &Value, depth: usize) -> BodySchema {
-    let schema = resolve(doc, schema, 0);
-    let Some(object) = schema.as_object() else {
-        return BodySchema::default();
-    };
-    if depth >= MAX_REF_DEPTH {
-        return BodySchema::default();
+/// `room` is what is left of [`MAX_NODES`] for the whole document.
+fn body_schema(doc: &Value, schema: &Value, room: &mut usize) -> Result<BodySchema, String> {
+    for depth in BODY_DEPTHS {
+        let mut nodes = MAX_BODY_NODES;
+        if let Some(read) = convert(doc, schema, depth, &mut nodes) {
+            *room = room
+                .checked_sub(MAX_BODY_NODES - nodes)
+                .ok_or_else(|| format!("the body schemas hold more than {MAX_NODES} parts"))?;
+            return Ok(read);
+        }
     }
-    BodySchema {
+    Err(format!(
+        "a body schema holds more than {MAX_BODY_NODES} parts"
+    ))
+}
+
+/// The schema down to `depth` levels, below which anything is accepted. `None` when it takes more
+/// than `nodes`.
+fn convert(doc: &Value, schema: &Value, depth: usize, nodes: &mut usize) -> Option<BodySchema> {
+    *nodes = nodes.checked_sub(1)?;
+    let schema = resolve(doc, schema, 0);
+    let Some(object) = schema.as_object().filter(|_| depth > 0) else {
+        return Some(BodySchema::default());
+    };
+    Some(BodySchema {
         kind: object
             .get("type")
             .and_then(Value::as_str)
@@ -125,12 +149,13 @@ fn convert(doc: &Value, schema: &Value, depth: usize) -> BodySchema {
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
-            .map(|(name, property)| (name.clone(), convert(doc, property, depth + 1)))
-            .collect(),
+            .map(|(name, property)| Some((name.clone(), convert(doc, property, depth - 1, nodes)?)))
+            .collect::<Option<_>>()?,
         additional_properties: object.get("additionalProperties").and_then(Value::as_bool),
-        items: object
-            .get("items")
-            .map(|items| Box::new(convert(doc, items, depth + 1))),
+        items: match object.get("items") {
+            Some(items) => Some(Box::new(convert(doc, items, depth - 1, nodes)?)),
+            None => None,
+        },
         enumeration: object
             .get("enum")
             .and_then(Value::as_array)
@@ -141,13 +166,41 @@ fn convert(doc: &Value, schema: &Value, depth: usize) -> BodySchema {
         minimum: number(object, "minimum"),
         maximum: number(object, "maximum"),
         max_items: unsigned(object, "maxItems"),
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn recursive(references: usize) -> Result<Vec<ApiEndpoint>, String> {
+        let node = json!({ "$ref": "#/components/schemas/Node" });
+        let properties: Map<String, Value> = (0..references)
+            .map(|index| (format!("p{index}"), node.clone()))
+            .collect();
+        let doc = json!({
+            "openapi": "3.0.3",
+            "paths": { "/n": { "post": { "requestBody": { "content": { "application/json": { "schema": node } } } } } },
+            "components": { "schemas": { "Node": { "type": "object", "properties": properties } } }
+        });
+        import(&serde_json::to_vec(&doc).expect("json"))
+    }
+
+    fn depth(schema: &BodySchema) -> usize {
+        1 + schema.properties.values().map(depth).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn a_schema_that_refers_to_itself_stays_small() {
+        let levels = |references| {
+            let endpoints = recursive(references).expect("imported");
+            depth(endpoints[0].body.as_ref().expect("body"))
+        };
+        assert_eq!(levels(1), MAX_REF_DEPTH + 1, "a list is read in full");
+        assert_eq!(levels(4), 5);
+        assert!(recursive(200).is_err());
+    }
 
     #[test]
     fn operations_parameters_and_referenced_schemas_are_read() {

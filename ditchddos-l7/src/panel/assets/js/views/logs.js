@@ -1,9 +1,11 @@
 import { api } from "../api.js";
 import { addBanDialog } from "../bans.js";
 import { clear, el } from "../dom.js";
+import { ruleCell, ruleName, rulePage } from "../explain.js";
 import { dateTime } from "../format.js";
 import {
   actionName,
+  advanced,
   button,
   confirmDialog,
   empty,
@@ -23,6 +25,7 @@ import {
 } from "../ui.js";
 import { keyExchangeName } from "../stats.js";
 import { t } from "../i18n.js";
+import { saveDomain } from "./domain/impact.js";
 
 const MODES = [["off", t("Off")], ["overall", t("Overall")], ["full", t("Full")]];
 const MODE_HINTS = {
@@ -30,7 +33,7 @@ const MODE_HINTS = {
   overall: t("Per-domain totals, written every 10 seconds."),
   full: t("Totals plus one row for every request, which costs the most storage."),
 };
-const ACTIONS = [["", t("Any action")], ["pass", t("Allow")], ["challenge", t("Challenge")], ["drop", t("Block")], ["full-drop", t("Block and ban")]];
+const ACTIONS = [["", t("Any action")], ["stopped", t("Every stopped request")], ["pass", t("Allow")], ["challenge", t("Challenge")], ["drop", t("Block")], ["full-drop", t("Block and ban")]];
 const PAGE_SIZE = 100;
 
 export function telemetrySection(telemetry) {
@@ -98,12 +101,24 @@ function addJa4(row) {
         const list = view.domain.waf.anti_bot.ja4_tool_fingerprints;
         if (!known(list)) {
           list.push(row.ja4_hash);
-          await api.updateDomain(row.domain, view.domain, view.revision);
+          await saveDomain(row.domain, view);
         }
       }
       toast(t("Fingerprint added"));
     },
   });
+}
+
+// Why the request got its answer, in words, with the way to the setting behind it.
+function reason(row) {
+  const id = row.matched_rule_id;
+  if (!id || row.action_taken === "pass") return "";
+  const page = rulePage(id);
+  return el(
+    "p.log-reason",
+    el("strong", `${actionName(row.action_taken)}: ${ruleName(id)}`),
+    page && el("a", { href: `#/d/${encodeURIComponent(row.domain)}/${page}` }, t("Open this setting")),
+  );
 }
 
 function detailRow(row) {
@@ -180,7 +195,7 @@ async function changeDomain(name, { title, body, action, change, done }) {
   const view = (await api.domains()).find(({ domain }) => domain.domain === name);
   if (!view) throw new Error(t("{name} is no longer configured.", { name }));
   const note = change(view.domain);
-  await api.updateDomain(name, view.domain, view.revision);
+  await saveDomain(name, view);
   toast(note ? `${done} ${note}` : done);
 }
 
@@ -247,8 +262,8 @@ function quickActions(row, sets) {
 }
 
 // The request log, for every domain or one. With `domain`, its filter is fixed.
-export function logViewer({ domain = null } = {}) {
-  const filters = { domain: domain ?? "", ip: "", path: "", country: "", asn: "", action: "", rule: "" };
+export function logViewer({ domain = null, ip = "" } = {}) {
+  const filters = { domain: domain ?? "", ip, path: "", country: "", asn: "", action: "", rule: "" };
   const results = el("div");
   const message = el("div");
   const more = el("div");
@@ -256,41 +271,47 @@ export function logViewer({ domain = null } = {}) {
   let rows = [];
   let sets = [];
 
-  function drawRows() {
-    clear(results);
+  // Built when it is opened, since most rows never are.
+  function requestCell(row) {
+    const cell = el("details.log-request", el("summary", el("span.mono", `${row.method} ${row.url_path}`)));
+    cell.addEventListener("toggle", () => {
+      for (const part of [reason(row), quickActions(row, sets), detailRow(row)]) cell.append(part);
+    }, { once: true });
+    return cell;
+  }
+
+  function drawRows(fresh) {
     if (rows.length === 0) {
+      clear(results);
       results.append(empty(t("No requests match"), t("Change the filters, or record in Full mode under Settings to keep request logs.")));
       return;
     }
     const frame = table(
       [
-        { title: t("Time"), cell: (row) => el("span.nowrap", dateTime(row.timestamp)) },
+        { title: t("Time"), card: "bare", cell: (row) => el("span.nowrap", dateTime(row.timestamp)) },
         !domain && { title: t("Domain"), cell: (row) => el("a.row-link", { href: `#/d/${encodeURIComponent(row.domain)}/logs` }, row.domain) },
         {
           title: t("Client"),
+          card: "bare",
           mono: true,
           cell: (row) => (row.proxy_ip ? el("span", row.client_ip, el("span.hint", t(" via {proxy}", { proxy: row.proxy_ip }))) : row.client_ip),
         },
-        { title: t("Country"), cell: (row) => row.country_code ?? "" },
-        { title: "AS", mono: true, cell: (row) => row.asn ?? "" },
+        { title: t("Country"), card: "bare", cell: (row) => row.country_code ?? "" },
         {
           title: t("Request"),
-          cell: (row) =>
-            el(
-              "details.log-request",
-              el("summary", el("span.mono", `${row.method} ${row.url_path}`)),
-              detailRow(row),
-              quickActions(row, sets),
-            ),
+          card: "head",
+          cell: requestCell,
         },
         {
           title: t("Result"),
+          card: "bare",
           cell: (row) =>
             el("span.log-result", { "data-action": row.action_taken }, `${actionName(row.action_taken)}, ${row.status_code}`),
         },
-        { title: t("Rule"), mono: true, cell: (row) => row.matched_rule_id ?? "" },
+        { title: t("Reason"), card: "bare", cell: (row) => ruleCell(row.matched_rule_id) },
         {
           title: "",
+          card: "bare",
           cell: (row) =>
             button("", () => banClient(row.client_ip), {
               kind: "quiet",
@@ -299,8 +320,14 @@ export function logViewer({ domain = null } = {}) {
             }),
         },
       ].filter(Boolean),
-      rows,
+      fresh,
     );
+    const drawn = fresh.length < rows.length && results.querySelector("tbody");
+    if (drawn) {
+      drawn.append(...frame.querySelectorAll("tbody > tr"));
+      return;
+    }
+    clear(results);
     frame.classList.add("table-sticky");
     results.append(frame);
   }
@@ -321,7 +348,7 @@ export function logViewer({ domain = null } = {}) {
     try {
       const page = await api.logs(query);
       rows = older ? [...rows, ...page.rows] : page.rows;
-      drawRows();
+      drawRows(page.rows);
       more.replaceChildren(
         page.rows.length === PAGE_SIZE
           ? button(t("Show older requests"), () => search({ older: true }))
@@ -346,14 +373,23 @@ export function logViewer({ domain = null } = {}) {
       failure(err);
     }
     form.replaceChildren(
-      !domain && field(t("Domain"), select("", [["", t("Any domain")], ...domains.map(({ domain: entry }) => [entry.domain, entry.domain])], set("domain"))),
-      field(t("IP or subnet"), input("", set("ip"), { class: "input mono" })),
+      domain ? "" : field(t("Domain"), select("", [["", t("Any domain")], ...domains.map(({ domain: entry }) => [entry.domain, entry.domain])], set("domain"))),
+      field(t("Result"), select("", ACTIONS, (value) => {
+        filters.action = value;
+        search();
+      })),
+      field(t("IP or subnet"), input(filters.ip, set("ip"), { class: "input mono" })),
       field(t("Path contains"), input("", set("path"), { class: "input mono" })),
-      field(t("Country"), input("", set("country"), { maxlength: 8, placeholder: "DE" })),
-      field("AS", input("", set("asn"), { class: "input mono", maxlength: 12, placeholder: "AS16509" })),
-      field(t("Action"), select("", ACTIONS, set("action"))),
-      field(t("Rule"), input("", set("rule"), { class: "input mono" })),
       el("button.button.button-primary", { type: "submit" }, t("Search")),
+      advanced(
+        t("More filters"),
+        el(
+          "div.field-grid",
+          field(t("Country"), input("", set("country"), { maxlength: 8, placeholder: "DE" })),
+          field("AS", input("", set("asn"), { class: "input mono", maxlength: 12, placeholder: "AS16509" })),
+          field(t("Rule"), input("", set("rule"), { class: "input mono", placeholder: "bot:cli-tool" })),
+        ),
+      ),
     );
     await search();
   }

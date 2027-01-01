@@ -20,6 +20,9 @@ const DROP_NAMES = {
   synproxy: t("SYN proxy: budget and bad cookies"),
   firewall: t("Host firewall"),
   protocol: t("Service filters"),
+  tcp_state: t("TCP state"),
+  target: t("Lists of a protected target"),
+  signature: t("Packet signatures"),
 };
 
 export const dropName = (slot) => DROP_NAMES[slot] ?? slot;

@@ -3,6 +3,7 @@ import { clear, el } from "../../dom.js";
 import { editor, empty, header, notice, paneTabs, skeleton, toast } from "../../ui.js";
 import { t } from "../../i18n.js";
 import { scopeName } from "../edgesync.js";
+import { previewButton, saveDomain } from "./impact.js";
 
 export const domainHref = (name, view = "overview") => `#/d/${encodeURIComponent(name)}/${view}`;
 
@@ -11,8 +12,12 @@ export function domainsChanged() {
 }
 
 export async function loadDomain(name) {
-  const domains = await api.domains();
-  return domains.find(({ domain }) => domain.domain === name) ?? null;
+  try {
+    return await api.domain(name);
+  } catch (err) {
+    if (err.status === 404) return null;
+    throw err;
+  }
 }
 
 export function missing(root, name) {
@@ -94,7 +99,7 @@ export async function domainEditor(root, name, { view: page, title, intro, tools
 
   const form = editor(async () => {
     for (const hook of beforeSave) await hook(view);
-    view = await api.updateDomain(name, view.domain, view.revision);
+    view = await saveDomain(name, view);
     toast(saved);
     if (view.domain.domain !== name) {
       form.clean();
@@ -104,7 +109,7 @@ export async function domainEditor(root, name, { view: page, title, intro, tools
     }
     domainsChanged();
     draw();
-  });
+  }, previewButton(name, () => view));
 
   function draw() {
     for (const cleanup of cleanups.splice(0)) cleanup();

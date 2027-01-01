@@ -1,3 +1,4 @@
+mod blocked_share;
 mod detect;
 mod discord;
 pub(crate) mod hooks;
@@ -9,6 +10,7 @@ mod reports;
 mod smtp;
 mod topk;
 
+pub use blocked_share::BlockedShare;
 pub(crate) use detect::DetectorSlot;
 pub use detect::{
     AttackDetector, Incident, IncidentKind, Observation, Rates, SavedBaseline, SavedBaselines,
@@ -30,6 +32,7 @@ use crate::config::{
     ConfigEngine, DitchConfig, NotificationEvent, NotificationsConfig, TlsCertConfig,
     normalize_domain,
 };
+use crate::defense::{Defense, DefenseReport};
 use crate::i18n::Locale;
 
 /// Every way the panel notifies. Tests point each at a local server.
@@ -133,7 +136,6 @@ impl Channels {
 use crate::telemetry::Telemetry;
 use crate::tls::{AcmeManager, CertRegistry, RenewalStatus};
 use crate::under_attack::{OpenIncident, Scope, Source, UnderAttack};
-use crate::waf::BanLookup;
 use crate::xdp::BanBackend;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -158,8 +160,8 @@ pub struct NodeReport {
     pub xdp_active: bool,
     /// `None` without XDP.
     pub xdp_enforced: Option<bool>,
-    /// While `xdp_enforced` is `false` only because XDP misses these interfaces. Older nodes leave
-    /// it out.
+    /// Only from nodes up to v0.0.5, whose `xdp_enforced` was `false` while XDP ran on some
+    /// interfaces and missed these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub xdp_uncovered: Vec<String>,
     pub telemetry_failing: bool,
@@ -175,6 +177,11 @@ pub struct NodeReport {
     /// Since this node started, for the panel to add up across the cluster.
     #[serde(default)]
     pub domain_counters: Vec<DomainCounters>,
+    /// `None` from a node before v0.0.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defense: Option<Box<DefenseReport>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha: Option<Box<crate::defense::ha::HaReport>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +190,9 @@ pub struct DomainCounters {
     pub cache: Vec<crate::metrics::CacheRuleStats>,
     /// By LFI rule ID.
     pub lfi: std::collections::BTreeMap<String, u64>,
+    /// What each rule in observe mode would have stopped, by rule ID.
+    #[serde(default)]
+    pub observed: std::collections::BTreeMap<String, u64>,
 }
 
 pub const LFI_RULE_IDS: [&str; 4] = ["lfi-traversal", "lfi-target", "lfi-wrapper", "lfi-nul"];
@@ -198,12 +208,16 @@ impl DomainCounters {
                 .iter()
                 .map(|rule| ((*rule).to_string(), metrics.rule_hits(domain, rule)))
                 .collect(),
+            observed: metrics.observed_requests(domain),
         }
     }
 
     pub fn add(&mut self, other: &Self) {
         for (rule, count) in &other.lfi {
             *self.lfi.entry(rule.clone()).or_default() += count;
+        }
+        for (rule, count) in &other.observed {
+            *self.observed.entry(rule.clone()).or_default() += count;
         }
         for stats in &other.cache {
             match self.cache.iter_mut().find(|mine| mine.rule == stats.rule) {
@@ -244,6 +258,7 @@ pub struct NodeWatch {
     pub upstreams: crate::proxy::UpstreamHealth,
     pub feeds: Option<crate::feeds::Feeds>,
     pub under_attack: UnderAttack,
+    pub defense: Option<Defense>,
 }
 
 impl NodeWatch {
@@ -273,13 +288,10 @@ impl NodeWatch {
             incidents: self.label_clients(self.detector.incidents(unix_now())),
             xdp_active,
             xdp_enforced: match &self.bans {
-                Some(bans) if xdp_active => Some(bans.enforced_at_l3()),
+                Some(bans) if xdp_active => Some(bans.filters_at_l3()),
                 _ => None,
             },
-            xdp_uncovered: match &self.bans {
-                Some(bans) if xdp_active => bans.uncovered_interfaces(),
-                _ => Vec::new(),
-            },
+            xdp_uncovered: Vec::new(),
             telemetry_failing: self.telemetry.is_failing(),
             certificates: acme.map(AcmeManager::renewal_statuses).unwrap_or_default(),
             feeds: self
@@ -307,6 +319,15 @@ impl NodeWatch {
                 .iter()
                 .map(|domain| DomainCounters::local(&domain.domain))
                 .collect(),
+            defense: self
+                .defense
+                .as_ref()
+                .map(|defense| Box::new(defense.report())),
+            ha: self
+                .defense
+                .as_ref()
+                .and_then(Defense::ha_report)
+                .map(Box::new),
         }
     }
 }
@@ -316,7 +337,7 @@ impl NodeWatch {
     /// bans that dropped the most.
     fn label_clients(&self, mut incidents: Vec<Incident>) -> Vec<Incident> {
         use crate::waf::BanLookup;
-        let enforced = self.bans.as_ref().is_some_and(BanLookup::enforced_at_l3);
+        let enforced = self.bans.as_ref().is_some_and(BanBackend::filters_at_l3);
         let banned = if enforced {
             Mitigation::BannedXdp
         } else {
@@ -434,9 +455,10 @@ impl AttackDetector {
                 };
                 let config = engine.snapshot();
                 let now = unix_now();
+                crate::adaptive::tick(&config);
                 detector.tick(&config, now, xdp.as_ref().map(|c| &c[..]));
                 let mut l3_open = false;
-                let open: Vec<OpenIncident> = detector
+                let mut open: Vec<OpenIncident> = detector
                     .incidents(now)
                     .into_iter()
                     .filter(|incident| incident.ended_at.is_none())
@@ -450,6 +472,7 @@ impl AttackDetector {
                     })
                     .collect();
                 under_attack.set_l3_incident(l3_open);
+                open.retain(|incident| under_attack.allows_auto(incident.domain.as_deref()));
                 let under_attack = under_attack.clone();
                 let observed = tokio::task::spawn_blocking(move || {
                     let observed =

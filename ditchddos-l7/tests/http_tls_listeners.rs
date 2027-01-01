@@ -8,7 +8,7 @@ use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::{
     FnRequestHandler, L7Server, ReqBody, RequestContext, RespBody, full_response_body,
 };
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, crypto_provider, load_certified_key_from_pem_bytes};
 use http::header::{ALT_SVC, HOST};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Empty, Full};
@@ -53,6 +53,7 @@ fn generate_test_cert(san_names: &[&str]) -> (String, String, CertificateDer<'st
 
 fn make_domain_config(domain: &str, protocols: ProtocolConfig, tls: TlsCertConfig) -> DomainConfig {
     DomainConfig {
+        access: Default::default(),
         domain: domain.to_string(),
         mode: DomainMode::proxy("http://127.0.0.1:9999".to_string()),
         protocols,
@@ -67,6 +68,8 @@ fn make_domain_config(domain: &str, protocols: ProtocolConfig, tls: TlsCertConfi
         headers: HeadersConfig::default(),
         redirects: Vec::new(),
         waiting_room: Default::default(),
+        grpc: Default::default(),
+        rule_tests: Vec::new(),
     }
 }
 

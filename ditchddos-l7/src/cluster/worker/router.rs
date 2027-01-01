@@ -118,12 +118,14 @@ impl ApiState {
             (&Method::POST, ["certificates", domain, "renew"]) => {
                 reply(self.renew_certificate(domain).await)
             }
-            (&Method::GET, ["simulation"]) => reply(Ok::<_, Refusal>(crate::simulation::status(
-                &self.context.engine.snapshot(),
-            ))),
-            (&Method::POST, ["simulation"]) => reply(self.start_simulation(req.into_body()).await),
-            (&Method::POST, ["simulation", "abort"]) => {
-                reply(Ok::<_, Refusal>(crate::simulation::abort()))
+            (&Method::POST, ["replay"]) => reply(self.replay(req.into_body()).await),
+            (&Method::POST, ["defense"]) => reply(self.act_on_defense(req.into_body()).await),
+            (&Method::GET, ["shared-bans"]) => {
+                let value = |name| query_value(req.uri().query(), name);
+                reply(self.shared_bans(&value("epoch"), &value("after")))
+            }
+            (&Method::POST, ["shared-bans"]) => {
+                reply(self.accept_shared_bans(req.into_body()).await)
             }
             _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
         }

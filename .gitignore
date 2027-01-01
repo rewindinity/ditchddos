@@ -29,7 +29,29 @@ rustc-ice-*.txt
 __pycache__/
 
 tmp
-tmp/
+
+# Local agent tooling, plans and scratch files (never committed).
+# The code map (.codemap/, tools/codemap/) and AGENTS.md / CLAUDE.md ARE committed.
+.claude/*
+!.claude/settings.json
 .agents/
-.claude/
 skills/
+skills-lock.json
+docs/plan/
+plan*.md
+tmp.md
+tmp/
+*.tmp.md
+CHANGELOG.md
+
+# Local notes
+check.md
+pref-test.md
+
+# Prebuilt codemap from `make map-tool-download` (tools/codemap/codemap.sh); never committed.
+tools/codemap/bin/
+
+# Fuzzing: found inputs and crashes stay local; the seeds are tracked.
+/ditchddos-l7/fuzz/corpus/
+/ditchddos-l7/fuzz/artifacts/
+/ditchddos-l7/fuzz/target/

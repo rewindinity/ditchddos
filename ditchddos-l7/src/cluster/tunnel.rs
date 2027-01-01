@@ -40,6 +40,10 @@ const MAX_PARKED: usize = 2 * SLOTS;
 /// Connections a node serves at once, waiting ones included.
 const MAX_ACTIVE: usize = 16;
 const MAX_HANDSHAKES: usize = 64;
+/// Handshakes at once from addresses no node connected from lately, in all and from one of them.
+/// The rest stays free for the nodes, however many connections strangers leave half open.
+const MAX_STRANGERS: usize = 48;
+const MAX_PER_STRANGER: usize = 16;
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 /// A node heard from within this is still connected; past it, its return starts a sync round.
@@ -114,6 +118,15 @@ impl Tunnels {
             .map(|(_, unix, peer)| (*unix, *peer))
     }
 
+    /// Whether a node connected from this address within [`GONE_AFTER`].
+    fn knows(&self, peer: IpAddr) -> bool {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|(at, _, from)| *from == peer && at.elapsed() < GONE_AFTER)
+    }
+
     pub(crate) fn connected(&self, name: &str) -> bool {
         self.seen
             .lock()
@@ -173,6 +186,48 @@ async fn read_line<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Stri
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8"))
 }
 
+#[derive(Default)]
+struct Strangers(Mutex<HashMap<IpAddr, usize>>);
+
+/// Held for the length of a stranger's handshake.
+struct StrangerSlot(Arc<Strangers>, IpAddr);
+
+impl Strangers {
+    fn admit(self: &Arc<Self>, peer: IpAddr) -> Option<StrangerSlot> {
+        let peer = crate::net::client_bucket(peer);
+        let mut open = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if open.values().sum::<usize>() >= MAX_STRANGERS
+            || open
+                .get(&peer)
+                .is_some_and(|held| *held >= MAX_PER_STRANGER)
+        {
+            return None;
+        }
+        *open.entry(peer).or_default() += 1;
+        drop(open);
+        Some(StrangerSlot(Arc::clone(self), peer))
+    }
+}
+
+impl Drop for StrangerSlot {
+    fn drop(&mut self) {
+        let mut open = self
+            .0
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = open.get_mut(&self.1) {
+            *held -= 1;
+            if *held == 0 {
+                open.remove(&self.1);
+            }
+        }
+    }
+}
+
 /// The port nodes that fetch connect to.
 pub(crate) struct PullServer {
     bind: String,
@@ -189,6 +244,7 @@ impl PullServer {
         tls: rustls::ServerConfig,
         engine: ConfigEngine,
         tunnels: Arc<Tunnels>,
+        joins: Arc<super::pending::PendingJoins>,
         returned: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, ClusterError> {
         let requested: SocketAddr =
@@ -212,6 +268,7 @@ impl PullServer {
         let (stop, mut stopped) = watch::channel(false);
         let shared = Arc::clone(&acceptor);
         let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+        let strangers = Arc::<Strangers>::default();
         let task = tokio::spawn(async move {
             let mut errors = crate::net::AcceptErrors::default();
             loop {
@@ -233,6 +290,15 @@ impl PullServer {
                     debug!(%peer, "A connection from outside cluster.allowed_networks");
                     continue;
                 }
+                let from = peer.ip().to_canonical();
+                let slot = if tunnels.knows(from) {
+                    None
+                } else {
+                    let Some(slot) = strangers.admit(from) else {
+                        continue;
+                    };
+                    Some(slot)
+                };
                 let Ok(permit) = Arc::clone(&handshakes).try_acquire_owned() else {
                     continue;
                 };
@@ -240,10 +306,14 @@ impl PullServer {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
-                let (engine, tunnels, returned) =
-                    (engine.clone(), Arc::clone(&tunnels), Arc::clone(&returned));
+                let (engine, tunnels, joins, returned) = (
+                    engine.clone(),
+                    Arc::clone(&tunnels),
+                    Arc::clone(&joins),
+                    Arc::clone(&returned),
+                );
                 tokio::spawn(async move {
-                    let _permit = permit;
+                    let _held = (permit, slot);
                     let _ = stream.set_nodelay(true);
                     keep_alive(&stream);
                     let admitted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
@@ -256,7 +326,7 @@ impl PullServer {
                         debug!(%peer, "A cluster node connection failed before its hello");
                         return;
                     };
-                    match admit(&engine.load(), &hello) {
+                    match admit(&engine.load(), &joins, &hello) {
                         Ok(name) => {
                             if tls.write_all(b"OK\n").await.is_err() || tls.flush().await.is_err() {
                                 return;
@@ -306,7 +376,11 @@ impl PullServer {
 }
 
 /// The name of the node the hello belongs to, when its key is the one this node gives it.
-fn admit(config: &crate::config::DitchConfig, hello: &str) -> Result<String, &'static str> {
+fn admit(
+    config: &crate::config::DitchConfig,
+    joins: &super::pending::PendingJoins,
+    hello: &str,
+) -> Result<String, &'static str> {
     let mut parts = hello.split(' ');
     let (Some(HELLO), Some(name), Some(key), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -320,6 +394,9 @@ fn admit(config: &crate::config::DitchConfig, hello: &str) -> Result<String, &'s
     let expected = config.cluster.key_for(&url).ok_or("no key for this node")?;
     if !super::key_matches(expected, key.as_bytes()) {
         return Err("wrong key; run a new join command from the panel");
+    }
+    if joins.is_expired(&url, expected, crate::challenge::unix_now()) {
+        return Err("the join command ended before it was used; run a new one from the panel");
     }
     Ok(name.to_owned())
 }
@@ -543,6 +620,7 @@ mod tests {
             tls,
             engine(&source_dir, source),
             Arc::clone(&tunnels),
+            Arc::default(),
             Arc::new(|| {}),
         )
         .await
@@ -664,13 +742,49 @@ mod tests {
             },
         );
         let key = "k".repeat(40);
+        let dir = tempfile::TempDir::new().expect("dir");
+        let joins =
+            crate::cluster::pending::PendingJoins::load(dir.path().join("cluster-joins.json"));
         assert_eq!(
-            admit(&config, &format!("DDTUNNEL1 backup-de {key}")).as_deref(),
+            admit(&config, &joins, &format!("DDTUNNEL1 backup-de {key}")).as_deref(),
             Ok("backup-de")
         );
-        assert!(admit(&config, "DDTUNNEL1 backup-de wrong").is_err());
-        assert!(admit(&config, &format!("DDTUNNEL1 other {key}")).is_err());
-        assert!(admit(&config, &format!("DDTUNNEL1 backup-de {key} extra")).is_err());
-        assert!(admit(&config, &format!("GET / {key}")).is_err());
+        assert!(admit(&config, &joins, "DDTUNNEL1 backup-de wrong").is_err());
+        assert!(admit(&config, &joins, &format!("DDTUNNEL1 other {key}")).is_err());
+        assert!(admit(&config, &joins, &format!("DDTUNNEL1 backup-de {key} extra")).is_err());
+        assert!(admit(&config, &joins, &format!("GET / {key}")).is_err());
+
+        let hello = format!("DDTUNNEL1 backup-de {key}");
+        let url = "pull://backup-de";
+        let far = crate::challenge::unix_now() + 1_000;
+        joins
+            .issued(&config.cluster, url, None, far, true)
+            .expect("saved");
+        assert!(admit(&config, &joins, &hello).is_ok());
+        joins
+            .issued(&config.cluster, url, None, 1, true)
+            .expect("saved");
+        assert!(
+            admit(&config, &joins, &hello).is_err_and(|reason| reason.contains("ended")),
+            "a key nobody used while its command was valid"
+        );
+    }
+
+    #[test]
+    fn strangers_cannot_take_every_handshake() {
+        let strangers = Arc::<Strangers>::default();
+        let ip = |last: u8| IpAddr::from([192, 0, 2, last]);
+        let one: Vec<_> = (0..MAX_HANDSHAKES)
+            .filter_map(|_| strangers.admit(ip(1)))
+            .collect();
+        assert_eq!(one.len(), MAX_PER_STRANGER);
+        let others: Vec<_> = (2..=200)
+            .filter_map(|last| strangers.admit(ip(last)))
+            .collect();
+        assert_eq!(one.len() + others.len(), MAX_STRANGERS);
+        drop(one);
+        assert!(strangers.admit(ip(1)).is_some());
+        drop(others);
+        assert!(strangers.0.lock().expect("lock").is_empty());
     }
 }

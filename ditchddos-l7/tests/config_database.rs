@@ -90,6 +90,15 @@ async fn a_changed_row_is_followed_by_notification_or_polling_and_only_if_valid(
         DitchConfig::default().under_attack.rate_limit_factor,
         "an invalid row is refused"
     );
+    let restarted = ConfigEngine::load_or_init(&path)
+        .await
+        .expect("a node starts next to an invalid row");
+    assert_eq!(restarted.load().global_cache_max_bytes, 12_345);
+    assert_eq!(
+        restarted.load().under_attack.rate_limit_factor,
+        DitchConfig::default().under_attack.rate_limit_factor
+    );
+    drop(restarted);
     set("under_attack,rate_limit_factor", serde_json::json!(0.5)).await;
 
     let before = engine.snapshot();

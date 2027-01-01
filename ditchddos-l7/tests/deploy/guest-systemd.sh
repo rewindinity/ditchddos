@@ -148,7 +148,7 @@ check "flushing from the CLI lets the client back" eventually status_is 200 /
 
 systemctl reload ditchddos
 check "systemctl reload rereads the configuration" \
-	eventually journal_has ditchddos 'Reloaded the configuration on SIGHUP'
+	eventually journal_has ditchddos 'Reloaded the configuration'
 check "reloading keeps the process" test "$(main_pid)" = "$pid"
 systemctl reload ditchddos-xdp@v0
 check "reloading an XDP instance swaps the program in place" \
@@ -163,7 +163,7 @@ check "the configuration still belongs to the service account" \
 	owned_by ditchddos:ditchddos:600 "$BASE/config.json"
 systemctl reload ditchddos
 check "the service reloads the reset configuration" eventually test \
-	"$(journalctl -b -u ditchddos --no-pager -o cat | grep -c 'Reloaded the configuration on SIGHUP')" -ge 2
+	"$(journalctl -b -u ditchddos --no-pager -o cat | grep -c 'Reloaded the configuration')" -ge 2
 check "no reload failed" bash -c "! journalctl -b -u ditchddos --no-pager -o cat | grep -q 'reload failed'"
 
 systemctl stop ditchddos-xdp@v0

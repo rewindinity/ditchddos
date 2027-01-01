@@ -23,8 +23,11 @@ else
 		echo "apt.llvm.org key has fingerprint ${found:-none}, expected $LLVM_KEY_FINGERPRINT" >&2
 		exit 1
 	fi
-	gpg --dearmor <"$key" >/usr/share/keyrings/apt.llvm.org.gpg
-	rm -f "$key"
+	# Only the key checked above: the file could hold others behind it.
+	ring=$(mktemp -d)
+	gpg --homedir "$ring" --batch --quiet --import "$key"
+	gpg --homedir "$ring" --batch --export "$LLVM_KEY_FINGERPRINT" >/usr/share/keyrings/apt.llvm.org.gpg
+	rm -rf "$key" "$ring"
 	echo "deb [signed-by=/usr/share/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/$VERSION_CODENAME/ llvm-toolchain-$VERSION_CODENAME-$CLANG_VERSION main" \
 		>/etc/apt/sources.list.d/apt.llvm.org.list
 	apt-get update -qq

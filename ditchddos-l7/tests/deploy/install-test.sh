@@ -104,6 +104,26 @@ EOF
 sed -i "s|__R__|$R|" "$R/stubs/systemctl"
 printf '#!/bin/sh\nexit 0\n' >"$R/stubs/journalctl"
 for tool in chown systemd-sysusers userdel groupdel; do printf '#!/bin/sh\nexit 0\n' >"$R/stubs/$tool"; done
+# Keeps what would go over the network: the URL, whether plain HTTP was allowed, and the headers.
+cat >"$R/stubs/curl" <<'EOF'
+#!/bin/bash
+R=__R__
+url=${*: -1}
+headers="" proto=any
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-H) case "$2" in @*) headers="$headers $(cat "${2#@}")" ;; *) headers="$headers $2" ;; esac; shift ;;
+	--proto) proto=$2; shift ;;
+	esac
+	shift
+done
+echo "$url proto:$proto$headers" >>"$R/state/curl.log"
+case "$url" in
+https://api.github.com/*) cat "$R/state/release.json" 2>/dev/null || exit 22 ;;
+*) exit 22 ;;
+esac
+EOF
+sed -i "s|__R__|$R|" "$R/stubs/curl"
 chmod +x "$R/stubs/"*
 export PATH="$R/stubs:$PATH"
 export DITCHDDOS_HEALTH_SECS=2
@@ -150,6 +170,48 @@ check "uninstall without a terminal needs --yes" fails inst uninstall
 check "and removes nothing then" test -x /usr/local/bin/ditchddos
 check "and finds it up to date" has 'up to date' "$R/out"
 
+echo "--- the node started by hand as root"
+# The host root's directories belong to `nobody` here.
+script -qec "/usr/local/bin/ditchddos --base-dir /usr/share" /dev/null >"$R/out" 2>&1 </dev/null
+check "it does not run on another account's directory" has 'belongs to nobody, so the node does not run' "$R/out"
+
+echo "--- what is downloaded, and from where"
+rm -f "$R/state/curl.log"
+GITHUB_TOKEN=s3cret DITCHDDOS_DOWNLOAD_BASE=http://mirror.example inst status >"$R/out" 2>&1
+GITHUB_TOKEN=s3cret DITCHDDOS_DOWNLOAD_BASE=http://mirror.example \
+	inst update --version v0.9.9 --yes >"$R/out" 2>&1
+check "GitHub gets the token over HTTPS" has '^https://api.github.com/.*proto:=https.*s3cret' "$R/state/curl.log"
+check "the mirror is asked for the package" has '^http://mirror.example/v0.9.9/.*proto:any' "$R/state/curl.log"
+check "and never gets the token" fails has '^http://mirror.example.*s3cret' "$R/state/curl.log"
+
+mkdir -p "$R/shared" "$R/own"
+for dir in shared own; do
+	cp "$REPO/update.sh" "$R/$dir/"
+	echo "touch '$R/state/ran-$dir'" >"$R/$dir/install.sh"
+	chmod 755 "$R/$dir" "$R/$dir/install.sh"
+done
+chmod 1777 "$R/shared"
+bash "$R/shared/update.sh" >"$R/out" 2>&1 </dev/null
+check "update.sh leaves an install.sh others could have put there" test ! -e "$R/state/ran-shared"
+check "and downloads one" has 'releases/latest/download/install.sh' "$R/state/curl.log"
+bash "$R/own/update.sh" >"$R/out" 2>&1 </dev/null
+check "update.sh runs the install.sh of a directory of ours" test -e "$R/state/ran-own"
+
+cp /usr/local/lib/ditchddos/release "$R/release.before"
+for case in "v1.2.0-rc.1 v1.1.9 stays" "v1.2.0 v1.2.0-rc.3 stays" "v1.2.0-rc.1 v1.2.0 moves" "v1.2.9 v1.2.10 moves"; do
+	read -r from to what <<<"$case"
+	echo "$from" >/usr/local/lib/ditchddos/release
+	printf '  "tag_name": "%s",\n' "$to" >"$R/state/release.json"
+	inst update --yes >"$R/out" 2>&1
+	if [ "$what" = stays ]; then
+		check "an update from $from does not go back to $to" has 'nothing to do' "$R/out"
+	else
+		check "an update from $from goes to $to" has "Downloading DitchDDoS $to" "$R/out"
+	fi
+done
+cp "$R/release.before" /usr/local/lib/ditchddos/release
+rm -f "$R/state/release.json"
+
 echo "--- uninstall, keeping the configuration"
 echo marker >/etc/ditchddos/emergency-off
 inst uninstall --yes >"$R/out" 2>&1
@@ -173,7 +235,11 @@ echo "--- update"
 echo '{"listeners": {"http_bind": "127.0.0.1:0", "https_bind": "127.0.0.1:0"}}' >/etc/ditchddos/config.json
 cp /etc/ditchddos/config.json "$R/config.before"
 touch "$R/state/active"
+# GNU tar ends with 1 when a file changed while it was read.
+printf '#!/bin/sh\n%s "$@" || exit\ncase "$1" in -c*) exit 1 ;; esac\n' "$(command -v tar)" >"$R/stubs/tar"
+chmod +x "$R/stubs/tar"
 inst update --yes --package "$PKGS/beta2/ditchddos-v0.9.0-beta.2-linux-x86_64.tar.gz" >"$R/out" 2>&1
+rm -f "$R/stubs/tar"
 check "update reports success" has 'Updated DitchDDoS from v0.9.0-beta.1 to v0.9.0-beta.2' "$R/out"
 check "check-config ran" has 'Checking the configuration' "$R/out"
 check "release recorded" has 'v0.9.0-beta.2' /usr/local/lib/ditchddos/release
@@ -194,6 +260,30 @@ check "config.json is back as it was" cmp -s /etc/ditchddos/config.json "$R/conf
 check "the rollback replaced a binary that was running" test -s "$R/state/held.pid"
 kill "$(cat "$R/state/held.pid")" 2>/dev/null
 rm -f "$R/state/crash" "$R/state/nrestarts"
+
+echo "--- the same, with the session lost while it is watched"
+rm -f "$R/state/crashed" "$R/state/held.pid"
+touch "$R/state/crash"
+script -qfec "bash $REPO/install.sh update --yes --package $PKGS/beta3/ditchddos-v0.9.0-beta.3-linux-x86_64.tar.gz" \
+	/dev/null >"$R/out" 2>&1 </dev/null &
+session=$!
+for _ in $(seq 1 600); do
+	[ -s "$R/state/held.pid" ] && break
+	sleep 0.1
+done
+kill -KILL "$session"
+for _ in $(seq 1 100); do
+	cmp -s /usr/local/bin/ditchddos "$R/binary.beta2" && cmp -s /etc/ditchddos/config.json "$R/config.before" && break
+	sleep 0.1
+done
+check "the new release was running when the session ended" test -s "$R/state/held.pid"
+check "the beta.2 binary is back all the same" cmp -s /usr/local/bin/ditchddos "$R/binary.beta2"
+check "and so is config.json" cmp -s /etc/ditchddos/config.json "$R/config.before"
+sleep 1
+kill "$(cat "$R/state/held.pid")" 2>/dev/null
+rm -f "$R/state/crash" "$R/state/nrestarts"
+cp "$R/binary.beta2" /usr/local/bin/ditchddos
+cp "$R/config.before" /etc/ditchddos/config.json
 
 echo "--- a configuration the new release refuses"
 echo '{"listeners": {"http_bind": "not an address"}}' >/etc/ditchddos/config.json

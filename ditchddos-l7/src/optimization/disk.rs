@@ -158,44 +158,69 @@ impl Index {
         Some(meta)
     }
 
-    /// Returns the files that no longer belong to any entry, with the keys they held. A full tier
-    /// evicts the least recently used objects down to nine tenths of its size at once, so the
-    /// scan for them is paid once per batch rather than per insert.
-    fn insert(&mut self, key: CacheKey, meta: Meta, max_bytes: u64) -> Vec<(CacheKey, PathBuf)> {
+    /// The least recently used objects, down to nine tenths of the tier's size at once, so that
+    /// the scan for them is paid once per batch rather than per insert. Empty while `more` fits.
+    fn victims(&self, more: u64, max_bytes: u64) -> Vec<Victim> {
+        if self.total.saturating_add(more) <= max_bytes {
+            return Vec::new();
+        }
+        let target = (max_bytes - max_bytes / 10).saturating_sub(more);
+        let mut by_age: Vec<(u64, &CacheKey, u64)> = self
+            .entries
+            .iter()
+            .map(|(key, meta)| (meta.last_used_ms.load(Ordering::Relaxed), key, meta.size))
+            .collect();
+        by_age.sort_unstable_by_key(|(used, _, _)| *used);
+        let mut left = self.total;
+        by_age
+            .into_iter()
+            .take_while(|(_, _, size)| {
+                let going = left > target;
+                left = left.saturating_sub(*size);
+                going
+            })
+            .map(|(used, key, _)| (key.clone(), used))
+            .collect()
+    }
+
+    /// Returns the files that no longer belong to any entry, with the keys they held. `victims`
+    /// were chosen before the index was locked, so one used or replaced since then stays.
+    fn insert(
+        &mut self,
+        key: CacheKey,
+        meta: Meta,
+        max_bytes: u64,
+        victims: Vec<Victim>,
+    ) -> Vec<(CacheKey, PathBuf)> {
         let mut unused: Vec<(CacheKey, PathBuf)> = self
             .remove(&key)
             .map(|old| (key.clone(), old.file))
             .into_iter()
             .collect();
-        if self.total.saturating_add(meta.size) > max_bytes {
-            let target = (max_bytes - max_bytes / 10).saturating_sub(meta.size);
-            let mut by_age: Vec<(u64, &CacheKey, u64)> = self
-                .entries
-                .iter()
-                .map(|(key, meta)| (meta.last_used_ms.load(Ordering::Relaxed), key, meta.size))
-                .collect();
-            by_age.sort_unstable_by_key(|(used, _, _)| *used);
-            let mut left = self.total;
-            let doomed: Vec<CacheKey> = by_age
-                .into_iter()
-                .take_while(|(_, _, size)| {
-                    let going = left > target;
-                    left = left.saturating_sub(*size);
-                    going
-                })
-                .map(|(_, key, _)| key.clone())
-                .collect();
-            for oldest in doomed {
-                if let Some(evicted) = self.remove(&oldest) {
-                    unused.push((oldest, evicted.file));
-                }
-            }
-        }
+        self.evict(victims, &mut unused);
+        // Only when other inserts or hits came between.
+        let rest = self.victims(meta.size, max_bytes);
+        self.evict(rest, &mut unused);
         self.total = self.total.saturating_add(meta.size);
         self.entries.insert(key, meta);
         unused
     }
+
+    fn evict(&mut self, victims: Vec<Victim>, unused: &mut Vec<(CacheKey, PathBuf)>) {
+        for (key, used) in victims {
+            let idle = self
+                .entries
+                .get(&key)
+                .is_some_and(|meta| meta.last_used_ms.load(Ordering::Relaxed) == used);
+            if idle && let Some(evicted) = self.remove(&key) {
+                unused.push((key, evicted.file));
+            }
+        }
+    }
 }
+
+/// An object to evict, and when it was last used.
+type Victim = (CacheKey, u64);
 
 /// Large cached objects in files, one per object, so that they cost no memory until requested.
 /// Each file starts with a header guarded by its own SHA-256 and holding the full key, and is
@@ -503,6 +528,7 @@ impl DiskTier {
                 last_used_ms: AtomicU64::new(unix_ms()),
                 touched_ms: AtomicU64::new(unix_ms()),
             };
+            let victims = tier.read().victims(meta.size, tier.max_bytes);
             // Purges take the pending entry before the index, so a write they raced with
             // either sees its entry gone here or lands in the index before they clear it.
             let unused = {
@@ -512,7 +538,7 @@ impl DiskTier {
                     remove_files(&[file]);
                     return;
                 }
-                let unused = index.insert(key.clone(), meta, tier.max_bytes);
+                let unused = index.insert(key.clone(), meta, tier.max_bytes, victims);
                 // Under the lock, so that nobody sees the index without what `loaded` follows.
                 tier.loaded
                     .insert(key.clone(), (file, Arc::downgrade(&value)));
@@ -533,6 +559,10 @@ impl DiskTier {
 
     pub(crate) fn remove(self: &Arc<Self>, key: &CacheKey) {
         self.pending.remove(key);
+        // A writer past its own check of `pending` holds the index until the entry is in it.
+        if !self.read().entries.contains_key(key) {
+            return;
+        }
         let removed = self.lock().remove(key).map(|meta| meta.file);
         self.loaded.remove(key);
         if let Some(file) = removed {
@@ -611,19 +641,15 @@ impl DiskTier {
         let mut found: Vec<(SystemTime, CacheKey, Meta)> = Vec::new();
         let mut dropped = 0usize;
         for file in object_files(&self.dir) {
-            // This process's own files are in the index already, being written, or removed on
-            // purpose; taking or deleting one here would undo that.
-            if file
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.contains(&self.own_mark))
-            {
-                continue;
-            }
             let name = file
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
+            // This process's own files are in the index already, being written, or removed on
+            // purpose; taking or deleting one here would undo that.
+            if name.contains(&self.own_mark) {
+                continue;
+            }
             if !name.ends_with(OBJECT_SUFFIX) {
                 let _ = fs::remove_file(&file);
                 continue;
@@ -672,7 +698,7 @@ impl DiskTier {
                     }
                     continue;
                 }
-                for (evicted, file) in index.insert(key, meta, self.max_bytes) {
+                for (evicted, file) in index.insert(key, meta, self.max_bytes, Vec::new()) {
                     self.loaded.remove(&evicted);
                     unused.push(file);
                 }
@@ -705,22 +731,50 @@ fn object_hash(key: &CacheKey) -> String {
     hex(&context.finish().as_ref()[..16])
 }
 
+/// The objects under `dir`, finished or half-written, by the names every release gave them. The
+/// directory is the operator's choice and may hold other files, which are never touched.
 fn object_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(shards) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut files = Vec::new();
     for shard in shards.flatten() {
-        let path = shard.path();
-        if path.is_dir() {
-            if let Ok(entries) = fs::read_dir(&path) {
-                files.extend(entries.flatten().map(|entry| entry.path()));
-            }
-        } else {
-            files.push(path);
-        }
+        let shard_name = shard.file_name();
+        let Some(shard_name) = shard_name.to_str().filter(|name| name.len() == 2) else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(shard.path()) else {
+            continue;
+        };
+        files.extend(
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(shard_name) && is_object_name(name))
+                })
+                .map(|entry| entry.path()),
+        );
     }
     files
+}
+
+/// 32 hex digits, `-`, 16 hex digits and the suffix, or that with the suffix of a file being
+/// written.
+fn is_object_name(name: &str) -> bool {
+    let finished = name.strip_suffix(TEMP_SUFFIX).unwrap_or(name);
+    let is_hex = |part: &str, len: usize| {
+        part.len() == len
+            && part
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    finished
+        .strip_suffix(OBJECT_SUFFIX)
+        .and_then(|stem| stem.split_once('-'))
+        .is_some_and(|(hash, random)| is_hex(hash, 32) && is_hex(random, 16))
 }
 
 /// The name's `-` and the first eight hex digits after it, the first half of its random part.
@@ -1138,7 +1192,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn damaged_or_foreign_files_are_dropped() {
+    async fn damaged_objects_are_dropped_and_foreign_files_left_alone() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tier = DiskTier::open(&config(dir.path(), 1 << 30)).expect("open");
         tier.insert(key("/a"), object(4000, "t"));
@@ -1153,12 +1207,29 @@ mod tests {
         let mut flipped = fs::read(&files[1]).expect("read");
         flipped[20] ^= 1;
         fs::write(&files[1], flipped).expect("flip");
-        fs::write(dir.path().join("stray.tmp"), b"partial").expect("stray");
+        let shard = files[0].parent().expect("shard");
+        let half_written = temp_path(&shard.join(files[0].file_name().expect("name")));
+        fs::write(&half_written, b"partial").expect("half-written");
+        let foreign = [
+            dir.path().join("config.json"),
+            dir.path().join("stray.tmp"),
+            dir.path().join("old.obj"),
+            shard.join("notes.txt"),
+            shard.join("main.obj"),
+        ];
+        for file in &foreign {
+            fs::write(file, b"not ours").expect("foreign");
+        }
 
         let reopened = DiskTier::open(&config(dir.path(), 1 << 30)).expect("reopen");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(reopened.entry_count(), 0);
-        assert!(object_files(dir.path()).is_empty());
+        for file in files.iter().chain([&half_written]) {
+            assert!(!file.exists(), "{}", file.display());
+        }
+        for file in &foreign {
+            assert!(file.exists(), "{} is not the cache's", file.display());
+        }
     }
 
     #[tokio::test]

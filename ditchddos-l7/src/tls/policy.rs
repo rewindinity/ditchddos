@@ -321,6 +321,9 @@ fn client_offers_tls13_cipher(suites: &[rustls::CipherSuite]) -> bool {
         .any(|suite| matches!(u16::from(*suite), 0x1301..=0x1305))
 }
 
+/// The settings of a handshake, the domain it is for, and its client authorities.
+type Selected = (Arc<rustls::ServerConfig>, String, Option<Arc<str>>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TlsPolicyRejection {
     MissingSni,
@@ -337,7 +340,11 @@ pub struct TlsPolicyMatrix {
     tcp_configs: [[Arc<rustls::ServerConfig>; 3]; 3],
     rejecting_tcp_config: Arc<rustls::ServerConfig>,
     quic_server_config: quinn::ServerConfig,
+    gated: Arc<dashmap::DashMap<(String, usize, usize), GatedConfig>>,
 }
+
+/// A configuration that asks for client certificates, and the authorities it was built for.
+type GatedConfig = (Arc<str>, Arc<rustls::ServerConfig>);
 
 impl fmt::Debug for TlsPolicyMatrix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -432,6 +439,7 @@ impl TlsPolicyMatrix {
             tcp_configs,
             rejecting_tcp_config,
             quic_server_config,
+            gated: Arc::default(),
         })
     }
 
@@ -440,6 +448,17 @@ impl TlsPolicyMatrix {
         sni: Option<&str>,
         parsed_hello: Option<&ParsedClientHello>,
     ) -> Result<(Arc<rustls::ServerConfig>, String), TlsPolicyRejection> {
+        self.select_with_authorities(sni, parsed_hello)
+            .map(|(selected, domain, _)| (selected, domain))
+    }
+
+    /// Also names the client authorities the handshake checks against. A certificate must be
+    /// recorded under those, not under the ones in force once the handshake is over.
+    pub(crate) fn select_with_authorities(
+        &self,
+        sni: Option<&str>,
+        parsed_hello: Option<&ParsedClientHello>,
+    ) -> Result<Selected, TlsPolicyRejection> {
         let raw_sni = sni.ok_or(TlsPolicyRejection::MissingSni)?;
         let canonical_sni = normalize_domain(raw_sni).into_owned();
         if canonical_sni.is_empty() {
@@ -485,8 +504,67 @@ impl TlsPolicyMatrix {
             );
         }
 
-        let selected = Arc::clone(&self.tcp_configs[enabled_ver.index()][enabled_alpn.index()]);
-        Ok((selected, domain_cfg.domain.clone()))
+        let selected = &self.tcp_configs[enabled_ver.index()][enabled_alpn.index()];
+        let (selected, authorities) =
+            if domain_cfg.access.mode == crate::config::AccessMode::ClientCertificate {
+                let ca_pem = &domain_cfg.access.client_certificate.ca_pem;
+                let asking = self.asking_for_certificate(
+                    selected,
+                    enabled_ver,
+                    enabled_alpn,
+                    &domain_cfg.domain,
+                    ca_pem,
+                );
+                (asking.1, Some(asking.0))
+            } else {
+                (Arc::clone(selected), None)
+            };
+        Ok((selected, domain_cfg.domain.clone(), authorities))
+    }
+
+    /// `base` with the domain's client authorities. Without usable ones it stays as it is, and the
+    /// access gate refuses every visitor for want of a certificate.
+    fn asking_for_certificate(
+        &self,
+        base: &Arc<rustls::ServerConfig>,
+        ver: EnabledTlsVersions,
+        alpn: EnabledAlpn,
+        domain: &str,
+        ca_pem: &str,
+    ) -> GatedConfig {
+        let key = (domain.to_owned(), ver.index(), alpn.index());
+        if let Some(built) = self.gated.get(&key)
+            && *built.0 == *ca_pem
+        {
+            return built.clone();
+        }
+        let authorities: Arc<str> = Arc::from(ca_pem);
+        let verifier = match crate::access::certificate::verifier(ca_pem) {
+            Ok(verifier) => verifier,
+            Err(err) => {
+                tracing::error!(domain, %err, "The client certificate authorities are unusable");
+                return (authorities, Arc::clone(base));
+            }
+        };
+        let builder = match rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(ver.rustls_versions())
+        {
+            Ok(builder) => builder,
+            Err(err) => {
+                tracing::error!(domain, %err, "Could not ask for client certificates");
+                return (authorities, Arc::clone(base));
+            }
+        };
+        let mut config = builder
+            .with_client_cert_verifier(verifier)
+            .with_cert_resolver(Arc::clone(&base.cert_resolver));
+        config.alpn_protocols = alpn.alpn_bytes();
+        // A resumed session would carry a certificate checked against older authorities.
+        config.send_tls13_tickets = 0;
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        let gated = (authorities, Arc::new(config));
+        self.gated.insert(key, gated.clone());
+        gated
     }
 
     #[must_use]

@@ -3,9 +3,12 @@ import { el } from "../dom.js";
 import { bytes } from "../format.js";
 import { ACCENTS, THEMES, WIDTHS, choose, chooseLanguage, current } from "../theme.js";
 import { telemetrySection } from "./logs.js";
+import { globalAdaptive } from "./adaptive.js";
+import { globalPentest } from "./pentest.js";
 import {
   button,
   copyButton,
+  durationInput,
   field,
   header,
   infoDialog,
@@ -164,7 +167,7 @@ function listenersSection(settings, reload) {
       t("Now {count}. Empty derives it from the open file limit and memory. Past three quarters of it, idle and header timeouts are halved.", { count: settings.max_connections_effective })),
       number(draft, "max_connections_per_ip", t("Per address or IPv6 /{client_prefix}", { client_prefix: settings.ipv6.client_prefix }), t("0 is unlimited. Trusted proxies are exempt.")),
       number(draft.connection_flood_ban, "factor", t("Ban after refusals of"), t("Times the per-address limit within 10 seconds. 0 is off.")),
-      number(draft.connection_flood_ban, "ban_secs", t("Flood ban length (seconds)")),
+      field(t("Flood ban length"), durationInput(draft.connection_flood_ban.ban_secs, (value) => { draft.connection_flood_ban.ban_secs = value; })),
     ),
     el("h3.subhead", "HTTP/1.1"),
     el(
@@ -257,7 +260,7 @@ function panelSection(settings, reload) {
       "div.field-grid",
       field(t("Panel address"), input(draft.panel_bind, (value) => { draft.panel_bind = value; }, { class: "input mono" })),
       field(t("Reached at"), input(draft.host ?? "", (value) => { draft.host = value; }, { placeholder: t("panel.example.com or 203.0.113.7") }), t("Named by the self-signed certificate.")),
-      field(t("Sessions last (seconds)"), numberInput(draft.session_ttl_secs, (value) => { draft.session_ttl_secs = value; }, { min: 60 })),
+      field(t("Sessions last"), durationInput(draft.session_ttl_secs, (value) => { draft.session_ttl_secs = value; }, { min: 60 })),
     ),
     field(t("Who may connect"), linesInput(draft.allowed_networks ?? [], (values) => { draft.allowed_networks = values; }, { class: "input mono", rows: 3, placeholder: "203.0.113.7\n2001:db8::/48" }),
       t("Addresses or CIDRs, one per line. Empty lets anyone. Loopback always may, so an SSH tunnel still reaches the panel. Takes effect at once.")),
@@ -341,8 +344,14 @@ function threatsSection(settings, reload) {
     class: "input mono",
     placeholder: isSet ? t("Saved. Leave empty to keep it.") : t("API key"),
   }));
-  const removeKey = (label, name, isSet) => isSet && button(t("Remove the {label} key", { label }), async () => {
-    await api.saveThreatSettings({ ...draft, report_enabled: false, [name]: "" });
+  // The other fields may hold edits nobody saved, and reporting goes on with the key that is left.
+  const removeKey = (label, name, isSet, otherSet) => isSet && button(t("Remove the {label} key", { label }), async () => {
+    await api.saveThreatSettings({
+      report_enabled: settings.report_enabled && otherSet,
+      report_threshold: settings.report_threshold,
+      report_cooldown_secs: settings.report_cooldown_secs,
+      [name]: "",
+    });
     toast(t("{label} key removed", { label }));
     await reload();
   }, { kind: "quiet" });
@@ -357,8 +366,8 @@ function threatsSection(settings, reload) {
       keyField(t("AbuseIPDB API key"), "abuseipdb_api_key", settings.abuseipdb_key_set),
       keyField(t("SniffCat API key"), "sniffcat_api_key", settings.sniffcat_key_set),
     ),
-    removeKey("AbuseIPDB", "abuseipdb_api_key", settings.abuseipdb_key_set),
-    removeKey("SniffCat", "sniffcat_api_key", settings.sniffcat_key_set),
+    removeKey("AbuseIPDB", "abuseipdb_api_key", settings.abuseipdb_key_set, settings.sniffcat_key_set),
+    removeKey("SniffCat", "sniffcat_api_key", settings.sniffcat_key_set, settings.abuseipdb_key_set),
     saveButton(t("Save threat reporting"), async () => {
       const body = { ...draft };
       for (const [name, value] of Object.entries(keys)) if (value) body[name] = value;
@@ -540,7 +549,7 @@ export async function render(root, params = []) {
     );
     tabs.pane("general").replaceChildren(appearanceSection(), pagesSection(shared.pages, reload));
     tabs.pane("statistics").replaceChildren(telemetrySection(shared.telemetry), observabilitySection(settings, reload));
-    tabs.pane("security").replaceChildren(scanSection(shared.scan_protection, reload), threatsSection(shared.threats, reload));
+    tabs.pane("security").replaceChildren(globalAdaptive(shared, reload, saveButton), globalPentest(shared, reload, saveButton), scanSection(shared.scan_protection, reload), threatsSection(shared.threats, reload));
     tabs.pane("node").replaceChildren(
       identitySection(settings, reload),
       clusterSection(settings),

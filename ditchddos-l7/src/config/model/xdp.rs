@@ -52,6 +52,18 @@ pub struct XdpConfig {
     pub firewall: Option<crate::config::FirewallConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocols: Option<crate::config::ProtocolsConfig>,
+    /// Presets that count what they would drop and let it pass. A preset switched off stays off.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub observe: Vec<String>,
+    /// As with `firewall`, each of these four belongs to `ditchddos-xdp` until it is set here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<crate::config::TargetProfile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_state: Option<crate::config::TcpStateConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<crate::config::ServicesConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signatures: Option<crate::config::L3SignatureConfig>,
     /// Interfaces that carry no traffic from outside, such as container bridges. XDP need not run
     /// on them for L7 to leave bans and XDP-only lists to it. A trailing `*` matches any rest of
     /// the name. A node setting.
@@ -149,6 +161,11 @@ impl Default for XdpConfig {
             under_attack: crate::config::XdpUnderAttackConfig::default(),
             firewall: None,
             protocols: None,
+            observe: Vec::new(),
+            targets: None,
+            tcp_state: None,
+            services: None,
+            signatures: None,
             internal_interfaces: default_internal_interfaces(),
         }
     }

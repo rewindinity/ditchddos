@@ -1,9 +1,11 @@
 pub mod body_limit;
+pub(crate) mod grpc;
 pub mod pool;
 mod upstream;
 pub mod websocket;
 
-use crate::config::{DomainLimits, DomainMode, ProxyConfig};
+use crate::adaptive::{Admission, HeldBack};
+use crate::config::{AccessMode, DomainConfig, DomainLimits, DomainMode, ProxyConfig};
 use crate::error_pages::{RayId, mark_rejected};
 use crate::metrics::{BackendErrorKind, DomainMetrics};
 use crate::server::handler::{
@@ -15,7 +17,7 @@ use body_limit::{
     inspect_content_length, prepare_request_body,
 };
 use http::header::{
-    CONNECTION, CONTENT_LENGTH, FORWARDED, HOST, HeaderMap, HeaderName, HeaderValue,
+    CONNECTION, CONTENT_LENGTH, EXPECT, FORWARDED, HOST, HeaderMap, HeaderName, HeaderValue,
     PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE, USER_AGENT,
 };
 use http::{Method, Request, Response, StatusCode, Uri, Version};
@@ -32,7 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::debug;
-use websocket::{WsConnectionTracker, handle_websocket_upgrade, is_websocket_upgrade};
+use websocket::{PendingTunnel, WsConnectionTracker, is_websocket_upgrade};
 
 pub use body_limit::{
     ContentLengthVerdict as BodyLengthVerdict,
@@ -42,9 +44,9 @@ pub use pool::{
     UpstreamOrigin as BackendOrigin, UpstreamPool as BackendPool, UpstreamScheme as BackendScheme,
     UpstreamTls as BackendTls,
 };
-pub(crate) use upstream::UpstreamSlot;
 use upstream::Upstreams;
 pub use upstream::{BackendState, DomainUpstreams, UpstreamHealth, validate_upstream};
+pub(crate) use upstream::{Routing, UpstreamSlot};
 pub use websocket::{
     ClientWsFrameInspector as WsFrameInspector, WsConnectionGuard as ActiveWsGuard,
     WsConnectionTracker as ActiveWsTracker, WsFrameViolation as WebSocketFrameViolation,
@@ -56,9 +58,11 @@ pub const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 pub const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 pub const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 
-/// Headers origins commonly trust for the client's address, port or scheme. A trusted proxy in
-/// front sets them itself, so they pass from one; from anyone else they are the client's word.
-const CLIENT_ADDRESS_HEADERS: [&str; 8] = [
+/// Headers origins commonly trust for the client's address, port or scheme, or for the path a proxy
+/// took off. A trusted proxy in front sets them itself, so they pass from one; from anyone else
+/// they are the client's word.
+const CLIENT_ADDRESS_HEADERS: [&str; 9] = [
+    "x-forwarded-prefix",
     "x-forwarded-port",
     "x-forwarded-scheme",
     "x-forwarded-ssl",
@@ -71,6 +75,39 @@ const CLIENT_ADDRESS_HEADERS: [&str; 8] = [
 /// Headers that make some frameworks route by another URL or host than the one the WAF judged.
 /// Proxies relay them as the client sent them, so a trusted peer does not vouch for them.
 const OVERRIDE_HEADERS: [&str; 3] = ["x-original-url", "x-rewrite-url", "x-original-host"];
+
+/// The dashed headers [`apply_forwarding_headers`] writes itself.
+const WRITTEN_HEADERS: [&str; 4] = [
+    "x-forwarded-for",
+    "x-real-ip",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+];
+
+/// Whether the way to a backend overwrites or drops the request header `name`.
+pub(crate) fn sets_or_removes(name: &str) -> bool {
+    let fixed = [
+        FORWARDED,
+        X_FORWARDED_FOR,
+        X_REAL_IP,
+        X_FORWARDED_PROTO,
+        X_FORWARDED_HOST,
+        KEEP_ALIVE_HEADER,
+        PROXY_CONNECTION_HEADER,
+        PROXY_AUTHENTICATE,
+        PROXY_AUTHORIZATION,
+        TE,
+        TRAILER,
+        UPGRADE,
+    ];
+    fixed
+        .iter()
+        .any(|fixed| name.eq_ignore_ascii_case(fixed.as_str()))
+        || CLIENT_ADDRESS_HEADERS
+            .iter()
+            .chain(&OVERRIDE_HEADERS)
+            .any(|known| name.eq_ignore_ascii_case(known))
+}
 
 /// Refuses names that `pass_client_headers` cannot mean: every other header already passes, and
 /// the forwarding headers DitchDDoS writes are never the client's.
@@ -140,6 +177,9 @@ pub enum ProxyError {
 
     #[error("upstream HTTP protocol error: {0}")]
     UpstreamHttp(#[source] hyper::Error),
+
+    #[error("the backend does not offer HTTP/2, which gRPC needs")]
+    NoHttp2,
 
     #[error("the node has no file descriptor left for another backend connection")]
     NoDescriptor,
@@ -251,6 +291,21 @@ impl ReverseProxy {
         &self.ws_tracker
     }
 
+    /// The backends of a domain, built once per configuration.
+    fn routing<'a>(
+        &self,
+        domain: &DomainConfig,
+        proxy: &ProxyConfig,
+        runtime: &'a crate::server::runtime::DomainRuntime,
+    ) -> Result<Cow<'a, Arc<Routing>>, ProxyError> {
+        if let Some(routing) = runtime.upstreams.get(&self.upstreams) {
+            return Ok(Cow::Borrowed(routing));
+        }
+        let built = self.upstreams.routing(&domain.domain, proxy)?;
+        runtime.upstreams.set(&self.upstreams, Arc::clone(&built));
+        Ok(Cow::Owned(built))
+    }
+
     pub async fn forward(
         &self,
         mut req: Request<ReqBody>,
@@ -270,23 +325,14 @@ impl ReverseProxy {
             }
         };
 
-        let domain = domain_cfg.domain.as_str();
-        let built;
-        let routing = match runtime.upstreams.get(&self.upstreams) {
-            Some(routing) => routing,
-            None => {
-                built = match self.upstreams.routing(domain, proxy_cfg) {
-                    Ok(routing) => routing,
-                    Err(err) => return backend_failed(stats, &err),
-                };
-                runtime.upstreams.set(&self.upstreams, Arc::clone(&built));
-                &built
-            }
+        let routing = match self.routing(domain_cfg, proxy_cfg, runtime) {
+            Ok(routing) => routing,
+            Err(err) => return backend_failed(stats, &err),
         };
         let picked = if proxy_cfg.routes.is_empty() {
             routing.pick("")
         } else {
-            routing.pick(&crate::waf::RequestPath::parse(req.uri()).normalized)
+            routing.pick(&crate::waf::normalized_path(req.uri()))
         };
         let group = picked.group;
         if let Some(strip) = picked.strip
@@ -302,18 +348,15 @@ impl ReverseProxy {
             return bad_gateway_response();
         };
 
-        if is_websocket_upgrade(&req) {
-            return handle_websocket_upgrade(
-                req,
-                ctx,
-                domain_cfg,
-                &group.member(first).target,
-                &self.pool,
-                &self.ws_tracker,
-                group.begin(first),
-            )
-            .await;
-        }
+        // Until the backend agrees to a tunnel, an upgrade is a request like any other.
+        let tunnel = if is_websocket_upgrade(&req) {
+            match PendingTunnel::prepare(&mut req, ctx, domain_cfg, &self.ws_tracker) {
+                Ok(tunnel) => Some(Box::new(tunnel)),
+                Err(refused) => return *refused,
+            }
+        } else {
+            None
+        };
 
         let Some(mut share) = group.admit_client(client_ip) else {
             stats.backend_error(BackendErrorKind::ClientLimit);
@@ -346,6 +389,7 @@ impl ReverseProxy {
         let read_timeout = duration_from_ms(limits.read_timeout_ms);
         let write_timeout = duration_from_ms(limits.write_timeout_ms);
 
+        let admission = req.extensions().get::<Admission>().copied();
         let client_host = client_host_value(&req, ctx.host());
         let (mut parts, raw_body) = req.into_parts();
         let client_uri = parts.uri.clone();
@@ -366,7 +410,7 @@ impl ReverseProxy {
         let (upstream_body, exact_len, abort_signal, replay_bytes) = prepared.into_parts();
 
         parts.version = Version::HTTP_11;
-        strip_hop_by_hop_headers(&mut parts.headers);
+        strip_request_hop_by_hop_headers(&mut parts.headers, tunnel.is_some(), domain_cfg);
         set_upstream_host(&mut parts.headers, client_host.as_ref());
         configure_upstream_framing_headers(&mut parts.headers, &parts.method, exact_len);
         apply_forwarding_headers(
@@ -393,6 +437,11 @@ impl ReverseProxy {
         let mut member = first;
         let mut failed_over = false;
         let mut passed_full = false;
+        let Some(attempt) = crate::adaptive::begin(ctx, admission) else {
+            let mut held_back = busy_response();
+            held_back.extensions_mut().insert(HeldBack);
+            return held_back;
+        };
         let (mut conn, was_reused, active) = loop {
             let backend = group.member(member);
             parts.uri = match backend.target.build_origin_form_uri(&client_uri) {
@@ -412,11 +461,16 @@ impl ReverseProxy {
                     return busy_response();
                 }
             };
-            match self
-                .pool
-                .checkout(backend.connections(&self.pool), checkout)
-                .await
-            {
+            let connections = backend.connections(&self.pool);
+            let connected = if tunnel.is_some() {
+                self.pool
+                    .connect_upgradable(connections, connect_timeout)
+                    .await
+                    .map(|conn| (conn, false))
+            } else {
+                self.pool.checkout(connections, checkout).await
+            };
+            match connected {
                 Ok((conn, reused)) => break (conn, reused, active),
                 Err(err) => {
                     group.report(member, false);
@@ -431,6 +485,7 @@ impl ReverseProxy {
                         share = active.release();
                         continue;
                     }
+                    attempt.answered(false);
                     return map_proxy_error_response(&err);
                 }
             }
@@ -448,7 +503,7 @@ impl ReverseProxy {
             limits.read_timeout_ms,
             limits.write_timeout_ms,
             read_timeout,
-            abort_signal.as_deref(),
+            abort_signal.as_ref(),
         )
         .await;
 
@@ -497,6 +552,7 @@ impl ReverseProxy {
                 return abort_reason_response(reason, req_version);
             }
             Err(SendOutcomeError::Proxy(err)) => {
+                attempt.answered(false);
                 group.report(member, false);
                 return backend_failed(stats, &err);
             }
@@ -507,6 +563,7 @@ impl ReverseProxy {
             stats.backend_error(BackendErrorKind::ServerError);
         }
         group.report(member, healthy);
+        attempt.answered(healthy);
 
         if let Some(sig) = &abort_signal
             && let Some(reason) = sig.reason()
@@ -514,6 +571,13 @@ impl ReverseProxy {
             drop(active_conn);
             return abort_reason_response(reason, req_version);
         }
+
+        let ws_guard = match tunnel {
+            Some(tunnel) if upstream_resp.status() == StatusCode::SWITCHING_PROTOCOLS => {
+                return tunnel.open(upstream_resp, active_conn, active.into_tunnel());
+            }
+            other => other.map(|tunnel| tunnel.declined()),
+        };
 
         let (mut resp_parts, incoming) = upstream_resp.into_parts();
         let allow_keepalive = resp_parts.version == Version::HTTP_11
@@ -528,7 +592,7 @@ impl ReverseProxy {
             active_conn,
             allow_keepalive,
             read_timeout,
-            active,
+            (active, ws_guard),
         );
         Response::from_parts(resp_parts, resp_body)
     }
@@ -575,16 +639,22 @@ const PATH_ESCAPES: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
 
 /// The request's URI with a route's prefix taken off the path, keeping the query. The prefix was
 /// matched against the normalized path, so a raw path that does not start with it (one that spells
-/// the prefix with escapes) is forwarded as its normalized form, escaped again: a decoded `%3F` or
-/// `%23` must not become the query or fragment the backend reads.
+/// the prefix with escapes) or that goes on without a slash is forwarded as its normalized form,
+/// escaped again: a decoded `%3F` or `%23` must not become the query or fragment the backend reads.
 fn strip_route_prefix(uri: &http::Uri, strip: usize) -> Option<http::Uri> {
     let raw = uri.path();
-    let normalized = crate::waf::RequestPath::parse(uri).normalized;
+    let normalized = crate::waf::normalized_path(uri);
     let prefix = normalized.get(..strip)?;
-    let rest = raw.strip_prefix(prefix).map_or_else(
-        || percent_encoding::utf8_percent_encode(&normalized[strip..], PATH_ESCAPES).to_string(),
-        str::to_string,
-    );
+    let rest = raw
+        .strip_prefix(prefix)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .map_or_else(
+            || {
+                percent_encoding::utf8_percent_encode(&normalized[strip..], PATH_ESCAPES)
+                    .to_string()
+            },
+            str::to_string,
+        );
     let path = if rest.is_empty() {
         "/".to_string()
     } else {
@@ -666,12 +736,13 @@ async fn send_with_deadlines(
     read_timeout_ms: u64,
     write_timeout_ms: u64,
     read_timeout: Option<Duration>,
-    abort_signal: Option<&BodyAbortSignal>,
+    abort_signal: Option<&Arc<BodyAbortSignal>>,
 ) -> Result<Response<hyper::body::Incoming>, SendOutcomeError> {
     // One HTTP/2 connection carries many requests, so only the per-request deadlines apply.
     if !conn.is_h2() {
         conn.budget.activate(read_timeout_ms, write_timeout_ms);
     }
+    conn.upload = abort_signal.cloned();
     let budget = Arc::clone(&conn.budget);
 
     let send_fut = async {
@@ -749,6 +820,8 @@ fn configure_upstream_framing_headers(
 /// `X-Forwarded-For` carries only the hops `trusted_proxies` vouched for, ending with the peer, so
 /// whatever a client wrote further left never reaches the backend. A client's own `Forwarded` is
 /// dropped for the same reason, and so are the other proxy headers unless `passed` names them.
+/// Backends that turn headers into CGI variables read `X_Real_IP` as `X-Real-IP`, and no proxy
+/// writes that spelling, so it goes even from a trusted one.
 pub(crate) fn apply_forwarding_headers(
     headers: &mut HeaderMap,
     client: &ClientAddress,
@@ -772,6 +845,22 @@ pub(crate) fn apply_forwarding_headers(
         if !is_passed(name) {
             headers.remove(name);
         }
+    }
+    let respelled: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            let name = name.as_str();
+            name.contains('_')
+                && (WRITTEN_HEADERS.iter().any(|known| respells(name, known))
+                    || CLIENT_ADDRESS_HEADERS
+                        .iter()
+                        .chain(&OVERRIDE_HEADERS)
+                        .any(|known| respells(name, known) && !is_passed(known)))
+        })
+        .cloned()
+        .collect();
+    for name in respelled {
+        headers.remove(name);
     }
     if let Ok(real_ip) = HeaderValue::from_str(&client.ip.to_string()) {
         let forwarded_for = if client.hops.is_empty() {
@@ -797,6 +886,15 @@ pub(crate) fn apply_forwarding_headers(
     if let Some(host) = client_host {
         headers.insert(X_FORWARDED_HOST, host);
     }
+}
+
+/// Whether `name` is `dashed` with underscores for some of its dashes.
+fn respells(name: &str, dashed: &str) -> bool {
+    name.len() == dashed.len()
+        && name
+            .bytes()
+            .zip(dashed.bytes())
+            .all(|(a, b)| a == b || (a == b'_' && b == b'-'))
 }
 
 /// [`extract_client_host`] as a header value, sharing the request's own `Host` bytes when it can.
@@ -895,21 +993,38 @@ fn canonical_host<'a>(raw: &'a str, routed_host: &str) -> Cow<'a, str> {
     Cow::Owned(format!("{routed_host}{}", &raw[host.len()..]))
 }
 
+/// For responses; requests go through [`strip_request_hop_by_hop_headers`].
 pub(crate) fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
-    remove_connection_nominated_headers(headers, false);
+    remove_connection_nominated_headers(headers, false, None);
     headers.remove(CONNECTION);
-    headers.remove(&KEEP_ALIVE_HEADER);
-    headers.remove(&PROXY_CONNECTION_HEADER);
-    headers.remove(PROXY_AUTHENTICATE);
-    headers.remove(PROXY_AUTHORIZATION);
-    headers.remove(TE);
-    headers.remove(TRAILER);
-    headers.remove(TRANSFER_ENCODING);
     headers.remove(UPGRADE);
+    remove_fixed_hop_by_hop_headers(headers);
 }
 
-pub(crate) fn strip_hop_by_hop_headers_preserving_upgrade(headers: &mut HeaderMap) {
-    remove_connection_nominated_headers(headers, true);
+/// The client cannot nominate away the header that the access gate wrote. For a WebSocket
+/// `upgrade` the handshake headers are written anew. It carries no body, and a backend that
+/// switched protocols must not take the tunnel's first bytes for one.
+pub(crate) fn strip_request_hop_by_hop_headers(
+    headers: &mut HeaderMap,
+    upgrade: bool,
+    domain: &crate::config::DomainConfig,
+) {
+    let gate_header =
+        (domain.access.mode != AccessMode::Off).then_some(domain.access.user_header.as_str());
+    remove_connection_nominated_headers(headers, upgrade, gate_header);
+    if upgrade {
+        headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        headers.remove(CONTENT_LENGTH);
+        headers.remove(EXPECT);
+    } else {
+        headers.remove(CONNECTION);
+        headers.remove(UPGRADE);
+    }
+    remove_fixed_hop_by_hop_headers(headers);
+}
+
+fn remove_fixed_hop_by_hop_headers(headers: &mut HeaderMap) {
     headers.remove(&KEEP_ALIVE_HEADER);
     headers.remove(&PROXY_CONNECTION_HEADER);
     headers.remove(PROXY_AUTHENTICATE);
@@ -920,10 +1035,14 @@ pub(crate) fn strip_hop_by_hop_headers_preserving_upgrade(headers: &mut HeaderMa
 }
 
 /// A client nominates its own headers, so tokens past this many cost CPU and change nothing it
-/// could not have sent unnominated.
+/// could not have sent unnominated. `kept` is a header the edge added, not the client.
 const MAX_CONNECTION_TOKENS: usize = 32;
 
-fn remove_connection_nominated_headers(headers: &mut HeaderMap, preserve_upgrade: bool) {
+fn remove_connection_nominated_headers(
+    headers: &mut HeaderMap,
+    preserve_upgrade: bool,
+    kept: Option<&str>,
+) {
     let mut nominated: Vec<HeaderName> = Vec::new();
     let tokens = headers
         .get_all(CONNECTION)
@@ -936,6 +1055,7 @@ fn remove_connection_nominated_headers(headers: &mut HeaderMap, preserve_upgrade
     for trimmed in tokens {
         if trimmed.eq_ignore_ascii_case("host")
             || trimmed.eq_ignore_ascii_case("content-length")
+            || kept.is_some_and(|kept| trimmed.eq_ignore_ascii_case(kept))
             || (preserve_upgrade
                 && (trimmed.eq_ignore_ascii_case("upgrade")
                     || trimmed
@@ -1044,6 +1164,7 @@ pub(crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody> {
         | ProxyError::InvalidTlsServerName { .. }
         | ProxyError::UpstreamTlsConfig(_)
         | ProxyError::ConnectIo(_)
+        | ProxyError::NoHttp2
         | ProxyError::UpstreamHttp(_) => {
             plain_status_response(StatusCode::BAD_GATEWAY, "Bad Gateway\n")
         }
@@ -1266,6 +1387,46 @@ mod tests {
         assert!(check_passed_headers(&["x-real-ip".to_string()]).is_err());
     }
 
+    #[test]
+    fn underscore_spellings_of_proxy_headers_never_pass_as_the_dashed_ones() {
+        let peer = ConnectionMetadata::plaintext(
+            "198.51.100.77:1000".parse().expect("peer"),
+            "127.0.0.1:443".parse().expect("local"),
+        );
+        let direct = ClientAddress::direct(&peer);
+        let kept = |client: &ClientAddress, passed: &[String]| {
+            let mut headers = HeaderMap::new();
+            for name in [
+                "x_forwarded_for",
+                "x_real-ip",
+                "x_forwarded_host",
+                "x_client_ip",
+                "x_original_url",
+                "my_own_header",
+            ] {
+                headers.insert(name, HeaderValue::from_static("spoofed"));
+            }
+            apply_forwarding_headers(&mut headers, client, true, None, passed);
+            let mut names: Vec<_> = headers
+                .keys()
+                .map(|name| name.as_str().to_owned())
+                .filter(|name| name.contains('_'))
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(kept(&direct, &[]), ["my_own_header"]);
+        let trusted = ClientAddress {
+            sender_trusted: true,
+            ..direct.clone()
+        };
+        assert_eq!(kept(&trusted, &[]), ["my_own_header"]);
+        assert_eq!(
+            kept(&direct, &["X-Original-URL".to_string()]),
+            ["my_own_header", "x_original_url"]
+        );
+    }
+
     #[tokio::test]
     async fn forward_refuses_a_length_past_the_limit_or_unreadable() {
         use crate::config::{
@@ -1275,6 +1436,7 @@ mod tests {
         };
         let mut config = DitchConfig::default();
         config.domains.push(DomainConfig {
+            access: Default::default(),
             domain: "app.example.com".to_string(),
             mode: DomainMode::proxy("http://127.0.0.1:9".to_string()),
             protocols: ProtocolConfig::default(),
@@ -1292,6 +1454,8 @@ mod tests {
             headers: HeadersConfig::default(),
             redirects: Vec::new(),
             waiting_room: Default::default(),
+            grpc: Default::default(),
+            rule_tests: Vec::new(),
         });
         let ctx = RequestContext::new(
             Arc::new(ConnectionMetadata::plaintext(
@@ -1425,5 +1589,7 @@ mod route_prefix_tests {
             "/admin%3Fx=1%23f?q=2"
         );
         assert_eq!(strip("/%61pi/a%20b%25c", 4), "/a%20b%25c");
+        assert_eq!(strip("/api;v=1/users", 4), "/users");
+        assert_eq!(strip("/api%2fusers", 4), "/users");
     }
 }

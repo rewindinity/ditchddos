@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-const DIR: &str = "backups";
+pub(crate) const DIR: &str = "backups";
 const SUFFIX: &str = ".tar.gz";
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 

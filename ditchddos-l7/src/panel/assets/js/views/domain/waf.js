@@ -3,7 +3,9 @@ import { clear, el } from "../../dom.js";
 import { count } from "../../format.js";
 import {
   button,
+  durationInput,
   field,
+  fold,
   groupTitle,
   input,
   ja4Stack,
@@ -19,10 +21,14 @@ import {
   toggle,
   verdictControl,
 } from "../../ui.js";
-import { countryLabel, countryName, countrySearch } from "../../countries.js";
+import { countryLabel, countrySearch } from "../../countries.js";
+import { accessRules, fetchCountry } from "./accessrules.js";
 import { domainEditor } from "./common.js";
 import { securityLevel } from "./level.js";
 import { expressionSection, modeSwitch, useAgentCategories } from "./expressions.js";
+import { loginSection } from "./login.js";
+import { domainAdaptive } from "../adaptive.js";
+import { domainPentest } from "../pentest.js";
 import { t } from "../../i18n.js";
 
 // Filled by render from /api/agents: categories without an action field of their own.
@@ -36,6 +42,15 @@ const agentLabel = (name) => AGENT_CATEGORY_NAMES[name] ?? name;
 
 const MATCH_TYPES = [["exact", t("Exact")], ["prefix", t("Prefix")], ["regex", t("Regex")]];
 const UA_MATCH = [["contains", t("Contains")], ["exact", t("Exact")], ["regex", t("Regex")]];
+const RATE_KEYS = [
+  ["client_ip", t("Client IP")],
+  ["network", t("Network (/24, /48)")],
+  ["asn", "ASN"],
+  ["ja4", "JA4"],
+  ["http2_fingerprint", t("HTTP/2 fingerprint")],
+  ["cookie", "Cookie"],
+  ["header", t("Header")],
+];
 const SOFT = ["challenge", "js", "captcha", "drop"];
 
 function newRuleId(rules, prefix) {
@@ -67,7 +82,7 @@ function listsSection(waf, touch) {
 }
 
 // A name-to-action map as matrix rows, with a menu that adds a name not used yet.
-function ruleMapRows(rules, names, touch, { addLabel, emptyHint, labelOf = (name) => name, banDefault, adder }) {
+function ruleMapRows(rules, names, touch, { addLabel, emptyHint, labelOf = (name) => name, adder }) {
   const holder = el("div.matrix");
   const draw = () => {
     clear(holder);
@@ -81,7 +96,7 @@ function ruleMapRows(rules, names, touch, { addLabel, emptyHint, labelOf = (name
             verdictControl(rules[name], (value) => {
               rules[name] = value;
               touch();
-            }, t("Action for {name}", { name }), { defaultBanSecs: banDefault }),
+            }, t("Action for {name}", { name })),
             removeButton(t("Remove the rule for {name}", { name }), () => {
               delete rules[name];
               draw();
@@ -118,32 +133,8 @@ function ruleMapRows(rules, names, touch, { addLabel, emptyHint, labelOf = (name
   return holder;
 }
 
-// A rule needs the country's set, so a country without one joins the RIPEstat list at once; the
-// node fetches a newly listed country without waiting for the schedule.
-async function fetchCountry(code, loaded) {
-  try {
-    const { settings } = await api.countries();
-    const next = structuredClone(settings ?? { provider: "ripe", codes: [], schedule: { every: "24h" } });
-    next.codes ??= [];
-    const assigned = next.codes.includes(code) || code in (next.overrides ?? {});
-    if (!assigned) {
-      next.codes.push(code);
-      await api.saveCountries(next);
-    }
-    loaded.add(code);
-    const source = next.overrides?.[code] ?? next.provider ?? "ripe";
-    if (assigned && source !== "ripe") return;
-    toast(source === "ripe"
-      ? t("{country} is being fetched from RIPEstat", { country: countryName(code) })
-      : t("{country} was added to the country list; its set comes from {source}", { country: countryName(code), source }));
-  } catch (err) {
-    toast(t("{country} could not be added to the country list: {error}", { country: countryName(code), error: err.message }), "bad");
-  }
-}
-
 function networkGroup(waf, sets, touch) {
   waf.asn_rules ??= {};
-  const ban = waf.full_drop_ban_secs;
   const countries = sets.filter((set) => set.category === "geoip").map((set) => set.name);
   const asns = sets
     .filter((set) => set.category === "asn")
@@ -159,7 +150,6 @@ function networkGroup(waf, sets, touch) {
       t("From the country sets under IP sets. A visitor from a country without a rule gets the action for every other country."),
       ruleMapRows(waf.geoip_rules, countries, touch, {
         labelOf: countryLabel,
-        banDefault: ban,
         adder: (add) => countrySearch((code) => {
           add(code);
           if (!loaded.has(code)) fetchCountry(code, loaded);
@@ -172,7 +162,7 @@ function networkGroup(waf, sets, touch) {
       el("div.matrix", matrixRow(t("Every other country"), null, verdictControl(waf.geoip_default_action, (value) => {
         waf.geoip_default_action = value;
         touch();
-      }, t("Action for every other country"), { defaultBanSecs: ban }))),
+      }, t("Action for every other country")))),
     ),
     panel(
       t("Networks by AS"),
@@ -180,7 +170,6 @@ function networkGroup(waf, sets, touch) {
       ruleMapRows(waf.asn_rules, asns, touch, {
         addLabel: t("Add an AS or group"),
         emptyHint: t("Add ASN sets under IP sets first."),
-        banDefault: ban,
       }),
     ),
     panel(
@@ -190,16 +179,15 @@ function networkGroup(waf, sets, touch) {
         addLabel: t("Add a list"),
         emptyHint: t("Add a threat feed or upload a list under IP sets first."),
         labelOf: (name) => (feeds.has(name) ? t("{name}, threat feed", { name }) : t("{name}, your set", { name })),
-        banDefault: ban,
       }),
       el(
         "div.matrix",
         matrixRow(t("Any other listed network"), null, verdictControl(waf.malicious_ipset_action, (value) => {
           waf.malicious_ipset_action = value;
           touch();
-        }, t("Default action for listed networks"), { defaultBanSecs: ban })),
+        }, t("Default action for listed networks"))),
       ),
-      field(t("Default ban length (seconds)"), numberInput(waf.full_drop_ban_secs, (value) => {
+      field(t("Default ban length"), durationInput(waf.full_drop_ban_secs, (value) => {
         waf.full_drop_ban_secs = value;
         touch();
       }), t("For every Block + ban without a length of its own, on this page.")),
@@ -207,7 +195,7 @@ function networkGroup(waf, sets, touch) {
   ];
 }
 
-function customAgents(bots, ban, touch) {
+function customAgents(bots, touch) {
   bots.custom_user_agents ??= [];
   const holder = el("div.matrix");
   const draw = () => {
@@ -227,7 +215,7 @@ function customAgents(bots, ban, touch) {
           ),
           el(
             "div.matrix-controls",
-            verdictControl(rule.action, (value) => { rule.action = value; touch(); }, rule.pattern ? t("Action for {name}", { name: rule.pattern }) : t("Action for this User-Agent"), { defaultBanSecs: ban }),
+            verdictControl(rule.action, (value) => { rule.action = value; touch(); }, rule.pattern ? t("Action for {name}", { name: rule.pattern }) : t("Action for this User-Agent")),
             removeButton(t("Remove this User-Agent rule"), () => {
               bots.custom_user_agents = rules.filter((other) => other !== rule);
               draw();
@@ -278,8 +266,9 @@ function ja4Section(waf, touch, shared) {
       waf.anti_bot.ja4_tool_fingerprints = values;
       touch();
     }, { label: t("For this domain") }),
-    ja4List(draft.fingerprints, (values) => { draft.fingerprints = values; }, { label: t("For every domain") }),
-    button(t("Save the list for every domain"), async () => {
+    // Without the list that is saved now, saving would replace it with an empty one.
+    shared.loaded && ja4List(draft.fingerprints, (values) => { draft.fingerprints = values; }, { label: t("For every domain") }),
+    shared.loaded && button(t("Save the list for every domain"), async () => {
       const saved = await api.updateJa4(draft.fingerprints);
       shared.ja4_tool_fingerprints = saved.ja4_tool_fingerprints;
       toast(t("Saved the JA4 list for every domain"));
@@ -290,7 +279,6 @@ function ja4Section(waf, touch, shared) {
 function botsGroup(waf, sets, touch, shared) {
   const bots = waf.anti_bot;
   bots.unverified_crawler_action ??= "pass";
-  const ban = waf.full_drop_ban_secs;
   const knownBots = sets.some((set) => set.category === "bots");
   const rows = [
     ["crawlers_action", t("Search crawlers"), t("Googlebot, Bingbot and the like, by User-Agent")],
@@ -314,31 +302,34 @@ function botsGroup(waf, sets, touch, shared) {
           matrixRow(label, hint, verdictControl(bots[key], (value) => {
             bots[key] = value;
             touch();
-          }, t("Action for {label}", { label }), { defaultBanSecs: ban })),
+          }, t("Action for {label}", { label }))),
         ),
       ),
     ),
-    panel(
+    fold(
+      t("More bot rules"),
+      t("Other bot categories, your own User-Agent rules and TLS fingerprints."),
+      panel(
       t("Other User-Agent categories"),
       t("Uptime monitors, other known crawlers and the categories you add under IP sets, User-Agent sets. A category without a row passes. A User-Agent is easy to fake, so allow by address where you can."),
       ruleMapRows(bots.agent_rules ??= {}, agentCategories, touch, {
         addLabel: t("Add a category"),
         emptyHint: t("Add User-Agent sets under IP sets first."),
         labelOf: agentLabel,
-        banDefault: ban,
       }),
     ),
     panel(
       t("Custom User-Agents"),
       t("Checked before the categories above, in order; the first match decides. Allow here exempts a client from them."),
-      customAgents(bots, ban, touch),
+      customAgents(bots, touch),
     ),
     ja4Section(waf, touch, shared),
+    ),
   ];
 }
 
 // An inspection filter: on or off, its action, and where it looks.
-function inspectionRow(name, hint, config, touch, ban, extra = []) {
+function inspectionRow(name, hint, config, touch, extra = []) {
   const set = (key) => (value) => {
     config[key] = value;
     touch();
@@ -362,7 +353,7 @@ function inspectionRow(name, hint, config, touch, ban, extra = []) {
   return el(
     "div.matrix-row",
     el("div.matrix-name", toggle(config.enabled, set("enabled"), name, hint)),
-    verdictControl(config.action, set("action"), t("Action for {name}", { name }), { defaultBanSecs: ban }),
+    verdictControl(config.action, set("action"), t("Action for {name}", { name })),
     el("div", { class: "matrix-options" }, options),
   );
 }
@@ -396,7 +387,7 @@ function pathRules(waf, touch) {
           },
           {
             title: t("Everyone else"),
-            cell: (rule) => verdictControl(rule.action, (value) => { rule.action = value; touch(); }, t("Action for other sources"), { defaultBanSecs: waf.full_drop_ban_secs }),
+            cell: (rule) => verdictControl(rule.action, (value) => { rule.action = value; touch(); }, t("Action for other sources")),
           },
           {
             title: "",
@@ -433,7 +424,6 @@ function pathRules(waf, touch) {
 function inspectionGroup(view, touch) {
   const { waf } = view.domain;
   const filter = waf.path_filter;
-  const ban = waf.full_drop_ban_secs;
   filter.sqli ??= { enabled: false, action: "drop", inspect_path: true, inspect_query: true, inspect_cookies: false, inspect_form_body_bytes: 0 };
   filter.xss ??= { enabled: false, action: "drop", inspect_path: true, inspect_query: true, inspect_cookies: false, inspect_form_body_bytes: 0 };
   const counts = view.lfi_counts ?? {};
@@ -455,17 +445,17 @@ function inspectionGroup(view, touch) {
           verdictControl(filter.builtin_action, (value) => {
             filter.builtin_action = value;
             touch();
-          }, t("Action for malicious paths"), { defaultBanSecs: ban }),
+          }, t("Action for malicious paths")),
         ),
-        inspectionRow(t("File inclusion (LFI)"), lfiCounts, filter.lfi, touch, ban, [
+        inspectionRow(t("File inclusion (LFI)"), lfiCounts, filter.lfi, touch, [
           field(
             t("Extra files to protect"),
             linesInput(filter.lfi.extra_targets, (values) => { filter.lfi.extra_targets = values; touch(); }, { placeholder: "/srv/app/config/secrets.yml", class: "input mono" }),
             t("One path per line. They join the built-in list of system files."),
           ),
         ]),
-        inspectionRow(t("SQL injection (SQLi)"), t("Tautologies, UNION SELECT, stacked and time-based queries"), filter.sqli, touch, ban),
-        inspectionRow(t("Cross-site scripting (XSS)"), t("Script tags, event handlers, javascript: URLs"), filter.xss, touch, ban),
+        inspectionRow(t("SQL injection (SQLi)"), t("Tautologies, UNION SELECT, stacked and time-based queries"), filter.sqli, touch),
+        inspectionRow(t("Cross-site scripting (XSS)"), t("Script tags, event handlers, javascript: URLs"), filter.xss, touch),
       ),
     ),
     panel(
@@ -498,6 +488,23 @@ function pathRateRules(limit, touch) {
                 }),
               ),
             },
+            {
+              title: t("Counted by"),
+              cell: (rule) => {
+                const [kind, name = ""] = (rule.key ?? "client_ip").split(/:(.*)/s);
+                const named = kind === "cookie" || kind === "header";
+                return el(
+                  "div.action-control",
+                  select(kind, RATE_KEYS, (value) => {
+                    if (value === "client_ip") delete rule.key;
+                    else rule.key = value === "cookie" ? "cookie:session" : value === "header" ? "header:x-api-key" : value;
+                    draw();
+                    touch();
+                  }, { "aria-label": t("Counted by") }),
+                  named ? input(name, (value) => { rule.key = `${kind}:${value.trim()}`; touch(); }, { class: "input mono", "aria-label": t("Name") }) : "",
+                );
+              },
+            },
             { title: t("Window (s)"), cell: (rule) => number(rule, "window_secs", t("Window in seconds")) },
             { title: t("Soft limit"), cell: (rule) => number(rule, "soft_limit_requests", t("Soft limit in requests")) },
             {
@@ -505,7 +512,7 @@ function pathRateRules(limit, touch) {
               cell: (rule) => verdictControl(rule.soft_limit_action, (value) => { rule.soft_limit_action = value; touch(); }, rule.pattern ? t("Over the soft limit of {path}", { path: rule.pattern }) : t("Over the soft limit of this path"), { allow: SOFT }),
             },
             { title: t("Hard limit"), cell: (rule) => number(rule, "hard_limit_requests", t("Hard limit in requests")) },
-            { title: t("Ban (s)"), cell: (rule) => number(rule, "hard_limit_ban_secs", t("Ban length in seconds")) },
+            { title: t("Ban (s)"), cell: (rule) => (rule.key ? el("span.hint", { title: t("Only a limit by client IP bans; others refuse the request.") }, "—") : number(rule, "hard_limit_ban_secs", t("Ban length in seconds"))) },
             {
               title: "",
               cell: (rule) => removeButton(t("Remove this limit"), () => {
@@ -657,25 +664,42 @@ function rateGroup(waf, touch, scan) {
       toggle(limit.enabled, set("enabled"), t("Limit requests per client")),
       el(
         "div.field-grid",
-        field(t("Window (seconds)"), numberInput(limit.window_secs, set("window_secs"), { min: 1 })),
         field(t("Soft limit (requests)"), numberInput(limit.soft_limit_requests, set("soft_limit_requests"))),
-        field(t("Hard limit (requests)"), numberInput(limit.hard_limit_requests, set("hard_limit_requests"))),
-        field(t("Ban length (seconds)"), numberInput(limit.hard_limit_ban_secs, set("hard_limit_ban_secs"))),
+        field(t("Counted over"), durationInput(limit.window_secs, set("window_secs"), { min: 1 })),
+        field(t("Over the soft limit"), verdictControl(limit.soft_limit_action, set("soft_limit_action"), t("Over the soft limit"), { allow: SOFT })),
       ),
-      field(t("Over the soft limit"), verdictControl(limit.soft_limit_action, set("soft_limit_action"), t("Over the soft limit"), { allow: SOFT })),
-      el("h3.subhead", t("Per path")),
-      pathRateRules(limit, touch),
+      el(
+        "div.field-grid",
+        field(t("Hard limit (requests)"), numberInput(limit.hard_limit_requests, set("hard_limit_requests"))),
+        field(t("Then banned for"), durationInput(limit.hard_limit_ban_secs, set("hard_limit_ban_secs"))),
+      ),
     ),
-    scanSection(waf, touch, scan),
+    fold(
+      t("Limits per path and path scanners"),
+      t("Stricter limits for single paths, and bans for clients that look for files that do not exist."),
+      panel(t("Per path"), null, pathRateRules(limit, touch)),
+      scanSection(waf, touch, scan),
+    ),
   ];
 }
 
-function accessTab(waf, sets, touch, redraw) {
+function accessTab(waf, sets, touch, redraw, observed, prefill) {
+  if (waf.mode === "advanced") {
+    return [modeSwitch(waf, touch, redraw), groupTitle(t("Expression rules")), expressionSection(waf, touch, observed)];
+  }
   return [
-    modeSwitch(waf, touch, redraw),
-    ...(waf.mode === "advanced"
-      ? [groupTitle(t("Expression rules")), expressionSection(waf, touch)]
-      : [groupTitle(t("Fast access lists")), listsSection(waf, touch), ...networkGroup(waf, sets, touch)]),
+    accessRules(waf, sets, touch, redraw, prefill),
+    fold(
+      t("Countries, networks and lists"),
+      t("Every list in full: several addresses at once, what other countries get, IP sets and ban lengths."),
+      listsSection(waf, touch),
+      ...networkGroup(waf, sets, touch),
+    ),
+    fold(
+      t("Write rules of your own"),
+      t("Advanced mode replaces the lists above and the bot rules with expressions, such as: country is not PL and path starts with /admin."),
+      modeSwitch(waf, touch, redraw),
+    ),
   ];
 }
 
@@ -687,20 +711,23 @@ function botsTab(waf, sets, touch, shared) {
 
 export async function render(root, { domain: name, params }) {
   let sets = [];
-  let shared = { ja4_tool_fingerprints: [], scan_protection: { enabled: true, threshold: 50, window_secs: 60, ban_secs: 3600 } };
+  let shared = { ja4_tool_fingerprints: [], scan_protection: { enabled: true, threshold: 50, window_secs: 60, ban_secs: 3600 }, adaptive: { mode: "observe", protect_backend: true, client_backend_secs: 30, behaviour_score: 100 } };
   try {
     let agents;
     [sets, shared, agents] = await Promise.all([api.ipSets(), api.settings(), api.agents().catch(() => null)]);
+    shared.loaded = true;
     const categories = agents?.categories ?? [];
     agentCategories = categories.filter((category) => !category.own_field).map((category) => category.name);
     useAgentCategories(categories.map((category) => category.name));
   } catch (err) {
     root.append(notice("bad", t("IP sets could not be loaded"), err.message));
   }
+  // An address handed over by the search fills the form once.
+  let pending = params?.[1] ?? "";
   return domainEditor(root, name, {
     scopes: ["waf"],
     view: "waf",
-    title: t("WAF rules"),
+    title: t("Security rules"),
     intro: t("Pick a security level, then fine-tune it on the tabs. Rules are checked in tab order, and the first one that stops a request decides."),
     saved: t("Rules saved"),
     tab: params?.[0],
@@ -715,7 +742,11 @@ export async function render(root, { domain: name, params }) {
         key: "access",
         label: t("Access rules"),
         hint: t("Who gets in by address alone: allow and block lists, countries, networks and IP sets."),
-        build: (view, touch, context) => accessTab(view.domain.waf, sets, touch, context.redraw),
+        build: (view, touch, context) => {
+          const prefill = pending;
+          pending = "";
+          return accessTab(view.domain.waf, sets, touch, context.redraw, view.observed, prefill);
+        },
       },
       {
         key: "bots",
@@ -727,13 +758,25 @@ export async function render(root, { domain: name, params }) {
         key: "attacks",
         label: t("Attack protection"),
         hint: t("Looks inside requests for injections, file probes and known attack patterns."),
-        build: (view, touch) => [...inspectionGroup(view, touch), decoySection(view.domain.waf, touch), crsSection(view.domain.waf, touch)],
+        build: (view, touch, context) => [
+          ...inspectionGroup(view, touch),
+          domainPentest(view, touch, context.redraw, shared.pentest_guard),
+          fold(
+            t("More attack protection"),
+            t("Decoys that waste an attacker's time, and the OWASP rule set."),
+            decoySection(view.domain.waf, touch),
+            crsSection(view.domain.waf, touch),
+          ),
+        ],
       },
       {
         key: "rate",
         label: t("Rate limiting"),
         hint: t("How many requests one client may send before it is challenged or banned."),
-        build: (view, touch) => rateGroup(view.domain.waf, touch, shared.scan_protection),
+        build: (view, touch, context) => {
+          const [title, limits, more] = rateGroup(view.domain.waf, touch, shared.scan_protection);
+          return [title, limits, domainAdaptive(view, touch, context.redraw, shared.adaptive), loginSection(view, touch, context.redraw), more];
+        },
       },
     ],
   });

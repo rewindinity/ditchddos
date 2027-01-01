@@ -11,9 +11,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
-/// Unauthenticated callers can ask for sign-in challenges, so their number is bounded and a flood
-/// only pushes out the oldest.
+/// For each ceremony. Unauthenticated callers can ask for sign-in challenges, so their number is
+/// bounded, and a flood pushes out the oldest of whichever network holds the most.
 const MAX_OPEN_CHALLENGES: usize = 64;
+/// Per IPv4 address or IPv6 client prefix.
 const MAX_PER_CLIENT: usize = 8;
 const MAX_NAME_CHARS: usize = 64;
 /// One administrator, so one stable handle that says nothing about who it is.
@@ -28,7 +29,7 @@ pub(super) enum Ceremony {
 struct Open {
     challenge: [u8; 32],
     ceremony: Ceremony,
-    client: IpAddr,
+    network: IpAddr,
     issued: Instant,
 }
 
@@ -48,18 +49,37 @@ impl Challenges {
             .lock()
             .map_err(|_| Refusal::internal("passkey state poisoned"))?;
         open.retain(|item| item.issued.elapsed() < CHALLENGE_TTL);
-        if open.iter().filter(|item| item.client == client).count() >= MAX_PER_CLIENT
-            && let Some(oldest) = open.iter().position(|item| item.client == client)
+        let network = crate::net::client_bucket(client);
+        let held = |open: &[Open], network: IpAddr| {
+            open.iter()
+                .filter(|item| item.ceremony == ceremony && item.network == network)
+                .count()
+        };
+        let crowded = if held(&open, network) >= MAX_PER_CLIENT {
+            Some(network)
+        } else if open.iter().filter(|item| item.ceremony == ceremony).count()
+            >= MAX_OPEN_CHALLENGES
+        {
+            // The first of equals, so that the oldest goes when every network holds the same.
+            open.iter()
+                .rev()
+                .filter(|item| item.ceremony == ceremony)
+                .map(|item| item.network)
+                .max_by_key(|network| held(&open, *network))
+        } else {
+            None
+        };
+        if let Some(crowded) = crowded
+            && let Some(oldest) = open
+                .iter()
+                .position(|item| item.ceremony == ceremony && item.network == crowded)
         {
             open.remove(oldest);
-        }
-        if open.len() >= MAX_OPEN_CHALLENGES {
-            open.remove(0);
         }
         open.push(Open {
             challenge,
             ceremony,
-            client,
+            network,
             issued: Instant::now(),
         });
         Ok(challenge)
@@ -380,5 +400,66 @@ impl Panel {
         })
         .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_network_cannot_push_out_another_clients_challenge() {
+        let challenges = Challenges::default();
+        let admin: IpAddr = "192.0.2.1".parse().expect("ip");
+        let sign_in = challenges
+            .issue(Ceremony::SignIn, admin)
+            .ok()
+            .expect("issue");
+        let register = challenges
+            .issue(Ceremony::Register, admin)
+            .ok()
+            .expect("issue");
+        for host in 1..=200u16 {
+            let client = format!("2001:db8::{host:x}").parse().expect("ip");
+            challenges
+                .issue(Ceremony::SignIn, client)
+                .ok()
+                .expect("issue");
+        }
+
+        assert!(challenges.take(&sign_in, Ceremony::SignIn));
+        assert!(challenges.take(&register, Ceremony::Register));
+    }
+
+    #[test]
+    fn the_table_stays_bounded_and_drops_from_the_largest_holder() {
+        let challenges = Challenges::default();
+        let crowded: IpAddr = "192.0.2.1".parse().expect("ip");
+        let first = challenges
+            .issue(Ceremony::SignIn, crowded)
+            .ok()
+            .expect("issue");
+        let second = challenges
+            .issue(Ceremony::SignIn, crowded)
+            .ok()
+            .expect("issue");
+        let mut others = Vec::new();
+        for host in 1..MAX_OPEN_CHALLENGES as u8 {
+            let client = IpAddr::from([198, 51, 100, host]);
+            others.push(
+                challenges
+                    .issue(Ceremony::SignIn, client)
+                    .ok()
+                    .expect("issue"),
+            );
+        }
+
+        assert_eq!(
+            challenges.open.lock().expect("lock").len(),
+            MAX_OPEN_CHALLENGES
+        );
+        assert!(!challenges.take(&first, Ceremony::SignIn));
+        assert!(challenges.take(&second, Ceremony::SignIn));
+        assert!(challenges.take(&others[0], Ceremony::SignIn));
     }
 }

@@ -2,7 +2,7 @@
 
 use crate::config::{DomainConfig, MAX_REDIRECTS, RedirectRule, RouteMatch};
 use crate::server::handler::{ReqBody, RespBody, empty_response_body};
-use crate::waf::RequestPath;
+use crate::waf::normalized_path;
 use http::header::{HeaderValue, LOCATION};
 use http::{Request, Response, StatusCode};
 use regex::Regex;
@@ -92,7 +92,7 @@ impl Redirects {
             return None;
         }
         let uri = req.uri();
-        let normalized = RequestPath::parse(uri).normalized;
+        let normalized = normalized_path(uri);
         let raw = uri.path();
         let query = uri.query();
         self.rules.iter().find_map(|rule| {
@@ -116,9 +116,11 @@ impl Rule {
                     return None;
                 }
                 // The raw path keeps the client's escapes; the normalized one is the fallback when
-                // the prefix itself was spelled with escapes.
+                // the prefix was spelled with escapes or does not end at a slash there: after
+                // `https://host`, a rest such as `;@other` would name another host.
                 let rest = raw
                     .strip_prefix(prefix.as_str())
+                    .filter(|raw| raw.is_empty() || raw.starts_with('/'))
                     .map_or_else(|| encode_path(rest), Cow::Borrowed);
                 join(&self.to, &rest)
             }
@@ -132,6 +134,9 @@ impl Rule {
                     {
                         chars.next();
                         let group = captures.get(digit as usize).map_or("", |m| m.as_str());
+                        if changes_host(&out, group, chars.peek()) {
+                            out.push('/');
+                        }
                         out.push_str(&encode_path(group));
                     } else {
                         out.push(c);
@@ -163,6 +168,21 @@ impl Rule {
         }
         Some(target)
     }
+}
+
+/// Whether a capture put right after a host that `to` names, as in `https://example.com$1`, would
+/// go on with the host instead of starting the path: `@evil.com` or `.evil.com`. Plain letters and
+/// digits stay part of it, as `https://shop$1/` means them to.
+fn changes_host(before: &str, group: &str, after: Option<&char>) -> bool {
+    let in_host = before
+        .split_once("//")
+        .is_some_and(|(_, host)| !host.is_empty() && !host.contains(['/', '?', '#', '\\']));
+    in_host
+        && after.is_none_or(|c| matches!(c, '/' | '?' | '#' | '$'))
+        && !group.starts_with(['/', '?', '#'])
+        && !group
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn is_network_path(location: &str) -> bool {
@@ -250,6 +270,61 @@ mod tests {
         assert_eq!(
             location(&cdn, "/cdn/x").map(|(_, to)| to),
             Some("//cdn.example.com/x".to_string())
+        );
+    }
+
+    #[test]
+    fn a_prefix_redirect_keeps_the_host_it_names() {
+        let rules = redirects(vec![rule(
+            "/blog",
+            RouteMatch::Prefix,
+            "https://blog.example.com",
+        )]);
+        for uri in [
+            "/blog;@evil.example/x",
+            "/blog;@evil.example",
+            "/blog%2f@evil.example/",
+            "/blog;.evil.example/x",
+            "/blog/a%20b",
+            "/blog",
+        ] {
+            let (_, to) = location(&rules, uri).expect(uri);
+            let host = to.parse::<http::Uri>().expect("uri");
+            assert_eq!(
+                host.authority().map(|a| a.as_str()),
+                Some("blog.example.com"),
+                "{uri} -> {to}"
+            );
+        }
+        assert_eq!(
+            location(&rules, "/blog/a%20b").map(|(_, to)| to),
+            Some("https://blog.example.com/a%20b".to_string())
+        );
+    }
+
+    #[test]
+    fn a_capture_after_a_host_starts_the_path() {
+        let to = |from: &str, to: &str, uri: &str| {
+            let rules = redirects(vec![rule(from, RouteMatch::Regex, to)]);
+            location(&rules, uri).expect(uri).1
+        };
+        let site = "https://new.example.com$1";
+        for (uri, expected) in [
+            ("/old/a", "https://new.example.com/a"),
+            ("/old", "https://new.example.com"),
+            ("/old@evil.com", "https://new.example.com/@evil.com"),
+            ("/old.evil.com", "https://new.example.com/.evil.com"),
+            ("/old:80@evil.com", "https://new.example.com/:80@evil.com"),
+        ] {
+            assert_eq!(to("^/old(.*)$", site, uri), expected);
+        }
+        assert_eq!(
+            to(r"^/s(\d+)/", "https://srv$1.example.com/", "/s12/x"),
+            "https://srv12.example.com/"
+        );
+        assert_eq!(
+            to("^/to/(.*)$", "https://$1", "/to/other.example"),
+            "https://other.example"
         );
     }
 

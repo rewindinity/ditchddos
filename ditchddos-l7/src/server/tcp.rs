@@ -4,6 +4,7 @@ use crate::config::{
 use crate::metrics::{KeyExchange, metrics};
 use crate::server::connection::{Activity, ConnIo, track};
 use crate::server::forwarded::ClientResolver;
+use crate::server::h2_fingerprint::Http2Fingerprint;
 use crate::server::handler::{BodyError, ReqBody, RequestHandler, RespBody, dispatch_request};
 use crate::server::limits::{ConnectionLimiter, ConnectionSlot};
 use crate::server::live::{Counters, LiveConnection, registry};
@@ -42,22 +43,31 @@ pub(crate) struct Listening {
     pub(crate) resolver: Arc<ClientResolver>,
     pub(crate) alt_svc: HeaderValue,
     pub(crate) handshake_timeout: Duration,
+    pub(crate) send_rate_window: Duration,
     pub(crate) under_attack: crate::under_attack::UnderAttack,
     pub(crate) runtimes: Arc<crate::server::runtime::RuntimeCache>,
 }
 
-pub(crate) async fn serve_request(
+/// What every request of a TCP connection needs, behind one reference count of its own: the
+/// listener's is written by every core.
+struct Served {
     shared: Arc<Listening>,
     meta: Arc<ConnectionMetadata>,
     activity: Arc<Activity>,
     live: Arc<LiveConnection>,
     max_requests: u64,
+}
+
+async fn serve_request(
+    served: Arc<Served>,
     req: Request<Incoming>,
 ) -> Result<Response<RespBody>, Infallible> {
-    let (number, in_flight) = activity.begin_request();
+    let max_requests = served.max_requests;
+    let (number, in_flight) = served.activity.begin_request();
     let http1 = req.version() <= Version::HTTP_11;
     let req: Request<ReqBody> = req.map(|incoming| incoming.map_err(BodyError::Hyper).boxed());
-    let (mut resp, limits) = dispatch_request(req, meta, &live, &shared).await;
+    let (mut resp, limits) =
+        dispatch_request(req, Arc::clone(&served.meta), &served.live, &served.shared).await;
 
     if http1
         && max_requests > 0
@@ -256,19 +266,26 @@ pub(crate) async fn run_http_tcp_listener(
                     let limits = HttpLimits::of(&config.listeners);
                     drop(config);
                     let mut slot = admitted.slot;
+                    let http2_fingerprint = Arc::<Http2Fingerprint>::default();
                     let conn_meta = Arc::new(
-                        ConnectionMetadata::plaintext(peer_addr, local_addr).with_proxied_client(client),
+                        ConnectionMetadata::plaintext(peer_addr, local_addr)
+                            .with_proxied_client(client)
+                            .with_http2_fingerprint(Arc::clone(&http2_fingerprint)),
                     );
                     let activity = Activity::watching(false, Some(slot.pressure()));
                     let live_guard = registry().open(&conn_meta, None, Counters::Tcp(Arc::clone(&activity)));
                     let live = live_guard.connection();
                     slot.hold(live_guard);
-                    let io = ConnIo::new(stream, peer_addr, Arc::clone(&activity), true, &limits.http2, slot);
-                    let max_requests = limits.http1.max_requests_per_connection;
-                    let svc_activity = Arc::clone(&activity);
-                    let svc = service_fn(move |req| {
-                        serve_request(shared.clone(), Arc::clone(&conn_meta), Arc::clone(&svc_activity), Arc::clone(&live), max_requests, req)
+                    let io = ConnIo::new(stream, peer_addr, Arc::clone(&activity), true, &limits.http2, slot)
+                        .fingerprinting(http2_fingerprint);
+                    let served = Arc::new(Served {
+                        shared,
+                        meta: conn_meta,
+                        activity: Arc::clone(&activity),
+                        live,
+                        max_requests: limits.http1.max_requests_per_connection,
                     });
+                    let svc = service_fn(move |req| serve_request(Arc::clone(&served), req));
 
                     let mut builder = AutoConnBuilder::new(TokioExecutor::new());
                     limit_http1!(builder.http1());
@@ -402,8 +419,8 @@ async fn serve_https_connection(
         .map(str::to_owned)
         .or_else(|| parsed_hello.as_ref().and_then(|h| h.sni.clone()));
 
-    let (selected_cfg, domain) = match policy_matrix
-        .select_tcp_server_config(sni.as_deref(), parsed_hello.as_ref())
+    let (selected_cfg, domain, authorities) = match policy_matrix
+        .select_with_authorities(sni.as_deref(), parsed_hello.as_ref())
     {
         Ok(selected) => selected,
         Err(rejection) => {
@@ -450,13 +467,23 @@ async fn serve_https_connection(
     let ja4 = parsed_hello
         .as_ref()
         .map(|hello| hello.compute_ja4(Ja4Transport::Tcp));
+    let http2_fingerprint = Arc::<Http2Fingerprint>::default();
+    let config = shared.config_engine.snapshot();
+    let client_certificate = tls_session
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .zip(authorities)
+        .and_then(|(leaf, ca_pem)| {
+            crate::access::ClientIdentity::read(leaf, domain.clone(), ca_pem)
+        });
     let conn_meta = Arc::new(
         ConnectionMetadata::tls(peer_addr, local_addr, tls_version, sni, alpn.clone(), ja4)
             .with_proxied_client(client)
-            .with_key_exchange(key_exchange),
+            .with_key_exchange(key_exchange)
+            .with_http2_fingerprint(Arc::clone(&http2_fingerprint))
+            .with_client_certificate(client_certificate),
     );
 
-    let config = shared.config_engine.snapshot();
     let limits = HttpLimits::of(&config.listeners);
     let http2 = match alpn {
         Some(NegotiatedAlpn::Http2) => true,
@@ -474,27 +501,26 @@ async fn serve_https_connection(
     );
     let live = live_guard.connection();
     slot.hold(live_guard);
-    let io = TokioIo::new(ConnIo::new(
-        tls_stream,
-        peer_addr,
-        Arc::clone(&activity),
-        http2,
-        &limits.http2,
-        slot,
-    ));
-    let max_requests = limits.http1.max_requests_per_connection;
-    let streams = stream_limit(&limits.http2, &shared.config_engine, &config, &domain);
-    let svc_activity = Arc::clone(&activity);
-    let svc = service_fn(move |req| {
-        serve_request(
-            shared.clone(),
-            Arc::clone(&conn_meta),
-            Arc::clone(&svc_activity),
-            Arc::clone(&live),
-            max_requests,
-            req,
+    let io = TokioIo::new(
+        ConnIo::new(
+            tls_stream,
+            peer_addr,
+            Arc::clone(&activity),
+            http2,
+            &limits.http2,
+            slot,
         )
+        .fingerprinting(http2_fingerprint),
+    );
+    let streams = stream_limit(&limits.http2, &shared.config_engine, &config, &domain);
+    let served = Arc::new(Served {
+        shared,
+        meta: conn_meta,
+        activity: Arc::clone(&activity),
+        live,
+        max_requests: limits.http1.max_requests_per_connection,
     });
+    let svc = service_fn(move |req| serve_request(Arc::clone(&served), req));
 
     if http2 {
         drop(config);

@@ -1,12 +1,16 @@
 [package]
 name = "ditchddos-l7"
-version = "0.0.5"
+version = "0.0.6"
 edition = "2024"
 # AtomicU64::try_update is stable since 1.95; checked by building in rust:1.95 (1.94 fails).
 rust-version = "1.95"
 license = "MIT"
 authors = ["DitchDDoS Contributors"]
 description = "DitchDDoS L7 WAF, Reverse Proxy, and Control Plane"
+
+# There are no doc tests, and looking for them parses the whole crate again.
+[lib]
+doctest = false
 
 [[bin]]
 name = "ditchddos"
@@ -58,6 +62,7 @@ harness = false
 
 [dependencies]
 aho-corasick = "1.1"
+memchr = "2"
 anyhow = "1.0"
 arc-swap = "1.7"
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }
@@ -77,9 +82,10 @@ http-body-util = "0.1"
 hyper = { version = "1.5", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "service", "client", "client-legacy", "http1", "http2"] }
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen", "x509-parser", "time"] }
-ip_network = "0.4"
+ip_network = { version = "0.4", features = ["serde"] }
 ip_network_table = "0.2"
 libc = "0.2"
+mimalloc = { version = "0.1.52", default-features = false }
 moka = { version = "0.12", features = ["sync"] }
 percent-encoding = "2"
 qrcodegen = "1.8"
@@ -108,14 +114,42 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 x509-parser = { version = "0.18", default-features = false }
 zstd = "0.14"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+http-body-util = { version = "0.1", features = ["channel"] }
 tempfile = "3.12"
 tokio = { version = "1.40", features = ["test-util"] }
 
-# PBKDF2 at 600,000 iterations takes ~1.6 s per hash unoptimized; panel tests sign in often.
+# Tests hash passwords (600,000 rounds of PBKDF2 each), and every process that builds a WAF compiles
+# hundreds of regular expressions. Unoptimized, these crates take most of the tests' CPU time.
 [profile.dev.package.ring]
 opt-level = 3
+codegen-units = 1
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.regex-syntax]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.aho-corasick]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.memchr]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.zlib-rs]
+opt-level = 2
+debug-assertions = false
 
 [profile.release]
 lto = "fat"

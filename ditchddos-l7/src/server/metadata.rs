@@ -1,7 +1,8 @@
 use crate::config::{DitchConfig, DomainConfig, OfferedChallenges};
 use crate::metrics::DomainMetrics;
 use crate::optimization::CacheRules;
-use crate::server::runtime::{ConfigRuntime, DomainRuntime};
+use crate::server::h2_fingerprint::Http2Fingerprint;
+use crate::server::runtime::{ConfigRuntime, DomainRuntime, RuntimeHandle};
 use crate::tls::{Ja4Fingerprint, NegotiatedAlpn, TlsProtocolVersion};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -32,6 +33,10 @@ pub struct ConnectionMetadata {
     pub proxied_client: Option<SocketAddr>,
     /// The key exchange the TLS handshake used, when it is known.
     pub key_exchange: Option<crate::metrics::KeyExchange>,
+    /// Written by the connection when it reads the first HTTP/2 request.
+    pub http2_fingerprint: Option<Arc<Http2Fingerprint>>,
+    /// Checked in the handshake against the authorities of the domain it names.
+    pub client_certificate: Option<Arc<crate::access::ClientIdentity>>,
 }
 
 impl ConnectionMetadata {
@@ -43,6 +48,8 @@ impl ConnectionMetadata {
             security: TransportSecurity::Plaintext,
             proxied_client: None,
             key_exchange: None,
+            http2_fingerprint: None,
+            client_certificate: None,
         }
     }
 
@@ -66,6 +73,8 @@ impl ConnectionMetadata {
             },
             proxied_client: None,
             key_exchange: None,
+            http2_fingerprint: None,
+            client_certificate: None,
         }
     }
 
@@ -83,6 +92,8 @@ impl ConnectionMetadata {
             security: TransportSecurity::Quic { sni, alpn, ja4 },
             proxied_client: None,
             key_exchange: None,
+            http2_fingerprint: None,
+            client_certificate: None,
         }
     }
 
@@ -99,6 +110,27 @@ impl ConnectionMetadata {
     ) -> Self {
         self.key_exchange = key_exchange;
         self
+    }
+
+    #[must_use]
+    pub fn with_http2_fingerprint(mut self, slot: Arc<Http2Fingerprint>) -> Self {
+        self.http2_fingerprint = Some(slot);
+        self
+    }
+
+    #[must_use]
+    pub fn with_client_certificate(
+        mut self,
+        identity: Option<crate::access::ClientIdentity>,
+    ) -> Self {
+        self.client_certificate = identity.map(Arc::new);
+        self
+    }
+
+    /// `None` outside HTTP/2 over TCP.
+    #[must_use]
+    pub fn http2_fingerprint(&self) -> Option<&str> {
+        self.http2_fingerprint.as_ref()?.get().map(String::as_str)
     }
 
     /// Whether the connection's key exchange holds up against a quantum computer.
@@ -210,10 +242,12 @@ impl ClientAddress {
 #[derive(Debug, Clone)]
 pub struct RequestContext {
     connection: Arc<ConnectionMetadata>,
-    runtime: Arc<ConfigRuntime>,
+    runtime: RuntimeHandle,
     host: String,
     domain_index: Option<usize>,
     client: ClientAddress,
+    /// The rules that only observed the request, when it is a made-up one of the rule test.
+    dry_run: Option<Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
 impl RequestContext {
@@ -224,15 +258,15 @@ impl RequestContext {
         host: String,
         domain_index: Option<usize>,
     ) -> Self {
-        let runtime = Arc::new(ConfigRuntime::new(&config));
+        let runtime = RuntimeHandle::detached(ConfigRuntime::new(&config));
         Self::with_runtime(connection, runtime, host, domain_index)
     }
 
-    /// The request path's constructor: `runtime` is shared by every request of a configuration.
+    /// The request path's constructor: `runtime` is shared by a worker's requests.
     #[must_use]
     pub(crate) fn with_runtime(
         connection: Arc<ConnectionMetadata>,
-        runtime: Arc<ConfigRuntime>,
+        runtime: RuntimeHandle,
         host: String,
         domain_index: Option<usize>,
     ) -> Self {
@@ -243,7 +277,43 @@ impl RequestContext {
             host,
             domain_index,
             client,
+            dry_run: None,
         }
+    }
+
+    /// For a request that nobody sent: it must leave no trace in metrics, logs, exports or the
+    /// counters that outlive a [`crate::waf::WafEngine`].
+    #[must_use]
+    pub(crate) fn into_dry_run(mut self) -> Self {
+        self.dry_run = Some(Arc::default());
+        self
+    }
+
+    pub(crate) const fn is_dry_run(&self) -> bool {
+        self.dry_run.is_some()
+    }
+
+    /// Notes a rule that would have stopped the request, had it not only been observing.
+    pub(crate) fn observed(&self, rule: &str) {
+        if let Some(seen) = &self.dry_run {
+            let mut seen = seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !seen.iter().any(|known| known == rule) {
+                seen.push(rule.to_owned());
+            }
+        } else if let Some(metrics) = self.domain_metrics() {
+            metrics.observed(rule);
+        }
+    }
+
+    /// What [`Self::observed`] noted in a dry run.
+    pub(crate) fn observations(&self) -> Vec<String> {
+        self.dry_run.as_ref().map_or_else(Vec::new, |seen| {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
     }
 
     #[must_use]
@@ -283,7 +353,7 @@ impl RequestContext {
         self.runtime.config()
     }
 
-    pub(crate) const fn runtime(&self) -> &Arc<ConfigRuntime> {
+    pub(crate) const fn runtime(&self) -> &RuntimeHandle {
         &self.runtime
     }
 
@@ -292,6 +362,9 @@ impl RequestContext {
     }
 
     pub(crate) fn domain_metrics(&self) -> Option<&DomainMetrics> {
+        if self.is_dry_run() {
+            return None;
+        }
         let (domain, runtime) = self.runtime.domain(self.domain_index?)?;
         Some(runtime.metrics(domain))
     }

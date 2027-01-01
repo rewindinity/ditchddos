@@ -10,7 +10,7 @@ impl XdpControl for XdpMaps {
         if limit == 0 {
             return BanList {
                 total: self.ban_summary().total,
-                enforced: self.check_enforcement(),
+                enforced: self.check_filtering(),
                 interfaces,
                 uncovered,
                 stale_maps: !self.opened_maps_are_current(),
@@ -43,7 +43,7 @@ impl XdpControl for XdpMaps {
 
         BanList {
             total,
-            enforced: self.check_enforcement(),
+            enforced: self.check_filtering(),
             interfaces,
             uncovered,
             stale_maps: !self.opened_maps_are_current(),
@@ -57,7 +57,7 @@ impl XdpControl for XdpMaps {
         let attached_indexes = self.attached_interfaces();
         let mut status = XdpStatus {
             loaded: true,
-            enforced: self.check_enforcement(),
+            enforced: self.check_filtering(),
             uncovered: if attached_indexes.is_empty() {
                 Vec::new()
             } else {
@@ -92,6 +92,10 @@ impl XdpControl for XdpMaps {
             Err(err) => status.error = Some(err.to_string()),
         }
         status.firewall = self.firewall_status();
+        match self.shield_status() {
+            Ok(shield) => status.shield = shield,
+            Err(err) => status.error = Some(err.to_string()),
+        }
         status.missing_maps = self.missing_proxy_maps();
         if self.guard.is_none() {
             status.missing_maps.push(GUARD_MAP.to_string());
@@ -126,19 +130,23 @@ impl XdpControl for XdpMaps {
 
     fn unban(&self, ip: IpAddr) -> bool {
         crate::threats::ThreatStore::forget_unbanned(ip);
-        let Some((ip, entry)) = self.find_ban(ip).ok().flatten() else {
-            return false;
-        };
-        let live = entry.is_live(sys::monotonic_ns());
-        let deleted = self.delete_ban(ip);
-        self.forget_ban_summary();
-        match deleted {
-            Ok(deleted) => deleted && live,
-            Err(err) => {
-                warn!(%err, %ip, "Failed to remove an XDP ban");
-                false
+        let mut lifted = false;
+        // The address may be banned by itself and with its IPv6 network, and either keeps it out.
+        for _ in 0..2 {
+            let Some((ip, entry)) = self.find_ban(ip).ok().flatten() else {
+                break;
+            };
+            let live = entry.is_live(sys::monotonic_ns());
+            match self.delete_ban(ip) {
+                Ok(deleted) => lifted |= deleted && live,
+                Err(err) => {
+                    warn!(%err, %ip, "Failed to remove an XDP ban");
+                    break;
+                }
             }
         }
+        self.forget_ban_summary();
+        lifted
     }
 
     fn flush_preset(&self, preset: BanPreset) -> u64 {

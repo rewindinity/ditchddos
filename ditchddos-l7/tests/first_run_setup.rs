@@ -212,6 +212,20 @@ async fn without_a_terminal_the_first_start_waits_for_the_browser_and_then_boots
 
     let (status, _, _) = send(addr, Method::GET, "/api/setup/state", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Wrong tokens slow down whoever sends them, never the right one.
+    let mut refused = Vec::new();
+    for _ in 0..6 {
+        let wrong = Some(json!({ "token": "0".repeat(32) }));
+        refused.push(
+            send(addr, Method::POST, "/api/setup/session", None, wrong)
+                .await
+                .0,
+        );
+    }
+    assert_eq!(
+        refused[4..],
+        [StatusCode::UNAUTHORIZED, StatusCode::TOO_MANY_REQUESTS]
+    );
     let (status, cookie, _) = send(
         addr,
         Method::POST,
@@ -230,7 +244,11 @@ async fn without_a_terminal_the_first_start_waits_for_the_browser_and_then_boots
         Some(json!({ "token": token })),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "the link works once");
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the link works once, and is counted like any wrong token"
+    );
 
     let (status, _, state) = send(addr, Method::GET, "/api/setup/state", Some(&cookie), None).await;
     assert_eq!(status, StatusCode::OK);

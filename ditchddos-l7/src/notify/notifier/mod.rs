@@ -2,14 +2,17 @@ use super::Channels;
 use super::detect::{Incident, IncidentKind, Rates, TopLists, Totals, Trigger};
 use super::discord::{COLOR_INFO, Message, MessageSlot, escape_markdown};
 use super::reports::{AttackReport, ReportStore, Timeline};
-use super::{NodeReport, NodeWatch, unix_now};
+use super::{BlockedShare, NodeReport, NodeWatch, unix_now};
 use crate::cluster::{ClusterManager, NodeStatus};
 use crate::config::{ConfigEngine, DitchConfig, NotificationEvent};
 use crate::i18n::Locale;
 use crate::tls::{AcmeManager, CertRegistry};
 use crate::under_attack::{OpenIncident, Scope, Source, UnderAttack};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::net::IpAddr;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -48,6 +51,11 @@ pub struct ClusterIncident {
     pub trigger: Trigger,
     #[serde(default)]
     pub stopped_pct: u64,
+    #[serde(default)]
+    pub strained: bool,
+    /// The networks an attack is spread over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
     pub current: Rates,
     pub peak: Rates,
     pub totals: Totals,
@@ -68,6 +76,8 @@ impl ClusterIncident {
             threshold: 200,
             trigger: Trigger::Requests,
             stopped_pct: 0,
+            strained: false,
+            networks: Vec::new(),
             current: Rates::default(),
             peak: Rates::default(),
             totals: Totals::default(),
@@ -151,6 +161,12 @@ struct Book {
     /// The last word of each node, kept while it does not answer.
     counters: BTreeMap<String, Vec<crate::notify::DomainCounters>>,
     finished_reports: Vec<AttackReport>,
+    blocked_share_alerted: bool,
+    /// By node as `counters`: when it was reported, by which `node_id`, and what.
+    defense: BTreeMap<String, (u64, String, crate::defense::DefenseReport)>,
+    defense_seen: HashMap<String, alerts::defense::DefenseSeen>,
+    ha: BTreeMap<String, (u64, String, crate::defense::ha::HaReport)>,
+    ha_holders: BTreeMap<IpAddr, alerts::ha::Holders>,
 }
 
 /// One switch of a domain as the whole cluster saw it.
@@ -328,7 +344,12 @@ impl Notifier {
                 }
                 tokio::select! {
                     _ = &mut stopped => break,
-                    () = notifier.poll() => {}
+                    // Alerts must not end for good over one message, and nobody would be told.
+                    polled = AssertUnwindSafe(notifier.poll()).catch_unwind() => {
+                        if polled.is_err() {
+                            tracing::error!("Collecting notifications panicked; trying again");
+                        }
+                    }
                 }
             }
         });
@@ -367,6 +388,28 @@ impl Notifier {
             .iter()
             .map(|(domain, seen)| (domain.clone(), seen.nodes.iter().cloned().collect()))
             .collect()
+    }
+
+    /// What each node last said about its answer to attacks, by its URL.
+    #[must_use]
+    pub fn defense_reports(
+        &self,
+    ) -> BTreeMap<String, (u64, String, crate::defense::DefenseReport)> {
+        self.inner
+            .book
+            .lock()
+            .map(|book| book.defense.clone())
+            .unwrap_or_default()
+    }
+
+    /// What each node last said about the addresses and networks it shares, by its URL.
+    #[must_use]
+    pub fn ha_reports(&self) -> BTreeMap<String, (u64, String, crate::defense::ha::HaReport)> {
+        self.inner
+            .book
+            .lock()
+            .map(|book| book.ha.clone())
+            .unwrap_or_default()
     }
 
     /// A domain's counters added up over every node that reported them.
@@ -564,6 +607,31 @@ impl Notifier {
         self.follow_cluster_incidents(config, now).await;
     }
 
+    pub(crate) fn observe_blocked_share(&self, share: &BlockedShare) {
+        let Some(out) = self
+            .inner
+            .book
+            .lock()
+            .ok()
+            .and_then(|mut book| book.blocked_share_alert(share))
+        else {
+            return;
+        };
+        self.inner.channels.send(
+            &self.inner.engine.snapshot().notifications,
+            out.event,
+            None,
+            &*out.message,
+        );
+    }
+
+    /// Switched off: turning it on again tells about a share that is still high.
+    pub(crate) fn forget_blocked_share(&self) {
+        if let Ok(mut book) = self.inner.book.lock() {
+            book.blocked_share_alerted = false;
+        }
+    }
+
     async fn follow_cluster_incidents(&self, config: Arc<DitchConfig>, now: u64) {
         let Some(under_attack) = self
             .inner
@@ -628,6 +696,8 @@ impl Notifier {
         outgoing.extend(book.node_alerts(config, reports, statuses, now));
         outgoing.extend(book.certificate_alerts(reports, now));
         outgoing.extend(book.feed_alerts(reports));
+        outgoing.extend(book.defense_alerts(reports, now));
+        outgoing.extend(book.ha_alerts(reports, now));
         let announced_before = book.under_attack.clone();
         outgoing.extend(book.under_attack_alerts(reports, now));
         let announced = (book.under_attack != announced_before)

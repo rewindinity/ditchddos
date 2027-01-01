@@ -9,8 +9,13 @@ Back to the [ditchddos-l7 README](../README.md).
 On an x86_64 server with systemd and glibc 2.35 or newer (Debian 12, Ubuntu 22.04, RHEL 9 and later):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/rewindinity/ditchddos/main/install.sh | sudo bash
+curl -fsSL https://sh.rewindinity.dev/ditchddos.sh | sudo bash
 ```
+
+That address fetches `install.sh` of the newest release and checks it against the release's
+`SHA256SUMS` before running it; `curl -fsSL https://sh.rewindinity.dev | bash` shows a menu of
+every rewindinity tool instead. The same script is attached to every release, with `update.sh`
+(`install.sh update` in one word), so it also works without that site.
 
 In a terminal, `install.sh` asks what to do: install, update, repair (install the same release
 again over damaged files), uninstall, or show the status. A new installation asks which layers to
@@ -44,7 +49,8 @@ An update:
 
 `--prerelease` takes the newest release even when it is a beta (while no stable release exists, the
 newest beta is taken anyway), and `--force` installs the requested release even when it is the
-installed one.
+installed one. Without `--version`, an update never goes back: a node on a pre-release stays on it
+until a newer release is out.
 
 While the repository is private, pass a GitHub token that can read it; the script then fetches the
 release files through the API:
@@ -54,6 +60,12 @@ export GITHUB_TOKEN=github_pat_…
 curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
     https://raw.githubusercontent.com/rewindinity/ditchddos/main/install.sh | sudo -E bash
 ```
+
+The script sends the token to GitHub only, never to a mirror named in `DITCHDDOS_DOWNLOAD_BASE`.
+
+`update.sh` runs the `install.sh` beside it only if nobody but root and you can write to that file and
+its directory. Anywhere else, such as in `/tmp`, it downloads the latest one and checks it against
+`SHA256SUMS`.
 
 A release may be skipped: any newer release of the same major version updates in one step and
 migrates the configuration when it loads it. An older release refuses keys a newer one has written,
@@ -92,18 +104,22 @@ sudo systemctl enable --now ditchddos-xdp@eth0 ditchddos
 ### Release builds
 
 `.github/workflows/ci.yml` runs the basic checks: the L3 build and its datapath tests
-(`BPF_PROG_TEST_RUN` in the runner's kernel), and L7 clippy, tests and PostgreSQL tests.
-It runs only for a release, not on every push; to check a branch before tagging, start it by hand
-(Actions → CI → Run workflow). Pushing a tag such as `v1.2.0` runs `.github/workflows/release.yml`,
-which runs those checks on the tag and, when they pass, builds on Ubuntu 22.04 and attaches the
+(`BPF_PROG_TEST_RUN` in the runner's kernel), L7 clippy, tests and PostgreSQL tests, and `cargo audit`.
+It runs on every pull request; to check a branch without a pull request, start
+it by hand (Actions → CI → Run workflow). Pushing a tag such as `v1.2.0` runs `.github/workflows/release.yml`,
+which does not repeat those checks (tag a commit whose CI is green), builds on Ubuntu 22.04 and attaches the
 result to the tag's GitHub release. The tag must match `version` in `ditchddos-l7/Cargo.toml`. The binaries need
 glibc 2.35 or newer: Debian 12, Ubuntu 22.04, RHEL 9 and later.
 
-- `ditchddos-<tag>-linux-x86_64.tar.gz`, the package above with both layers, installed with
-  `sudo make install` (`PREFIX=/usr/local`);
-- `ditchddos-l7-<tag>-linux-x86_64`, the L7 binary alone;
-- `install.sh`, the installer of that release;
-- `SHA256SUMS`, the checksums of the files above.
+- `ditchddos-linux-x86_64.tar.gz`, the package above with both layers, installed with
+  `sudo make install` (`PREFIX=/usr/local`); its `VERSION` file names the release;
+- `ditchddos-l7-linux-x86_64`, the L7 binary alone;
+- `install.sh` and `update.sh`, the installer of that release and a shortcut for `install.sh update`;
+- `SHA256SUMS`, the checksums of the files above, and build provenance attestations
+  (`gh attestation verify FILE --repo rewindinity/ditchddos`).
+
+Releases before the rename carried the tag in the file names (`ditchddos-<tag>-linux-x86_64.tar.gz`);
+`install.sh --version` still finds those.
 
 A tag with a hyphen (`v1.2.0-rc.1`) makes a pre-release. Other architectures build from source.
 Everything else runs locally before tagging, on the commit that gets the tag:

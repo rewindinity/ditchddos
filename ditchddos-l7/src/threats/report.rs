@@ -69,6 +69,9 @@ pub enum ReportOutcome {
     /// The service already has this address or limits this key, so it counts as handled until the
     /// cooldown passes.
     Duplicate,
+    /// The service does not take this address, whatever the key. Handled until the cooldown passes,
+    /// so that it does not hold up the others.
+    NotTaken(String),
     /// The key or the service is at fault; the same request will fail again.
     Rejected(String),
     Failed(String),
@@ -194,6 +197,10 @@ impl Reporter {
                         store.mark_reported(record.ip, service, now);
                     }
                     ReportOutcome::Duplicate => store.mark_reported(record.ip, service, now),
+                    ReportOutcome::NotTaken(reason) => {
+                        warn!(ip = %record.ip, service = service.as_str(), %reason, "The service does not take a report of this address");
+                        store.mark_reported(record.ip, service, now);
+                    }
                     ReportOutcome::Rejected(reason) => {
                         warn!(service = service.as_str(), %reason, "The report was refused; trying again later");
                         break;
@@ -285,8 +292,7 @@ fn outcome(status: StatusCode) -> ReportOutcome {
         200..=299 => ReportOutcome::Sent,
         // A repeat of the same address inside the service's own window.
         429 => ReportOutcome::Duplicate,
-        // An address the service will not take, whatever the key.
-        422 => ReportOutcome::Duplicate,
+        code @ (400 | 413 | 422) => ReportOutcome::NotTaken(format!("HTTP {code}")),
         401 | 403 => ReportOutcome::Rejected("the API key was refused".into()),
         code => ReportOutcome::Failed(format!("HTTP {code}")),
     }
@@ -324,6 +330,16 @@ mod tests {
                 )
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn only_a_refused_address_lets_the_run_go_on() {
+        let of = |code| outcome(StatusCode::from_u16(code).expect("status"));
+        assert!(matches!(of(400), ReportOutcome::NotTaken(_)));
+        assert!(matches!(of(422), ReportOutcome::NotTaken(_)));
+        assert!(matches!(of(401), ReportOutcome::Rejected(_)));
+        assert!(matches!(of(404), ReportOutcome::Failed(_)));
+        assert!(matches!(of(503), ReportOutcome::Failed(_)));
     }
 
     #[test]

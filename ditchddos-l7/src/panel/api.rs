@@ -49,8 +49,11 @@ pub(super) struct DomainView {
     domain: DomainConfig,
     revision: String,
     turnstile_secret_set: bool,
+    oidc_secret_set: bool,
     cache_stats: Vec<crate::metrics::CacheRuleStats>,
     lfi_counts: serde_json::Value,
+    /// What each rule in observe mode would have stopped, by rule ID.
+    observed: std::collections::BTreeMap<String, u64>,
 }
 
 pub(super) const fn default_true() -> bool {
@@ -106,7 +109,7 @@ pub(super) fn non_empty(value: Option<String>) -> Option<String> {
 
 pub(super) enum Signed {
     Admin,
-    User(crate::config::PanelUserConfig),
+    User(TokenGrant),
 }
 
 pub(super) fn session_token(req: &Request<Incoming>) -> Option<&str> {
@@ -155,13 +158,16 @@ pub(super) fn domain_view(
     if let Some(crate::config::ApiAuth::Jwt { hs256_secret, .. }) = &mut redacted.waf.api.auth {
         *hs256_secret = None;
     }
+    redacted.access.oidc.client_secret = None;
     let counters = counters.unwrap_or_else(|| crate::notify::DomainCounters::local(&domain.domain));
     Ok(DomainView {
         revision: domain_revision(domain)?,
         turnstile_secret_set: domain.challenge.turnstile_secret_key.is_some(),
+        oidc_secret_set: domain.access.oidc.client_secret.is_some(),
         domain: redacted,
         cache_stats: counters.cache,
         lfi_counts: json!(counters.lfi),
+        observed: counters.observed,
     })
 }
 
@@ -439,7 +445,8 @@ impl Panel {
                     .users
                     .iter()
                     .find(|user| user.id == id && !user.disabled)?;
-                (held == super::auth::user_credential(user)).then(|| Signed::User(user.clone()))
+                (held == super::auth::user_credential(user))
+                    .then(|| Signed::User(TokenGrant::for_user(user)))
             }
         }
     }
@@ -462,7 +469,7 @@ impl Panel {
                 }
             }
             None => match self.signed(&req) {
-                Some(Signed::User(user)) => Some(TokenGrant::for_user(&user)),
+                Some(Signed::User(grant)) => Some(grant),
                 _ => None,
             },
         };
@@ -543,7 +550,8 @@ impl Panel {
             }
             (
                 _,
-                ["simulation" | "signatures", ..]
+                ["signatures", ..]
+                | ["rules", "test" | "tests" | "sample", ..]
                 | ["domains", _, "api", ..]
                 | ["cluster", "sync" | "preview", ..],
             )
@@ -562,6 +570,8 @@ impl Panel {
             (_, ["under-attack", ..]) => {
                 Box::pin(self.under_attack_route(method, parts, req, peer, grant)).await
             }
+            (_, ["defense", ..]) => Box::pin(self.defense_route(method, parts, req)).await,
+            (_, ["streams", ..]) => Box::pin(self.streams_route(method, parts, req)).await,
             (_, ["xdp", ..]) => Box::pin(self.xdp_route(method, parts, req, peer, grant)).await,
             (_, ["feeds" | "countries" | "asns", ..]) => {
                 Box::pin(self.feeds_route(method, parts, req, peer, grant)).await
@@ -621,12 +631,20 @@ impl Panel {
         let edit = self.context.engine.edit().await;
 
         let before = edit.current();
-        let mut next = (*before).clone();
+        // Boxed, as a copy of it in every future up to the router would overflow the stack.
+        let mut next = Box::new((*before).clone());
         change(&mut next)?;
-        validate_config(&next).map_err(Refusal::unprocessable)?;
-        self.check_managed(&before, &next)?;
+        let held = Arc::clone(&before);
+        let next = tokio::task::spawn_blocking(move || {
+            crate::config_check::check_added_path_rules(&held, &next)?;
+            validate_config(&next).map(|()| next)
+        })
+        .await
+        .map_err(Refusal::internal)?
+        .map_err(Refusal::unprocessable)?;
+        self.check_managed(&before, &next).await?;
 
-        let applied = edit.save(next).await.map_err(Refusal::internal)?;
+        let applied = edit.save(*next).await.map_err(Refusal::internal)?;
         drop(edit);
         self.activity.record_config(&before, &applied, note);
         if let Some(local) = &self.context.local {

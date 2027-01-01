@@ -1,0 +1,16 @@
+multipart/form-data; boundary=b1
+--b1
+Content-Disposition: form-data; name="a"
+
+../../etc/passwd
+--b1
+Content-Disposition: form-data; name="f"; filename="x.txt"
+Content-Type: text/plain
+
+data
+--b1
+Content-Disposition: form-data; name="c"
+Content-Transfer-Encoding: base64
+
+Li4vLi4vZXRj
+--b1--

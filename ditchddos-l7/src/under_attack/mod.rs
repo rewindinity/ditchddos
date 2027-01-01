@@ -1,6 +1,6 @@
 use crate::cluster::files::atomic_write_private;
 use crate::config::{
-    ActiveUnderAttack, ChallengeType, DitchConfig, DomainConfig, UnderAttackConfig,
+    ActiveUnderAttack, ChallengeType, DitchConfig, DomainConfig, Step, UnderAttackConfig,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use foldhash::fast::RandomState;
@@ -350,6 +350,17 @@ struct Inner {
     /// `generation` for the request path, which a watch would read under a lock.
     current_generation: AtomicU64,
     l3_incident: AtomicBool,
+    posture: ArcSwap<Posture>,
+}
+
+/// How far `defense.escalation` lets this node go right now. While it does not enforce, automatic
+/// Under Attack mode reacts to every incident at once, as it did before there were steps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Posture {
+    pub enforcing: bool,
+    pub node: Step,
+    /// Domains above [`Step::Observe`], as configured.
+    pub domains: HashMap<String, Step>,
 }
 
 /// Runtime state, not configuration: it lives in `state/under_attack.json`, which the panel owns
@@ -401,6 +412,7 @@ impl UnderAttack {
                 generation: watch::channel(0).0,
                 current_generation: AtomicU64::new(0),
                 l3_incident: AtomicBool::new(false),
+                posture: ArcSwap::default(),
             }),
         }
     }
@@ -655,6 +667,58 @@ impl UnderAttack {
         }
     }
 
+    /// Wakes the XDP controllers when it changes.
+    pub fn set_posture(&self, posture: Posture) {
+        if **self.inner.posture.load() != posture {
+            self.inner.posture.store(Arc::new(posture));
+            self.inner.bump();
+        }
+    }
+
+    /// Whether an incident of this domain, or of the node, may turn the mode on by itself yet.
+    #[must_use]
+    pub fn allows_auto(&self, domain: Option<&str>) -> bool {
+        let posture = self.inner.posture.load();
+        let step = domain.map_or(posture.node, |domain| {
+            posture.domains.get(domain).copied().unwrap_or_default()
+        });
+        !posture.enforcing || step >= Step::Challenge
+    }
+
+    /// The node's own step, or what stands for it: a domain under attack tightens L3 as well.
+    fn node_reached(&self, step: Step) -> bool {
+        let posture = self.inner.posture.load();
+        if posture.enforcing {
+            posture.node >= step || !self.inner.active.load().is_empty()
+        } else {
+            self.node_active()
+        }
+    }
+
+    /// Whether the XDP limits of `xdp.under_attack` apply.
+    #[must_use]
+    pub fn tightens_limits(&self) -> bool {
+        self.node_reached(Step::Limit)
+    }
+
+    /// Whether every new connection has to prove its address.
+    #[must_use]
+    pub fn proves_connections(&self) -> bool {
+        self.node_reached(Step::Challenge)
+    }
+
+    /// Whether XDP should ban floods sooner than usual.
+    #[must_use]
+    pub fn bans_sooner(&self) -> bool {
+        let posture = self.inner.posture.load();
+        posture.enforcing && posture.node >= Step::Ban
+    }
+
+    /// Changes whenever what [`Self::derive`] makes of the same configuration may change.
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.current_generation.load(Ordering::Acquire)
+    }
+
     /// The configuration requests see: `base` itself while no domain is under attack, otherwise a
     /// copy with each such domain tightened, built once per change.
     #[must_use]
@@ -662,7 +726,13 @@ impl UnderAttack {
         // Read before `active`, which is stored before the bump, so a build is never older than its tag.
         let generation = self.inner.current_generation.load(Ordering::Acquire);
         let active = self.inner.active.load();
-        if active.is_empty() {
+        let posture = self.inner.posture.load();
+        let steps = if posture.enforcing {
+            &posture.domains
+        } else {
+            &HashMap::new()
+        };
+        if active.is_empty() && steps.is_empty() {
             return Arc::clone(base);
         }
         let fresh = |derived: &Derived| {
@@ -688,8 +758,14 @@ impl UnderAttack {
         let mut config = (**base).clone();
         let global = config.under_attack.clone();
         for domain in &mut config.domains {
+            let step = steps.get(&domain.domain).copied().unwrap_or_default();
             if let Some(activation) = active.get(&domain.domain) {
                 tighten(domain, &global, activation);
+            } else if step >= Step::Limit {
+                limit(domain, &global);
+            }
+            if step >= Step::Ban {
+                ban_sooner(domain, &global);
             }
         }
         let config = Arc::new(config);
@@ -707,6 +783,52 @@ pub fn settings_for(config: &DitchConfig, domain: &DomainConfig) -> UnderAttackC
     domain.waf.under_attack.resolve(&config.under_attack)
 }
 
+/// Lowers the rate limits alone, which no visitor within them notices.
+fn limit(domain: &mut DomainConfig, global: &UnderAttackConfig) {
+    let factor = domain.waf.under_attack.resolve(global).rate_limit_factor;
+    let rate = &mut domain.waf.rate_limit;
+    rate.soft_limit_requests = factor.scale(rate.soft_limit_requests);
+    rate.hard_limit_requests = factor.scale(rate.hard_limit_requests);
+    for rule in &mut rate.path_rules {
+        rule.soft_limit_requests = factor.scale(rule.soft_limit_requests);
+        rule.hard_limit_requests = factor.scale(rule.hard_limit_requests);
+    }
+}
+
+/// Brings the limit that bans down again, but never below the one that only slows a client, and
+/// takes fewer unsolved challenges for an answer.
+fn ban_sooner(domain: &mut DomainConfig, global: &UnderAttackConfig) {
+    let settings = domain.waf.under_attack.resolve(global);
+    let factor = settings.rate_limit_factor;
+    let rate = &mut domain.waf.rate_limit;
+    rate.hard_limit_requests = factor
+        .scale(rate.hard_limit_requests)
+        .max(rate.soft_limit_requests.min(rate.hard_limit_requests));
+    for rule in &mut rate.path_rules {
+        rule.hard_limit_requests = factor
+            .scale(rule.hard_limit_requests)
+            .max(rule.soft_limit_requests.min(rule.hard_limit_requests));
+    }
+    domain.waf.under_attack.unsolved_challenges = Some(settings.unsolved_challenges.div_ceil(2));
+}
+
+/// The configuration as it would be with the mode on for one domain, for the rule test.
+pub(crate) fn as_if_on(base: &DitchConfig, domain: usize, now: u64) -> DitchConfig {
+    let mut config = base.clone();
+    let global = config.under_attack.clone();
+    if let Some(domain) = config.domains.get_mut(domain) {
+        let activation = Activation {
+            source: Source::Manual,
+            since: now,
+            until: None,
+            incident: None,
+            all_domains: false,
+        };
+        tighten(domain, &global, &activation);
+    }
+    config
+}
+
 fn tighten(domain: &mut DomainConfig, global: &UnderAttackConfig, activation: &Activation) {
     let settings = domain.waf.under_attack.resolve(global);
     let challenge = &mut domain.challenge;
@@ -720,15 +842,7 @@ fn tighten(domain: &mut DomainConfig, global: &UnderAttackConfig, activation: &A
         challenge.clearance_cookie_ttl_secs = settings.clearance_ttl_secs;
     }
 
-    let factor = settings.rate_limit_factor;
-    let rate = &mut domain.waf.rate_limit;
-    rate.soft_limit_requests = factor.scale(rate.soft_limit_requests);
-    rate.hard_limit_requests = factor.scale(rate.hard_limit_requests);
-    for rule in &mut rate.path_rules {
-        rule.soft_limit_requests = factor.scale(rule.soft_limit_requests);
-        rule.hard_limit_requests = factor.scale(rule.hard_limit_requests);
-    }
-
+    limit(domain, global);
     domain.optimization.cache.serve_stale = domain
         .optimization
         .cache

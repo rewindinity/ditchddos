@@ -35,14 +35,42 @@ pub struct RequestPath<'a> {
 impl<'a> RequestPath<'a> {
     #[must_use]
     pub fn parse(uri: &'a Uri) -> Self {
-        let raw = uri.path();
         let query_traversal = uri.query().is_some_and(query_has_traversal);
+        let ResolvedPath {
+            normalized,
+            traversal: path_traversal,
+            over_encoded,
+        } = ResolvedPath::of(uri);
+        Self {
+            normalized,
+            traversal: path_traversal || query_traversal,
+            path_traversal,
+            query_traversal,
+            over_encoded,
+        }
+    }
+}
+
+/// [`RequestPath::normalized`] alone, for callers that have no use for the query, which
+/// [`RequestPath::parse`] decodes.
+pub(crate) fn normalized_path(uri: &Uri) -> Cow<'_, str> {
+    ResolvedPath::of(uri).normalized
+}
+
+/// What [`RequestPath`] says about the path, without a look at the query.
+pub(crate) struct ResolvedPath<'a> {
+    pub(crate) normalized: Cow<'a, str>,
+    pub(crate) traversal: bool,
+    pub(crate) over_encoded: bool,
+}
+
+impl<'a> ResolvedPath<'a> {
+    pub(crate) fn of(uri: &'a Uri) -> Self {
+        let raw = uri.path();
         if is_canonical(raw) || !raw.starts_with('/') {
             return Self {
                 normalized: Cow::Borrowed(raw),
-                traversal: query_traversal,
-                path_traversal: false,
-                query_traversal,
+                traversal: false,
                 over_encoded: false,
             };
         }
@@ -51,13 +79,13 @@ impl<'a> RequestPath<'a> {
         let over_encoded = percent_decoded_once(&decoded, Leniency::Strict).is_some();
         let decoded = String::from_utf8_lossy(&decoded);
 
-        let mut path_traversal = false;
+        let mut traversal = false;
         let mut segments: Vec<&str> = Vec::new();
         for segment in decoded.split(['/', '\\']) {
             match canonical_segment(segment) {
                 "" | "." => {}
                 ".." => {
-                    path_traversal = true;
+                    traversal = true;
                     segments.pop();
                 }
                 segment => segments.push(segment),
@@ -75,9 +103,7 @@ impl<'a> RequestPath<'a> {
 
         Self {
             normalized: Cow::Owned(normalized),
-            traversal: path_traversal || query_traversal,
-            path_traversal,
-            query_traversal,
+            traversal,
             over_encoded,
         }
     }
@@ -128,6 +154,14 @@ pub(super) fn is_sensitive_segment(segment: &str) -> bool {
     })
 }
 
+/// How [`PathMatcher::Prefix`] compares, for a prefix without its trailing `*`.
+pub(crate) fn prefix_matches(prefix: &str, path: &str) -> bool {
+    path.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        || path.eq_ignore_ascii_case(prefix.trim_end_matches('/'))
+}
+
 pub(crate) enum PathMatcher {
     Exact(String),
     Prefix(String),
@@ -145,6 +179,21 @@ impl PathMatcher {
         })
     }
 
+    /// The memory this pattern may take once compiled, up to a power of two apart, or `None` when
+    /// it is over what a new rule may use.
+    pub(crate) fn cost(match_type: &PathMatchType, pattern: &str) -> Option<usize> {
+        if *match_type != PathMatchType::Regex {
+            return Some(pattern.len());
+        }
+        [1 << 16, 1 << 18, 1 << 20].into_iter().find(|limit| {
+            RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .size_limit(*limit)
+                .build()
+                .is_ok()
+        })
+    }
+
     /// Ignores case, because Express, ASP.NET, and Windows file systems serve `/ADMIN` as `/admin`.
     /// `/admin/*` must cover `/admin` too, or the page it protects stays reachable without the slash.
     pub(crate) fn matches(&self, path: &str) -> bool {
@@ -153,12 +202,7 @@ impl PathMatcher {
                 path.eq_ignore_ascii_case(exact)
                     || path.trim_end_matches('/').eq_ignore_ascii_case(exact)
             }
-            Self::Prefix(prefix) => {
-                path.as_bytes()
-                    .get(..prefix.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-                    || path.eq_ignore_ascii_case(prefix.trim_end_matches('/'))
-            }
+            Self::Prefix(prefix) => prefix_matches(prefix, path),
             Self::Regex(regex) => regex.is_match(path),
         }
     }

@@ -1,9 +1,13 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use ditchddos_l7::config::DomainConfig;
-use ditchddos_l7::optimization::cache::{CacheKey, CacheRules, CacheVariant, match_cache_rule};
-use http::Method;
+use ditchddos_l7::optimization::cache::{
+    CacheKey, CacheRules, CacheVariant, CachedResponse, ResponseCache, match_cache_rule,
+};
 use http::header::{COOKIE, HeaderMap, HeaderValue};
+use http::{Method, StatusCode};
 use std::hint::black_box;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn domain() -> DomainConfig {
     serde_json::from_value(serde_json::json!({
@@ -110,5 +114,48 @@ fn keys(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, rules, keys);
+fn hits(c: &mut Criterion) {
+    const MAX_BYTES: u64 = 64 << 20;
+    let cache = ResponseCache::new(MAX_BYTES);
+    let plain = Default::default();
+    let headers = HeaderMap::new();
+    let key = |query: Option<&str>| {
+        CacheKey::build_with_origin(
+            "example.com".into(),
+            "example.com",
+            "/assets/app.3f9c2d.js",
+            query,
+            &headers,
+            &plain,
+            true,
+            "example.com",
+            CacheVariant::Identity,
+        )
+    };
+    for version in 0..1000 {
+        let entry = CachedResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: "body".into(),
+            raw_body: None,
+            ttl: Duration::from_secs(3600),
+            store_ttl: Duration::from_secs(3600),
+            created_at: Instant::now(),
+            tags: Vec::new(),
+            rule_id: "static".to_owned(),
+        };
+        cache.insert(
+            key(Some(&format!("v={version}"))),
+            Arc::new(entry),
+            MAX_BYTES,
+        );
+    }
+    cache.run_pending_tasks();
+    assert!(cache.get(&key(Some("v=3")), MAX_BYTES).is_some());
+    c.bench_function("cache_key_and_hit", |b| {
+        b.iter(|| cache.get(&key(black_box(Some("v=3"))), MAX_BYTES));
+    });
+}
+
+criterion_group!(benches, rules, keys, hits);
 criterion_main!(benches);

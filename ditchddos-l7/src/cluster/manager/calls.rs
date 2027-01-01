@@ -10,7 +10,7 @@ use crate::tls::RenewalStatus;
 use crate::waf::BanPreset;
 use crate::xdp::BanList;
 use bytes::Bytes;
-use futures_util::future::join_all;
+use futures_util::future::{BoxFuture, join_all};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::IpAddr;
@@ -134,29 +134,38 @@ impl ClusterManager {
         Some(result.await)
     }
 
-    pub async fn simulation(&self, url: &str) -> Result<crate::simulation::Status, String> {
-        self.on_node(
-            url,
-            |client, node| async move { client.simulation(&node).await },
-        )
-        .await
-    }
-
-    pub async fn start_simulation(
+    pub async fn act_on_defense(
         &self,
         url: &str,
-        request: &crate::simulation::RemoteRequest,
-    ) -> Result<(), String> {
+        request: &crate::cluster::DefenseRequest,
+    ) -> Result<crate::defense::mitigation::Mitigation, String> {
         let body = Bytes::from(serde_json::to_vec(request).map_err(|err| err.to_string())?);
         self.on_node(url, |client, node| async move {
-            client.start_simulation(&node, body).await
+            client.act_on_defense(&node, body).await
         })
         .await
     }
 
-    pub async fn abort_simulation(&self, url: &str) -> Result<bool, String> {
+    pub(super) async fn shared_bans(
+        &self,
+        url: &str,
+        epoch: u64,
+        after: u64,
+    ) -> Result<crate::defense::shared_bans::Outgoing, String> {
         self.on_node(url, |client, node| async move {
-            client.abort_simulation(&node).await
+            client.shared_bans(&node, epoch, after).await
+        })
+        .await
+    }
+
+    pub(super) async fn share_bans(
+        &self,
+        url: &str,
+        bans: &[crate::defense::shared_bans::SharedBan],
+    ) -> Result<crate::defense::shared_bans::Accepted, String> {
+        let body = Bytes::from(serde_json::to_vec(bans).map_err(|err| err.to_string())?);
+        self.on_node(url, |client, node| async move {
+            client.share_bans(&node, body).await
         })
         .await
     }
@@ -219,6 +228,19 @@ impl ClusterManager {
             let domain = Arc::clone(&domain);
             let filter = Arc::clone(&filter);
             async move { client.connections(&node, &domain, &filter).await }
+        })
+        .await
+    }
+
+    /// Runs what each node kept of its traffic through the proposed rules.
+    pub(crate) async fn replay(
+        &self,
+        request: &crate::replay::ReplayRequest,
+    ) -> Vec<NodeReply<crate::replay::ReplayReport>> {
+        let body = bytes::Bytes::from(serde_json::to_vec(request).unwrap_or_default());
+        self.on_every_node(move |client, node| {
+            let body = body.clone();
+            async move { client.replay(&node, body).await }
         })
         .await
     }
@@ -286,13 +308,28 @@ impl ClusterManager {
                     Ok(node) => client.put_api_key(&node, &change).await,
                     Err(err) => Err(err),
                 };
-                NodeReply {
-                    url: url.clone(),
-                    result: result.map_err(|err| err.to_string()),
-                }
+                (url, result)
             }
         });
         let pushed = join_all(pushes).await;
+        // A node whose reply got lost may have switched as well.
+        let maybe_switched: Vec<&String> = pushed
+            .iter()
+            .filter(|(_, result)| {
+                matches!(
+                    result,
+                    Ok(()) | Err(ClusterError::Timeout | ClusterError::Protocol(_))
+                )
+            })
+            .map(|(url, _)| *url)
+            .collect();
+        let pushed: Vec<NodeReply<()>> = pushed
+            .iter()
+            .map(|(url, result)| NodeReply {
+                url: (*url).clone(),
+                result: result.as_ref().copied().map_err(ToString::to_string),
+            })
+            .collect();
         if pushed.iter().all(|reply| reply.result.is_ok()) {
             // From the configuration as it is now: other edits may have landed during the pushes.
             let edit = self.inner.engine.edit().await;
@@ -305,8 +342,10 @@ impl ClusterManager {
             if let Some(own) = own {
                 next.cluster.api_key = Some(own);
             }
-            let switched = edit.save(next).await.is_ok();
-            return (pushed, switched);
+            match edit.save(next).await {
+                Ok(_) => return (pushed, true),
+                Err(err) => warn!(%err, "Cannot save the new cluster API keys"),
+            }
         }
 
         let mut with_new_keys = (*config).clone();
@@ -320,19 +359,19 @@ impl ClusterManager {
         }
         if let Ok(client) = ClusterClient::from_config(&with_new_keys, self.inner.layout.base_dir())
         {
-            for reply in pushed.iter().filter(|reply| reply.result.is_ok()) {
-                let Some(old) = config.cluster.key_for(&reply.url) else {
+            for url in maybe_switched {
+                let Some(old) = config.cluster.key_for(url) else {
                     continue;
                 };
                 let back = ApiKeyChange {
                     api_key: old.to_owned(),
                 };
-                let restored = match NodeAddress::parse(&reply.url) {
+                let restored = match NodeAddress::parse(url) {
                     Ok(node) => client.put_api_key(&node, &back).await,
                     Err(err) => Err(err),
                 };
                 if let Err(err) = restored {
-                    warn!(url = reply.url, %err, "A node kept its new API key after an aborted rotation");
+                    warn!(url, %err, "A node may have kept its new API key after an aborted rotation");
                 }
             }
         }
@@ -370,7 +409,13 @@ impl ClusterManager {
     /// refuses the first step puts everything back. Nodes that cannot take part (unreachable,
     /// before v0.0.5, or with certificates of their own) stop it unless `force`; they then need a
     /// new join command.
-    pub async fn rotate_ca(&self, force: bool) -> CaRotation {
+    ///
+    /// Boxed for the reason given at [`crate::PanelServer::start_with_options`].
+    pub fn rotate_ca(&self, force: bool) -> BoxFuture<'_, CaRotation> {
+        Box::pin(self.switch_ca(force))
+    }
+
+    async fn switch_ca(&self, force: bool) -> CaRotation {
         use crate::setup::cluster_ca;
         let config = self.inner.engine.snapshot();
         let base = self.inner.layout.base_dir().to_path_buf();
@@ -686,15 +731,10 @@ mod tests {
         let manager = ClusterManager::new(engine, layout);
         let unknown = "http://127.0.0.2:1";
 
-        assert_eq!(
-            manager.simulation(unknown).await.err().as_deref(),
-            Some("no such worker")
-        );
         assert!(manager.set_node_limits(unknown, None).await.is_none());
         assert!(manager.feed_history(unknown, "tor").await.is_none());
 
         let known = "http://127.0.0.1:1";
-        let simulation = manager.simulation(known).await.expect_err("unreachable");
         let limits = manager
             .set_node_limits(known, None)
             .await
@@ -706,9 +746,9 @@ mod tests {
             .expect("a configured worker")
             .expect_err("unreachable");
         assert!(
-            simulation.starts_with("could not connect to the node: "),
-            "{simulation}"
+            limits.starts_with("could not connect to the node: "),
+            "{limits}"
         );
-        assert_eq!((&limits, &history), (&simulation, &simulation));
+        assert_eq!(limits, history);
     }
 }

@@ -110,7 +110,7 @@ export async function render(root, { domain: name }) {
     title: t("Caching"),
     intro: t("What is cached and for how long, and how uptime monitors are answered without reaching the backend."),
     build: (view, touch) => [
-      optimizationSection(view, touch),
+      ...optimizationSection(view, touch),
       uptimeSection(view.domain, touch),
     ],
   });

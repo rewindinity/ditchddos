@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
-const SELF_SIGNED_DIR: &str = "panel-tls";
+pub(crate) const SELF_SIGNED_DIR: &str = "panel-tls";
 const SELF_SIGNED_VALID_DAYS: i64 = 365;
 const SELF_SIGNED_RENEW_DAYS: i64 = 30;
 const DAY_SECS: i64 = 86_400;
@@ -248,6 +248,7 @@ impl PanelTls {
             .map_err(|err| err.to_string())?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         let mut transport = quinn::TransportConfig::default();
+        crate::server::quic::bound_memory(&mut transport);
         transport
             .max_concurrent_bidi_streams(quinn::VarInt::from_u32(
                 crate::server::admin::H2_MAX_STREAMS,
@@ -264,16 +265,12 @@ impl PanelTls {
     fn apply(&self, config: &DitchConfig, tls: &PanelTlsConfig) -> Result<(), String> {
         let base = self.layout.base_dir();
         let replacement = match tls {
-            PanelTlsConfig::Custom(pair) => {
-                self.resolver.acme.store(None);
-                load_certified_key_from_pem_files(
-                    &base.join(&pair.cert_path),
-                    &base.join(&pair.key_path),
-                )
-                .map_err(|err| err.to_string())?
-            }
+            PanelTlsConfig::Custom(pair) => load_certified_key_from_pem_files(
+                &base.join(&pair.cert_path),
+                &base.join(&pair.key_path),
+            )
+            .map_err(|err| err.to_string())?,
             PanelTlsConfig::SelfSigned => {
-                self.resolver.acme.store(None);
                 self.self_signed(&self_signed_names(config, self.bind, None))?
             }
             PanelTlsConfig::Acme { domain } => {
@@ -288,6 +285,10 @@ impl PanelTls {
                 self.self_signed(&self_signed_names(config, self.bind, Some(&domain)))?
             }
         };
+        // Only once the replacement is loaded: until then the certificate in use keeps serving.
+        if !matches!(tls, PanelTlsConfig::Acme { .. }) {
+            self.resolver.acme.store(None);
+        }
         let unchanged =
             self.resolver.current.load().as_ref().is_some_and(|held| {
                 held.end_entity_cert().ok() == replacement.end_entity_cert().ok()

@@ -4,7 +4,7 @@
 use ditchddos_l7::bans::{BanScope, ManualBan, ManualBans};
 use ditchddos_l7::challenge::unix_now;
 use ditchddos_l7::config::{
-    DomainConfig, MonitorVerifyMode, SynProxyMode, XdpConfig, XdpLimitsConfig,
+    DomainConfig, MonitorVerifyMode, Step, SynProxyMode, XdpConfig, XdpLimitsConfig,
 };
 use ditchddos_l7::xdp::CIDR_SET_MANAGED;
 use ditchddos_l7::xdp::quic::QuicCidKeys;
@@ -15,7 +15,7 @@ use ditchddos_l7::xdp::{
     PRESET_MANUAL_BLOCK, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD,
     PRESET_TLS_ANOMALY, STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED,
 };
-use ditchddos_l7::xdp::{QuicCell, SynProxyController};
+use ditchddos_l7::xdp::{QuicCell, StageController, SynProxyController};
 use ditchddos_l7::{
     BanPreset, BanRequest, BanSink, CidrRule, ConfigEngine, DirectoryLayout, IpSetManager,
     OperatingMode, SyncReport, XdpControl, XdpError, XdpManager, XdpMaps,
@@ -127,6 +127,24 @@ fn an_ipv6_ban_covers_the_client_prefix_that_xdp_masks_to() {
         "any address of the network lifts it"
     );
     assert_eq!(maps.live_ban(ip("2001:db8:1:2::1")), None);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+fn unbanning_an_ipv6_address_lifts_its_own_ban_and_that_of_its_network() {
+    let maps = maps();
+    let single = ip("2001:db8:1:2::77");
+    ban(&maps, "2001:db8:1:2::77", LIVE, BanPreset::Manual);
+    maps.ban_for_rule(
+        BanRequest {
+            ip: ip("2001:db8:1:2::1"),
+            duration: LIVE,
+            preset: BanPreset::RateLimit,
+        },
+        "rate-limit:hard",
+    );
+    assert!(maps.unban(single));
+    assert_eq!(maps.live_ban(single), None, "neither ban may outlive it");
 }
 
 #[test]
@@ -773,6 +791,46 @@ async fn configured_limits_reach_the_map_and_win_over_a_later_cli_change() {
 
 #[tokio::test]
 #[ignore = "needs CAP_BPF and pinned maps"]
+async fn limits_the_cli_set_return_once_the_attack_is_over() {
+    let mut node = Node::start().await;
+    let attack = ditchddos_l7::under_attack::UnderAttack::in_memory();
+    node.manager = node.manager.with_under_attack(attack.clone());
+    let posture = |node| ditchddos_l7::under_attack::Posture {
+        enforcing: true,
+        node,
+        ..Default::default()
+    };
+    let held = |maps: &XdpMaps| {
+        let guard = maps.guard().expect("guard").expect("guard map");
+        (maps.limits().expect("limits"), guard)
+    };
+    node.manager.sync_limits().expect("no attack yet");
+    let before = held(&node.maps);
+
+    attack.set_posture(posture(Step::Ban));
+    node.manager.sync_limits().expect("ban sooner");
+    node.manager.sync_limits().expect("only once");
+    assert_eq!(
+        held(&node.maps).1.ban_after,
+        before.1.ban_after.div_ceil(4),
+        "the ban step works without xdp.limits"
+    );
+
+    node.configure(|xdp| {
+        xdp.under_attack.limits =
+            Some(serde_json::from_value(serde_json::json!({"syn_pps": 7})).expect("limits"));
+    });
+    attack.set_posture(posture(Step::Limit));
+    node.manager.sync_limits().expect("tighten");
+    assert_eq!(held(&node.maps).0.syn_pps, 7);
+
+    attack.set_posture(posture(Step::Observe));
+    node.manager.sync_limits().expect("calm");
+    assert_eq!(held(&node.maps), before);
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
 async fn the_last_sync_is_reported_set_by_set() {
     let node = Node::start().await;
     node.write_country("CN", "203.0.113.0/24\n0.0.0.0/1\n");
@@ -928,7 +986,8 @@ fn l7_reads_live_bans_and_whether_xdp_drops_them() {
     ban(&maps, "192.0.2.31", Duration::ZERO, BanPreset::DitchDdos);
     let enforced = maps.bans(LISTED).enforced;
 
-    assert_eq!(maps.is_enforcing(), enforced);
+    assert_eq!(maps.is_filtering(), enforced);
+    assert!(enforced || !maps.is_enforcing());
     assert_eq!(maps.live_ban(ip("192.0.2.30")), Some(BanPreset::RateLimit));
     assert_eq!(
         maps.live_ban(ip("::ffff:192.0.2.30")),
@@ -1585,33 +1644,131 @@ async fn a_capture_reads_dropped_packets_from_the_ring() {
 
 #[test]
 #[ignore = "needs CAP_BPF and the program pinned by ditchddos-xdp attach"]
-fn the_self_test_runs_crafted_packets_through_the_live_program() {
-    use ditchddos_l7::xdp::selftest::{self, Targets};
+fn a_crafted_connection_attempt_gets_the_answer_of_the_live_program() {
+    use ditchddos_l7::xdp::probe;
 
     let dir = pin_dir();
     assert!(
-        selftest::available(&dir),
+        probe::available(&dir),
         "the program and its scratch map are pinned"
     );
-    let results = selftest::run(&dir, Targets::default()).expect("self-test");
-    for case in &results {
-        eprintln!("{case:?}");
-    }
-    let by_name = |name: &str| {
-        results
-            .iter()
-            .find(|case| case.name == name)
-            .expect(name)
-            .clone()
+    let ask = |from: &str, to: &str| {
+        probe::connect(&dir, from.parse().expect("from"), to.parse().expect("to"))
+            .expect("test run")
+            .expect("one address family")
     };
-    assert_eq!(results.len(), 8);
-    assert!(results.iter().all(|case| case.verdict != "aborted"));
-    let xmas = by_name("xmas");
-    assert_eq!(
-        (xmas.verdict.as_str(), xmas.counter.as_str()),
-        ("drop", "l4_anomaly"),
-        "{xmas:?}"
+    let maps = XdpMaps::open(&dir).expect("maps");
+    for (client, server) in [
+        ("192.0.2.77", "198.51.100.1:443"),
+        ("2001:db8:77::1", "[2001:db8:1::1]:443"),
+    ] {
+        let from = std::net::SocketAddr::new(ip(client), 40_000).to_string();
+        let before = ask(&from, server);
+        assert!(matches!(before.verdict, "pass" | "tx"), "{before:?}");
+        maps.ban(BanRequest {
+            ip: ip(client),
+            duration: Duration::from_secs(60),
+            preset: BanPreset::Manual,
+        });
+        let banned = ask(&from, server);
+        assert_eq!(
+            (banned.verdict, banned.counter.as_str()),
+            ("drop", "manual")
+        );
+        assert!(maps.unban(ip(client)));
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and the program pinned by ditchddos-xdp attach"]
+fn destinations_are_counted_only_while_asked_for() {
+    let dir = pin_dir();
+    let maps = XdpMaps::open(&dir).expect("maps");
+    assert!(maps.counts_destinations(), "the map is pinned");
+    let server = "198.51.100.77";
+    let packets = || {
+        ditchddos_l7::xdp::probe::connect(
+            &dir,
+            "192.0.2.78:40000".parse().expect("from"),
+            format!("{server}:443").parse().expect("to"),
+        )
+        .expect("test run");
+        let seen = maps.destinations().expect("read").expect("counted");
+        seen.get(&ip(server)).map_or(0, |totals| totals.packets)
+    };
+    assert_eq!(packets(), 0);
+    assert!(maps.count_destinations(true).expect("switch on"));
+    assert_eq!((packets(), packets()), (1, 2));
+    assert!(maps.count_destinations(false).expect("switch off"));
+    assert_eq!(packets(), 2);
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn targets_and_tcp_state_follow_the_config_and_are_handed_back() {
+    let node = Node::start().await;
+    let stages = StageController::new(
+        Arc::clone(&node.maps),
+        node.engine.clone(),
+        node.ip_sets.clone(),
+        ditchddos_l7::under_attack::UnderAttack::in_memory(),
     );
-    let syn = by_name("syn_flood");
-    assert!(matches!(syn.verdict.as_str(), "drop" | "tx"), "{syn:?}");
+    let status = || {
+        node.maps
+            .shield_status()
+            .expect("status")
+            .expect("the maps of this ditchddos-l3")
+    };
+    let names = || -> Vec<String> {
+        let targets = status().targets;
+        targets.into_iter().map(|target| target.name).collect()
+    };
+    let state = |mode: &str, learn: u64| {
+        serde_json::from_value(serde_json::json!({"mode": mode, "learn_secs": learn}))
+            .expect("tcp state")
+    };
+
+    node.configure(|xdp| {
+        xdp.targets = Some(
+            serde_json::from_value(serde_json::json!([
+                {"name": "game", "matches": [
+                    {"network": "192.0.2.10", "proto": "udp", "ports": ["27015-27020"]},
+                    {"network": "2001:db8:77::/64"}
+                ], "deny": {"networks": ["198.51.100.0/24"]}},
+                {"name": "web", "matches": [{"network": "192.0.2.10", "proto": "tcp"}]}
+            ]))
+            .expect("targets"),
+        );
+        xdp.services = Some(
+            serde_json::from_value(serde_json::json!({"entries": [
+                {"service": "source", "ports": ["27015-27020"]}
+            ]}))
+            .expect("services"),
+        );
+        xdp.tcp_state = Some(state("on", 0));
+    });
+    stages.sync().expect("sync");
+    stages.sync().expect("nothing left to write");
+    assert_eq!(names(), ["game", "web"]);
+    assert_eq!(status().tcp_state, "on");
+
+    node.configure(|xdp| {
+        xdp.targets.as_mut().expect("targets").remove(0);
+        xdp.tcp_state = Some(state("off", 0));
+    });
+    stages.sync().expect("sync a change");
+    assert_eq!(names(), ["web"]);
+    assert_eq!(status().tcp_state, "off");
+
+    node.configure(|xdp| xdp.tcp_state = Some(state("on", 300)));
+    stages.sync().expect("sync the learning state");
+    assert_eq!(status().tcp_state, "observe", "it learns before it drops");
+
+    node.configure(|xdp| {
+        xdp.targets = None;
+        xdp.services = None;
+        xdp.tcp_state = None;
+    });
+    stages.sync().expect("hand back");
+    assert_eq!(status().tcp_state, "off");
 }

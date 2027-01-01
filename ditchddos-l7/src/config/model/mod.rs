@@ -102,14 +102,29 @@ pub struct DitchConfig {
     pub under_attack: super::UnderAttackConfig,
     pub threats: super::ThreatsConfig,
     pub scan_protection: ScanProtectionConfig,
+    #[serde(skip_serializing_if = "super::AdaptiveConfig::is_default")]
+    pub adaptive: super::AdaptiveConfig,
+    #[serde(skip_serializing_if = "super::PentestGuardConfig::is_default")]
+    pub pentest_guard: super::PentestGuardConfig,
+    #[serde(skip_serializing_if = "super::RepeatBansConfig::is_default")]
+    pub repeat_bans: super::RepeatBansConfig,
+    #[serde(skip_serializing_if = "super::DefenseConfig::is_default")]
+    pub defense: super::DefenseConfig,
+    #[serde(skip_serializing_if = "super::HaConfig::is_default")]
+    pub ha: super::HaConfig,
+    #[serde(skip_serializing_if = "super::TrafficSampleConfig::is_default")]
+    pub traffic_sample: super::TrafficSampleConfig,
     /// Of challenge and error pages: `auto` follows the visitor's `Accept-Language`. A domain may
     /// set `challenge.page_language`.
     pub page_language: String,
     /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
     pub ja4_tool_fingerprints: Vec<String>,
-    /// Lets feeds, User-Agent sources, ntfy and SMTP reach loopback, private and link-local
+    /// Lets feeds, OpenID providers, ntfy and SMTP reach loopback, private and link-local
     /// addresses. Only `config.json` sets it, since API tokens for those areas may pick the URLs.
     pub allow_private_outbound: bool,
+    /// TCP and UDP services passed on to a backend.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub streams: Vec<super::StreamConfig>,
     pub domains: Vec<DomainConfig>,
 }
 
@@ -154,6 +169,12 @@ impl DitchConfig {
                 ..self.ipv6
             },
             reports: local.reports.clone(),
+            defense: super::DefenseConfig {
+                link: local.defense.link.clone(),
+                upstream: local.defense.upstream.clone(),
+                ..self.defense
+            },
+            ha: local.ha.clone(),
             event_export: local.event_export.clone(),
             xdp: XdpConfig {
                 bpf_pin_dir: local.xdp.bpf_pin_dir.clone(),
@@ -169,6 +190,7 @@ impl DitchConfig {
                 matrix: local.notifications.matrix.clone(),
                 generic_webhooks: local.notifications.generic_webhooks.clone(),
                 language: local.notifications.language.clone(),
+                blocked_share: local.notifications.blocked_share,
                 ..self.notifications
             },
             ..self
@@ -236,9 +258,16 @@ impl Default for DitchConfig {
             under_attack: super::UnderAttackConfig::default(),
             threats: super::ThreatsConfig::default(),
             scan_protection: ScanProtectionConfig::default(),
+            adaptive: super::AdaptiveConfig::default(),
+            pentest_guard: super::PentestGuardConfig::default(),
+            repeat_bans: super::RepeatBansConfig::default(),
+            ha: super::HaConfig::default(),
+            traffic_sample: super::TrafficSampleConfig::default(),
+            defense: super::DefenseConfig::default(),
             page_language: crate::i18n::AUTO.to_owned(),
             ja4_tool_fingerprints: Vec::new(),
             allow_private_outbound: false,
+            streams: Vec::new(),
             domains: Vec::new(),
         }
     }

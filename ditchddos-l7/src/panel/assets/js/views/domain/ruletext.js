@@ -2,15 +2,19 @@
 // domain or panel can be pasted into another:
 //
 //   # Rule name
+//   OBSERVE IF header["x-api-key"] == "" THEN block
 //   IF country not in ["PL", "DE"] AND NOT (user_agent contains "curl/") THEN block ELSE allow
 //
-// A `# name` line names the rule after it. Values are JSON strings; a plain word such as PL or
+// OBSERVE only counts what the rule would stop. A `# name` line names the rule after it. Values are JSON strings; a plain word such as PL or
 // AS16509 may go without quotes. Pasting also takes the JSON of config.json: one rule, a list of
 // them, or a domain's `waf` with `expression_rules`.
 
 export const RULE_FIELDS = [
   "client_ip", "ip_set", "asn", "country", "source", "agent_set", "user_agent", "uri_path", "suspect", "referer", "referer_host",
+  "method", "host", "http_version", "header", "cookie", "query", "ja4", "http2_fingerprint",
 ];
+// Fields that look at one named header, cookie or query parameter, written `header["x-api-key"]`.
+export const NAMED_FIELDS = new Set(["header", "cookie", "query"]);
 export const RULE_ACTIONS = ["allow", "pass", "block", "challenge"];
 
 const OPS = [
@@ -30,7 +34,8 @@ const quote = (value) => JSON.stringify(value);
 function matchText(item) {
   const op = OPS.find(([key]) => key === item.op)?.[1] ?? item.op;
   const value = isList(item.op) ? `[${(item.values ?? []).map(quote).join(", ")}]` : quote(item.value ?? "");
-  return `${item.field} ${op} ${value}`;
+  const field = item.name ? `${item.field}[${quote(item.name)}]` : item.field;
+  return `${field} ${op} ${value}`;
 }
 
 export function conditionText(when) {
@@ -48,7 +53,7 @@ export function conditionText(when) {
 }
 
 export function ruleText(rule) {
-  return `IF ${conditionText(rule.when)} THEN ${rule.then}${rule.else ? ` ELSE ${rule.else}` : ""}`;
+  return `${rule.observe ? "OBSERVE " : ""}IF ${conditionText(rule.when)} THEN ${rule.then}${rule.else ? ` ELSE ${rule.else}` : ""}`;
 }
 
 export function rulesText(rules) {
@@ -128,6 +133,15 @@ function parseRuleLine(text, line) {
     }
     at += 1;
     const field = fieldToken.value.toLowerCase();
+    const subject = { type: "match", field };
+    if (NAMED_FIELDS.has(field)) {
+      if (isSymbol(peek(), "[")) {
+        at += 1;
+        subject.name = value();
+        if (!isSymbol(peek(), "]")) fail(`expected ], found ${shown(peek())}`);
+        at += 1;
+      } else if (field !== "query") fail(`${field} needs a name, such as ${field}["name"]`);
+    }
     let op;
     const token = peek();
     if (isSymbol(token, "==")) op = "eq";
@@ -141,7 +155,7 @@ function parseRuleLine(text, line) {
     }
     if (!op) fail(`expected an operator (==, !=, in, not in, contains, starts_with, ends_with, matches), found ${shown(token)}`);
     at += 1;
-    if (!isList(op)) return { type: "match", field, op, value: value() };
+    if (!isList(op)) return { ...subject, op, value: value() };
     if (!isSymbol(peek(), "[")) fail(`${op === "in" ? "in" : "not in"} takes a list such as ["a", "b"]`);
     at += 1;
     const values = [];
@@ -151,7 +165,7 @@ function parseRuleLine(text, line) {
       else if (!isSymbol(peek(), "]")) fail(`expected , or ], found ${shown(peek())}`);
     }
     at += 1;
-    return { type: "match", field, op, values };
+    return { ...subject, op, values };
   };
 
   let condition;
@@ -191,6 +205,8 @@ function parseRuleLine(text, line) {
     return fail(`expected an action (${RULE_ACTIONS.join(", ")}), found ${shown(token)}`);
   };
 
+  const observe = isWord(peek(), "observe");
+  if (observe) at += 1;
   expectWord("if");
   const when = condition();
   expectWord("then");
@@ -199,6 +215,7 @@ function parseRuleLine(text, line) {
     at += 1;
     rule.else = action();
   }
+  if (observe) rule.observe = true;
   if (peek()) fail(`unexpected ${shown(peek())}`);
   return rule;
 }
@@ -211,6 +228,7 @@ function fromJson(value) {
     }
     const copy = { name: typeof rule.name === "string" ? rule.name : "", enabled: rule.enabled !== false, when: rule.when, then: rule.then };
     if (rule.else) copy.else = rule.else;
+    if (rule.observe === true) copy.observe = true;
     return copy;
   });
 }
@@ -251,7 +269,7 @@ export function parseRules(text) {
     else pending = { text: line, line: index + 1 };
   });
   flush();
-  if (rules.length === 0) throw new RuleSyntaxError("no rule found; a rule starts with IF");
+  if (rules.length === 0) throw new RuleSyntaxError("no rule found; a rule starts with IF or OBSERVE IF");
   return rules;
 }
 

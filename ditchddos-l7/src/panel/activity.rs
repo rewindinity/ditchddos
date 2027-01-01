@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 use tokio_postgres::Client;
 use tracing::warn;
 
-pub(super) const ACTIVITY_FILE: &str = "activity.jsonl";
+pub(crate) const ACTIVITY_FILE: &str = "activity.jsonl";
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_CHANGES: usize = 30;
 const MAX_VALUE_CHARS: usize = 120;
@@ -46,6 +46,11 @@ tokio::task_local! {
     pub(super) static ACTOR: Option<IpAddr>;
     /// The name of the API token the request came with, if it came with one.
     pub(super) static TOKEN: Option<String>;
+}
+
+/// The panel user or API token whose request is being handled, `None` for the administrator.
+pub(super) fn acting_label() -> Option<String> {
+    TOKEN.try_with(Clone::clone).ok().flatten()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,7 +307,7 @@ impl Activity {
     ) {
         let actor = ACTOR.try_with(|actor| *actor).ok().flatten();
         let mut summary = summary.into();
-        if let Ok(Some(token)) = TOKEN.try_with(Clone::clone) {
+        if let Some(token) = acting_label() {
             summary = format!("{summary} ({token})");
         }
         let entry = ActivityEntry {

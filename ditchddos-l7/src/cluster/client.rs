@@ -459,6 +459,21 @@ impl ClusterClient {
             .await
     }
 
+    pub(super) async fn replay(
+        &self,
+        node: &NodeAddress,
+        body: Bytes,
+    ) -> Result<crate::replay::ReplayReport, ClusterError> {
+        self.json(
+            node,
+            Method::POST,
+            "replay",
+            body,
+            crate::replay::CALL_TIMEOUT,
+        )
+        .await
+    }
+
     pub(super) async fn flush_preset(
         &self,
         node: &NodeAddress,
@@ -661,32 +676,33 @@ impl ClusterClient {
             .await
     }
 
-    pub(super) async fn simulation(
-        &self,
-        node: &NodeAddress,
-    ) -> Result<crate::simulation::Status, ClusterError> {
-        self.json(node, Method::GET, "simulation", Bytes::new(), QUERY_TIMEOUT)
-            .await
-    }
-
-    pub(super) async fn start_simulation(
+    pub(super) async fn act_on_defense(
         &self,
         node: &NodeAddress,
         body: Bytes,
-    ) -> Result<(), ClusterError> {
-        self.json(node, Method::POST, "simulation", body, QUERY_TIMEOUT)
+    ) -> Result<crate::defense::mitigation::Mitigation, ClusterError> {
+        self.json(node, Method::POST, "defense", body, QUERY_TIMEOUT)
             .await
     }
 
-    pub(super) async fn abort_simulation(&self, node: &NodeAddress) -> Result<bool, ClusterError> {
-        self.json(
-            node,
-            Method::POST,
-            "simulation/abort",
-            Bytes::new(),
-            QUERY_TIMEOUT,
-        )
-        .await
+    pub(super) async fn shared_bans(
+        &self,
+        node: &NodeAddress,
+        epoch: u64,
+        after: u64,
+    ) -> Result<crate::defense::shared_bans::Outgoing, ClusterError> {
+        let path = format!("shared-bans?epoch={epoch}&after={after}");
+        self.json(node, Method::GET, &path, Bytes::new(), QUERY_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn share_bans(
+        &self,
+        node: &NodeAddress,
+        body: Bytes,
+    ) -> Result<crate::defense::shared_bans::Accepted, ClusterError> {
+        self.json(node, Method::POST, "shared-bans", body, QUERY_TIMEOUT)
+            .await
     }
 
     pub(super) async fn renew_certificate(

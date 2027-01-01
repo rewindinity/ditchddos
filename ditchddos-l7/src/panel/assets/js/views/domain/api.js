@@ -1,6 +1,7 @@
 import { api } from "../../api.js";
 import { clear, el } from "../../dom.js";
 import {
+  durationInput,
   editor,
   field,
   header,
@@ -14,7 +15,9 @@ import {
   toggle,
 } from "../../ui.js";
 import { loadDomain, missing } from "./common.js";
+import { graphqlSection, grpcSection } from "./protocols.js";
 import { t, tn } from "../../i18n.js";
+import { previewButton, saveDomain } from "./impact.js";
 
 const MODES = () => [
   ["off", t("Off")],
@@ -53,10 +56,10 @@ export async function render(root, { domain: name }) {
   const current = name;
   const body = el("div");
   const form = editor(async () => {
-    view = await api.updateDomain(current, view.domain, view.revision);
+    view = await saveDomain(current, view);
     toast(t("Changes saved"));
     draw();
-  });
+  }, previewButton(current, () => view));
 
   async function reload() {
     view = (await loadDomain(current)) ?? view;
@@ -120,7 +123,7 @@ export async function render(root, { domain: name }) {
         })),
         field(t("Issuer"), input(auth.issuer, text("issuer"))),
         field(t("Audience"), input(auth.audience, text("audience"))),
-        field(t("Clock leeway (seconds)"), numberInput(auth.leeway_secs ?? 60, (value) => {
+        field(t("Clock leeway"), durationInput(auth.leeway_secs ?? 60, (value) => {
           auth.leeway_secs = value;
           form.touch();
         })),
@@ -154,7 +157,7 @@ export async function render(root, { domain: name }) {
       };
       fields.append(
         field(t("Requests"), numberInput(limit.requests, set("requests"), { min: 1 })),
-        field(t("Window (seconds)"), numberInput(limit.window_secs, set("window_secs"), { min: 1 })),
+        field(t("Counted over"), durationInput(limit.window_secs, set("window_secs"), { min: 1 })),
         field(t("Callers tracked at once"), numberInput(limit.max_subjects ?? 100000, set("max_subjects"), { min: 1 })),
       );
     }
@@ -229,6 +232,8 @@ export async function render(root, { domain: name }) {
       contractSection(config),
       authSection(config),
       limitSection(config),
+      graphqlSection(view.domain.waf, MODES(), form.touch, draw),
+      grpcSection(view.domain, form.touch, draw),
     );
   }
 

@@ -218,10 +218,18 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
             Needs(Threats, Write)
         }
 
-        ("GET", ["xdp"] | ["xdp", "drops" | "firewall"]) => Needs(Xdp, Read),
+        ("GET", ["defense"]) => Needs(Xdp, Read),
+        ("POST", ["defense", "upstream"]) => Needs(Xdp, Write),
+        // Names the addresses this node connects to by itself, with credentials.
+        ("PUT", ["defense", "settings"]) => Needs(System, Write),
+        ("GET", ["xdp"] | ["xdp", "drops" | "firewall" | "shield"]) => Needs(Xdp, Read),
         ("GET", ["xdp", "captures", ..]) => Needs(Captures, Read),
-        ("GET", ["simulation"]) => Needs(Simulation, Read),
-        ("POST", ["simulation"] | ["simulation", "abort"]) => Needs(Simulation, Write),
+        ("POST", ["rules", "test"])
+        | ("GET", ["rules", "tests" | "sample"])
+        // It answers with what a change would do and stores nothing.
+        | ("POST", ["domains", _, "preview"]) => Needs(Domains, Read),
+        ("PUT", ["rules", "tests", _]) => Needs(Domains, Write),
+        ("PUT", ["rules", "sample"]) => Needs(Settings, Write),
         ("POST", ["xdp", "captures"]) | ("DELETE", ["xdp", "captures", _]) => {
             Needs(Captures, Write)
         }
@@ -230,10 +238,11 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
             [
                 "xdp",
                 "limits" | "node-limits" | "synproxy" | "quic" | "trusted" | "firewall"
-                | "protocols",
+                | "protocols" | "shield",
             ],
         )
-        | ("POST", ["xdp", "firewall", "confirm"])
+        | ("POST", ["xdp", "firewall", "confirm"] | ["xdp", "signatures", _, "drop" | "observe"])
+        | ("DELETE", ["xdp", "signatures", _])
         | ("PUT", ["settings", "xdp"]) => Needs(Xdp, Write),
 
         (
@@ -254,14 +263,17 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
             Needs(Notifications, Write)
         }
 
-        ("GET", ["settings"] | ["settings", "node"] | ["templates", ..]) => Needs(Settings, Read),
+        ("GET", ["settings"] | ["settings", "node"] | ["streams"] | ["templates", ..]) => {
+            Needs(Settings, Read)
+        }
         (
             "PUT",
             [
                 "settings",
-                "telemetry" | "ja4" | "scan" | "pages" | "listeners" | "acme" | "cache"
-                | "observability" | "ipv6",
+                "telemetry" | "ja4" | "scan" | "adaptive" | "pages" | "listeners" | "acme"
+                | "cache" | "observability" | "ipv6",
             ]
+            | ["streams"]
             | ["templates", ..],
         ) => Needs(Settings, Write),
         ("PUT", ["settings", "panel" | "cluster" | "identity"])
@@ -352,6 +364,9 @@ fn domain_refusal(
     };
     match (method.as_str(), parts) {
         ("GET", ["token"]) | ("GET" | "POST", ["domains"]) => None,
+        // The handler knows the domain, which is in the body.
+        ("POST", ["rules", "test"]) | ("GET", ["rules", "tests" | "sample"]) => None,
+        ("PUT", ["rules", "tests", name]) => (!grant.covers(name)).then(|| outside(name)),
         (_, ["domains", name, ..]) => (!grant.covers(name)).then(|| outside(name)),
         ("GET", ["analytics" | "logs"]) => {
             match query_param(uri, "domain").filter(|domain| !domain.is_empty()) {

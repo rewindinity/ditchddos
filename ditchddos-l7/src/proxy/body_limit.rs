@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -18,6 +18,65 @@ pub(crate) const BODY_LIMIT_RULE_ID: &str = "body-size-limit";
 pub(crate) const INVALID_LENGTH_RULE_ID: &str = "invalid-content-length";
 
 const INLINE_PREFETCH_CAP: usize = 64 * 1024;
+
+/// Data frames up to this size are merged with their neighbours while they wait in a [`FrameQueue`].
+const SMALL_FRAME: usize = 4 * 1024;
+
+/// Frames held for a later replay. A `Frame` takes about a hundred bytes however little data it
+/// carries, so small ones are merged, or a body sent byte by byte would cost that much per byte.
+#[derive(Default)]
+pub(crate) struct FrameQueue {
+    frames: VecDeque<Frame<Bytes>>,
+    /// Small pieces being merged; they come after everything in `frames`.
+    tail: BytesMut,
+}
+
+impl FrameQueue {
+    pub(crate) fn push(&mut self, frame: Frame<Bytes>) {
+        let data = match frame.into_data() {
+            Ok(data) => data,
+            Err(trailers) => {
+                self.flush();
+                self.frames.push_back(trailers);
+                return;
+            }
+        };
+        if data.is_empty() {
+            return;
+        }
+        if data.len() > SMALL_FRAME {
+            self.flush();
+            self.frames.push_back(Frame::data(data));
+            return;
+        }
+        if self.tail.is_empty() {
+            // A small body in one piece, the usual case, is never copied.
+            match self.frames.back().and_then(Frame::data_ref) {
+                Some(last) if last.len() <= SMALL_FRAME => {
+                    self.tail.extend_from_slice(last);
+                    self.frames.pop_back();
+                }
+                _ => {
+                    self.frames.push_back(Frame::data(data));
+                    return;
+                }
+            }
+        }
+        self.tail.extend_from_slice(&data);
+    }
+
+    fn flush(&mut self) {
+        if !self.tail.is_empty() {
+            let merged = std::mem::take(&mut self.tail).freeze();
+            self.frames.push_back(Frame::data(merged));
+        }
+    }
+
+    pub(crate) fn into_frames(mut self) -> VecDeque<Frame<Bytes>> {
+        self.flush();
+        self.frames
+    }
+}
 
 /// The slowest a whole body may arrive: after `grace`, at least `min_rate_bytes` a second on
 /// average, so trickling a byte at a time cannot hold a connection for weeks.
@@ -215,6 +274,7 @@ impl BodyAbortReason {
 #[derive(Debug, Default)]
 pub(crate) struct BodyAbortSignal {
     state: AtomicU8,
+    ended: AtomicBool,
     notify: Notify,
 }
 
@@ -247,6 +307,21 @@ impl BodyAbortSignal {
             let notified = self.notify.notified();
             if let Some(reason) = self.reason() {
                 return reason;
+            }
+            notified.await;
+        }
+    }
+
+    /// Whether the body is gone: sent to the backend in full, or given up.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn ended(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.has_ended() {
+                return;
             }
             notified.await;
         }
@@ -314,7 +389,7 @@ pub(crate) async fn prepare_request_body(
 
     let started = Instant::now();
     let prefetch_budget = max_bytes.min(INLINE_PREFETCH_CAP as u64) as usize;
-    let mut prefetched_frames: VecDeque<Frame<Bytes>> = VecDeque::new();
+    let mut prefetched_frames = FrameQueue::default();
     let mut total_bytes: u64 = 0;
     let mut saw_trailers = false;
 
@@ -329,7 +404,7 @@ pub(crate) async fn prepare_request_body(
 
         let Some(frame_res) = next_frame else {
             return Ok(coalesce_completed_prefetch(
-                prefetched_frames,
+                prefetched_frames.into_frames(),
                 total_bytes as usize,
                 saw_trailers,
             ));
@@ -345,11 +420,11 @@ pub(crate) async fn prepare_request_body(
             saw_trailers = true;
         }
 
-        prefetched_frames.push_back(frame);
+        prefetched_frames.push(frame);
 
         if body.is_end_stream() {
             return Ok(coalesce_completed_prefetch(
-                prefetched_frames,
+                prefetched_frames.into_frames(),
                 total_bytes as usize,
                 saw_trailers,
             ));
@@ -358,7 +433,7 @@ pub(crate) async fn prepare_request_body(
         if max_bytes > INLINE_PREFETCH_CAP as u64 && total_bytes as usize >= prefetch_budget {
             let signal = Arc::new(BodyAbortSignal::new());
             let stream_body = LimitedRequestBody {
-                prefetched: prefetched_frames,
+                prefetched: prefetched_frames.into_frames(),
                 inner: body,
                 bytes_read: total_bytes,
                 max_bytes,
@@ -444,6 +519,14 @@ struct LimitedRequestBody {
     frame_sleep: Option<Pin<Box<Sleep>>>,
     signal: Arc<BodyAbortSignal>,
     aborted: bool,
+}
+
+/// Hyper drops the body once it has written all of it, or when its connection ends.
+impl Drop for LimitedRequestBody {
+    fn drop(&mut self) {
+        self.signal.ended.store(true, Ordering::Release);
+        self.signal.notify.notify_waiters();
+    }
 }
 
 impl Body for LimitedRequestBody {
@@ -568,6 +651,28 @@ mod tests {
         let took = started.elapsed();
         assert!(took >= Duration::from_secs(10), "{took:?}");
         assert!(took < Duration::from_secs(11), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn tiny_pieces_are_held_as_few_frames_and_replayed_unchanged() {
+        let sent: Vec<u8> = (0..INLINE_PREFETCH_CAP + 100).map(|n| n as u8).collect();
+        let pieces: Vec<_> = sent
+            .iter()
+            .map(|&byte| Ok::<_, BodyError>(Frame::data(Bytes::copy_from_slice(&[byte]))))
+            .collect();
+        let body = BodyExt::boxed(StreamBody::new(futures_util::stream::iter(pieces)));
+        let prepared = prepare_request_body(body, None, 2 * 1024 * 1024, None, None)
+            .await
+            .expect("prepared");
+        assert!(matches!(prepared, PreparedRequestBody::Streaming { .. }));
+        let (mut body, ..) = prepared.into_parts();
+        let (mut frames, mut replayed) = (0, Vec::new());
+        while let Some(frame) = body.frame().await {
+            frames += 1;
+            replayed.extend_from_slice(&frame.expect("frame").into_data().expect("data"));
+        }
+        assert!(replayed == sent, "the bytes changed");
+        assert!(frames <= 100 + 16, "{frames} frames");
     }
 
     #[tokio::test(start_paused = true)]

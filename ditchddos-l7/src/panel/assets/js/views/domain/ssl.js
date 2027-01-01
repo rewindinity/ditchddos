@@ -23,7 +23,8 @@ function backendUrls(proxy) {
 
 function originMode(proxy) {
   const urls = backendUrls(proxy);
-  if (urls.length > 0 && urls.every((url) => url.startsWith("http://"))) return "flexible";
+  // One plain backend is enough for traffic to cross the network unencrypted.
+  if (urls.some((url) => url.startsWith("http://"))) return "flexible";
   return proxy.verify_tls ? "strict" : "full";
 }
 

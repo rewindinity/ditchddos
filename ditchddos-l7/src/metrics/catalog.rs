@@ -74,6 +74,13 @@ families! {
         L7,
         "Failed backend attempts by kind, including those a failover recovered from."
     );
+    BACKEND_REQUEST_LIMIT = (
+        "ditchddos_backend_request_limit",
+        "gauge",
+        ["domain"],
+        L7,
+        "Requests an overloaded backend gets at once, or would get in observe mode; 0 while it is not limited."
+    );
     HEADER_RULES_SKIPPED_TOTAL = (
         "ditchddos_header_rules_skipped_total",
         "counter",
@@ -95,12 +102,96 @@ families! {
         L7,
         "1 while Under Attack mode is on for the domain, by what turned it on."
     );
+    LINK_BITS_PER_SECOND = (
+        "ditchddos_link_bits_per_second",
+        "gauge",
+        ["interface", "direction"],
+        XDP,
+        "Traffic of each watched network interface, before any filter."
+    );
+    LINK_LOST_PACKETS_PER_SECOND = (
+        "ditchddos_link_lost_packets_per_second",
+        "gauge",
+        ["interface"],
+        XDP,
+        "Packets the network card or its driver had no room for."
+    );
+    LINK_USED_PERCENT = (
+        "ditchddos_link_used_percent",
+        "gauge",
+        ["interface"],
+        XDP,
+        "Incoming traffic as a share of the link's capacity, where that is known."
+    );
+    CARPET_NETWORKS = (
+        "ditchddos_carpet_networks",
+        "gauge",
+        [],
+        XDP,
+        "Networks under an attack spread over many of their addresses."
+    );
+    ESCALATION_STEP = (
+        "ditchddos_escalation_step",
+        "gauge",
+        ["domain"],
+        CLUSTER,
+        "How far the answer to an attack has gone: 0 observe, 1 limit, 2 challenge, 3 ban, 4 upstream. An empty domain is the node."
+    );
+    UPSTREAM_REQUESTS = (
+        "ditchddos_upstream_requests",
+        "gauge",
+        ["method", "state"],
+        CLUSTER,
+        "Requests to the provider that wait for approval or are in force."
+    );
+    BGP_SESSION_UP = (
+        "ditchddos_bgp_session_up",
+        "gauge",
+        ["peer"],
+        CLUSTER,
+        "1 while the BGP session with the peer is established."
+    );
+    SHARED_BANS_TOTAL = (
+        "ditchddos_shared_bans_total",
+        "counter",
+        ["outcome"],
+        CLUSTER,
+        "Bans offered to the cluster, and those taken from it or refused."
+    );
     CLIENT_TABLES_FULL_TOTAL = (
         "ditchddos_client_tables_full_total",
         "counter",
         ["table"],
         L7,
         "New clients a full per-client table left out, so only wider limits judged them."
+    );
+    WAF_OBSERVED_REQUESTS_TOTAL = (
+        "ditchddos_waf_observed_requests_total",
+        "counter",
+        ["domain", "rule"],
+        L7,
+        "Requests that a rule in observe mode would have stopped."
+    );
+    STREAM_CONNECTIONS = (
+        "ditchddos_stream_connections",
+        "gauge",
+        ["stream"],
+        L7,
+        "Open connections of a TCP or UDP stream."
+    );
+    STREAM_CONNECTIONS_TOTAL = (
+        "ditchddos_stream_connections_total",
+        "counter",
+        ["stream", "result"],
+        L7,
+        "New connections of a TCP or UDP stream, by what became of them."
+    );
+    STREAM_BYTES_TOTAL = (
+        "ditchddos_stream_bytes_total",
+        "counter",
+        ["stream", "direction"],
+        L7,
+        "Bytes a TCP or UDP stream passed on: in from clients, out to them."
     );
     CACHE_REQUESTS_TOTAL = (
         "ditchddos_cache_requests_total",
@@ -171,6 +262,34 @@ families! {
         ["preset"],
         XDP,
         "Packets XDP dropped by preset, since its maps were created."
+    );
+    XDP_OBSERVED_PACKETS_TOTAL = (
+        "ditchddos_xdp_observed_packets_total",
+        "counter",
+        ["preset"],
+        XDP,
+        "Packets a preset that only observes would have dropped, since the maps were created."
+    );
+    XDP_TARGET_PACKETS_TOTAL = (
+        "ditchddos_xdp_target_packets_total",
+        "counter",
+        ["target", "verdict"],
+        XDP,
+        "Packets to each protected target, passed or dropped, since the maps were created."
+    );
+    XDP_TARGET_BYTES_TOTAL = (
+        "ditchddos_xdp_target_bytes_total",
+        "counter",
+        ["target", "verdict"],
+        XDP,
+        "Bytes to each protected target, passed or dropped, since the maps were created."
+    );
+    XDP_SERVICE_DROPPED_PACKETS_TOTAL = (
+        "ditchddos_xdp_service_dropped_packets_total",
+        "counter",
+        ["service", "reason"],
+        XDP,
+        "Packets the service filters of XDP dropped, since the maps were created."
     );
     XDP_SYNPROXY_ACTIVE = (
         "ditchddos_xdp_synproxy_active",
